@@ -15,7 +15,6 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/klauspost/compress/dict"
 )
 
@@ -318,13 +317,13 @@ func createIndexedOn(f indexedFile, path string, reg world.BlockRegistry, opts O
 		flags |= FlagStoreLight
 	}
 	hdr.u32(flags)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 	if _, err := f.Write(hdr.bytes()); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("pile: write header: %w", err)
 	}
 	w.hdrBytes = append([]byte(nil), hdr.bytes()...)
-	w.headerFlags, w.headerBlockVersion = flags, chunk.CurrentBlockVersion
+	w.headerFlags, w.headerBlockVersion = flags, writeBlockVersion
 	w.end = headerSize
 	w.recordsDirty = true // force the initial checkpoint
 	if err := w.checkpointLocked(); err != nil {
@@ -1974,7 +1973,7 @@ func (w *IndexedWorld) checkpointLocked() error {
 	// Flush pending palette segments.
 	if w.pendingBlkN > 0 {
 		seg := &writer{}
-		seg.u32(uint32(chunk.CurrentBlockVersion)) // states below are at this version
+		seg.u32(uint32(writeBlockVersion)) // states below are at this version
 		seg.uvarint(uint64(w.pendingBlkN))
 		seg.raw(w.pendingBlock.bytes())
 		seg.uvarint(uint64(len(w.pendingOverride)))

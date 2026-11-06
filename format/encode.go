@@ -352,7 +352,7 @@ func WriteWorld(out io.Writer, d *WorldData, reg world.BlockRegistry, opts Optio
 	hdr.u8(KindWorld)
 	hdr.u8(ModeSolid)
 	hdr.u32(flags)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 
 	// Footer. The hash authenticates the header and the footer's own control
 	// words as well as the payload (see checkpointHash).

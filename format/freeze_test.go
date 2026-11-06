@@ -1775,7 +1775,7 @@ func TestPreservedStateSurvivesReopen(t *testing.T) {
 	col := func() Column {
 		c := buildTestColumn(t, reg, 0, 0)
 		c.Col.Chunk.SetBlock(0, -64, 0, 0, placeholderRid(reg))
-		c.UnknownStates = []BlockState{{Name: "audit:current", Version: chunk.CurrentBlockVersion}}
+		c.UnknownStates = []BlockState{{Name: "audit:current", Version: writeBlockVersion}}
 		c.Unknown = []UnknownBlock{{Section: -4, Layer: 0, Index: 0, State: 0}}
 		return c
 	}
@@ -2416,13 +2416,13 @@ func TestRejectsUnorderedStateProperties(t *testing.T) {
 		w.uvarint(0) // no version overrides
 		return w.bytes()
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: build("a", "b")}, reg, chunk.CurrentBlockVersion); err != nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build("a", "b")}, reg, writeBlockVersion); err != nil {
 		t.Fatalf("ascending keys were rejected: %v", err)
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: build("b", "a")}, reg, chunk.CurrentBlockVersion); err == nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build("b", "a")}, reg, writeBlockVersion); err == nil {
 		t.Fatal("out-of-order property keys were accepted")
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: build("a", "a")}, reg, chunk.CurrentBlockVersion); err == nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build("a", "a")}, reg, writeBlockVersion); err == nil {
 		t.Fatal("a repeated property key was accepted")
 	}
 }
@@ -2442,10 +2442,10 @@ func TestRejectsDuplicatePaletteEntries(t *testing.T) {
 		w.uvarint(0)
 		return w.bytes()
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: blocks(1)}, reg, chunk.CurrentBlockVersion); err != nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: blocks(1)}, reg, writeBlockVersion); err != nil {
 		t.Fatalf("a single entry was rejected: %v", err)
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: blocks(2)}, reg, chunk.CurrentBlockVersion); err == nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: blocks(2)}, reg, writeBlockVersion); err == nil {
 		t.Fatal("a duplicate block palette entry was accepted")
 	}
 
@@ -2970,7 +2970,7 @@ func TestWriterSortsStateProperties(t *testing.T) {
 	}
 	// Parsing enforces ascending keys, so a writer that stopped sorting would
 	// produce a palette its own reader refuses.
-	if _, _, _, err := decodeBlockPalette(&reader{b: enc}, testRegistry(t), chunk.CurrentBlockVersion); err != nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: enc}, testRegistry(t), writeBlockVersion); err != nil {
 		t.Fatalf("the writer emitted properties its own reader rejects: %v", err)
 	}
 	ai, mi, zi := bytes.Index(enc, []byte("alpha")), bytes.Index(enc, []byte("mu")), bytes.Index(enc, []byte("zeta"))
@@ -2993,16 +2993,16 @@ func TestRejectsRedundantVersionOverride(t *testing.T) {
 		w.i32(version)
 		return w.bytes()
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: build(17825806)}, reg, chunk.CurrentBlockVersion); err != nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build(17825806)}, reg, writeBlockVersion); err != nil {
 		t.Fatalf("a genuine override was rejected: %v", err)
 	}
-	if _, _, _, err := decodeBlockPalette(&reader{b: build(0)}, reg, chunk.CurrentBlockVersion); err == nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build(0)}, reg, writeBlockVersion); err == nil {
 		t.Fatal("a zero override was accepted")
 	}
 	// An override repeating the palette's own version says nothing, so it is a
 	// second encoding of an entry with none. Without this case the test stayed
 	// green with that rejection deleted.
-	if _, _, _, err := decodeBlockPalette(&reader{b: build(chunk.CurrentBlockVersion)}, reg, chunk.CurrentBlockVersion); err == nil {
+	if _, _, _, err := decodeBlockPalette(&reader{b: build(writeBlockVersion)}, reg, writeBlockVersion); err == nil {
 		t.Fatal("an override equal to the palette's own version was accepted")
 	}
 }
@@ -3261,7 +3261,7 @@ func solidFileFlags(body []byte, flags uint32) []byte {
 	hdr.u8(KindWorld)
 	hdr.u8(ModeSolid)
 	hdr.u32(flags)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 	tail := &writer{}
 	tail.u64(0)
 	tail.u64(0)
@@ -3455,7 +3455,7 @@ func TestStatsPreservesUnknownKeys(t *testing.T) {
 	hdr.u8(KindWorld)
 	hdr.u8(ModeSolid)
 	hdr.u32(FlagUncompressed | FlagStats)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 	tail := &writer{}
 	tail.u64(0)
 	tail.u64(0)
@@ -3572,7 +3572,7 @@ func TestRejectsZeroBlockVersion(t *testing.T) {
 		ftr.raw(tail.bytes())
 		return append(append(hdr.bytes(), body...), ftr.bytes()...)
 	}
-	if _, err := ReadWorld(solid(chunk.CurrentBlockVersion), reg); err != nil {
+	if _, err := ReadWorld(solid(writeBlockVersion), reg); err != nil {
 		t.Fatalf("a file declaring a real block version was rejected: %v", err)
 	}
 	if _, err := ReadWorld(solid(0), reg); err == nil {
@@ -3700,7 +3700,7 @@ func structureFile(flags uint32, body []byte) []byte {
 	hdr.u8(KindStructure)
 	hdr.u8(ModeSolid)
 	hdr.u32(flags)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 	tail := &writer{}
 	tail.u64(0)
 	tail.u64(0)
@@ -3945,7 +3945,7 @@ func TestStatsMissingKeyAccepted(t *testing.T) {
 	hdr.u8(KindWorld)
 	hdr.u8(ModeSolid)
 	hdr.u32(FlagUncompressed | FlagStats)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 	tail := &writer{}
 	tail.u64(0)
 	tail.u64(0)
@@ -5053,7 +5053,7 @@ func (h handIndexed) build(t *testing.T) string {
 	hdr.u8(KindWorld)
 	hdr.u8(ModeIndexed)
 	hdr.u32(FlagUncompressed)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 
 	frames := &writer{}
 	frame := func(body []byte) (int64, uint64) {
@@ -5085,7 +5085,7 @@ func (h handIndexed) build(t *testing.T) string {
 	dir.u8(KindWorld)
 	dir.u8(ModeIndexed)
 	dir.u32(FlagUncompressed)
-	dir.i32(chunk.CurrentBlockVersion)
+	dir.i32(writeBlockVersion)
 	metaRef(dir)
 	ref(nil)(dir) // dictionary: absent
 	for _, refs := range [][]func(*writer){blockRefs, biomeRefs} {
@@ -5132,7 +5132,7 @@ func TestRejectsEmptyPaletteSegment(t *testing.T) {
 	reg := testRegistry(t)
 	blockSeg := func(names ...string) []byte {
 		w := &writer{}
-		w.u32(uint32(chunk.CurrentBlockVersion))
+		w.u32(uint32(writeBlockVersion))
 		w.uvarint(uint64(len(names)))
 		for _, n := range names {
 			w.str(n)
@@ -5253,7 +5253,7 @@ func TestRejectsTrailingBytesInFrames(t *testing.T) {
 	}
 	blockSeg := func() []byte {
 		w := &writer{}
-		w.u32(uint32(chunk.CurrentBlockVersion))
+		w.u32(uint32(writeBlockVersion))
 		w.uvarint(1)
 		w.str("minecraft:stone")
 		w.uvarint(0) // no state properties

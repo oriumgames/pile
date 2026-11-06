@@ -4,12 +4,12 @@ go 1.26.2
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/df-mc/dragonfly v0.11.1
+	github.com/df-mc/dragonfly v0.11.6
 	github.com/df-mc/goleveldb v1.1.9
-	github.com/df-mc/worldupgrader v1.0.21
+	github.com/df-mc/worldupgrader v1.0.22
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.19.1
-	github.com/sandertv/gophertunnel v1.58.0
+	github.com/sandertv/gophertunnel v1.63.0
 )
 
 require (

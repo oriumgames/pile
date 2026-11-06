@@ -299,7 +299,7 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 
 	// Version zero, the writer's own version, and a foreign one. The first two
 	// mean the same thing and must encode the same way.
-	for _, v := range []int32{0, chunk.CurrentBlockVersion, 17825806} {
+	for _, v := range []int32{0, writeBlockVersion, 17825806} {
 		ch := chunk.New(reg, r)
 		ch.SetBlock(1, -64, 1, 0, placeholder)
 		cases = append(cases, wrap(fmt.Sprintf("version_%d", v), Column{

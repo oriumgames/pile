@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/df-mc/worldupgrader/blockupgrader"
 )
 
@@ -106,7 +105,7 @@ func preservedStateKey(name string, props map[string]any, version int32) string 
 // explicit value would come back as an override the writer did not need,
 // growing the file on a round trip that changed nothing.
 func normaliseStateVersion(v int32) int32 {
-	if v == chunk.CurrentBlockVersion {
+	if v == writeBlockVersion {
 		return 0
 	}
 	return v

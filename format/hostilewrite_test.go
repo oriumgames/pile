@@ -258,7 +258,7 @@ func TestHostileWriteShapes(t *testing.T) {
 			}
 			c.UnknownStates = []BlockState{
 				{Name: "pile:twinned", Version: 0},
-				{Name: "pile:twinned", Version: chunk.CurrentBlockVersion},
+				{Name: "pile:twinned", Version: writeBlockVersion},
 			}
 			return &WorldData{Columns: []Column{c}}
 		}},

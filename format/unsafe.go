@@ -49,6 +49,7 @@ type chunkMirror struct {
 	br                   chunk.BlockRegistry
 	air                  uint32
 	recalculateHeightMap bool
+	legacyStates         bool
 	heightMap            []int16
 	sub                  []*chunk.SubChunk
 	biomes               []*chunk.PalettedStorage

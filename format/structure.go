@@ -527,7 +527,7 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 	hdr.u8(KindStructure)
 	hdr.u8(ModeSolid)
 	hdr.u32(flags)
-	hdr.i32(chunk.CurrentBlockVersion)
+	hdr.i32(writeBlockVersion)
 
 	tail := &writer{}
 	tail.u64(0) // directory offset

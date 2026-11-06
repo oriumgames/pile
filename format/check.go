@@ -6,12 +6,11 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
 // chunkCurrentBlockVersion returns the runtime's block version; indexed
 // palette segments are always written at the writer's current version.
-func chunkCurrentBlockVersion() int32 { return chunk.CurrentBlockVersion }
+func chunkCurrentBlockVersion() int32 { return writeBlockVersion }
 
 // UnresolvedStates returns the canonical strings of all block states in a
 // solid world or structure file that do not resolve against reg, after block
