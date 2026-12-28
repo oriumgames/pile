@@ -110,7 +110,7 @@ commands:
                         (settings, user data, origin)
   import  <export-dir> <world-dir>
                         rebuild a world from structure.pile + data.json
-  compact <dir|file>    rewrite indexed files without garbage
+  compact [--recover] <dir|file>  rewrite indexed files without garbage
   mode    <dir|file> <solid|indexed>
                         convert between solid and indexed file modes
   move    (--by dx,dy,dz | --spawn-to x,y,z | --center) <world>

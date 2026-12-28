@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"slices"
 
 	"github.com/oriumgames/pile"
 )
@@ -89,8 +90,29 @@ func cmdRollback(args []string) error {
 	// destructive command whose whole purpose is undoing a mistake, and
 	// discovering it was the wrong snapshot leaves nothing to return to
 	// otherwise.
+	//
+	// The snapshot being restored is looked up before the backup is written,
+	// because writing it can replace one: a mistyped name must not cost the
+	// previous backup, and undoing a rollback with "pile rollback world
+	// pre-rollback" must not overwrite the very state it was asked for.
+	names, err := p.Snapshots()
+	if err != nil {
+		_ = p.Close()
+		return err
+	}
+	if !slices.Contains(names, name) {
+		_ = p.Close()
+		return fmt.Errorf("%s has no snapshot %q", dir, name)
+	}
+	if *keep == name {
+		for i := 2; slices.Contains(names, *keep); i++ {
+			*keep = fmt.Sprintf("%s-%d", name, i)
+		}
+	}
 	if *keep != "" {
-		if err := p.Snapshot(*keep); err != nil {
+		if err := p.Snapshot(*keep); errors.Is(err, pile.ErrNoWorldFiles) {
+			*keep = "" // an empty world has no state to lose
+		} else if err != nil {
 			_ = p.Close()
 			return fmt.Errorf("taking the %q backup first: %w", *keep, err)
 		}

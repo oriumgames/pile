@@ -95,6 +95,9 @@ func inspectIndexed(f string, limit decodeLimit) error {
 	fmt.Printf("  generation    %d\n", w.Generation())
 	fmt.Printf("  chunks        %d\n", w.ChunkCount())
 	fmt.Printf("  garbage       %.0f%%\n", w.GarbageRatio()*100)
+	if damage := w.Damage(); damage != nil {
+		fmt.Printf("  DAMAGED       showing an older checkpoint: %v\n", damage)
+	}
 	printNBTBlob("settings", settings)
 	fmt.Printf("  user data     %d bytes\n", len(userData))
 	return nil
@@ -161,9 +164,9 @@ func cmdVerify(args []string) error {
 			return err
 		}
 		if mode == format.ModeIndexed {
-			w, err := format.OpenIndexed(f, world.DefaultBlockRegistry, true, limit.readOpts()...)
+			w, err := openIndexed(f, world.DefaultBlockRegistry, true, limit)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f, err)
+				return err
 			}
 			n := 0
 			for _, k := range w.Positions() {
@@ -225,9 +228,9 @@ func cmdStats(args []string) error {
 		if mode, err := pile.FileMode(f); err != nil {
 			return err
 		} else if mode == format.ModeIndexed {
-			w, err := format.OpenIndexed(f, world.DefaultBlockRegistry, true, limit.readOpts()...)
+			w, err := openIndexed(f, world.DefaultBlockRegistry, true, limit)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f, err)
+				return err
 			}
 			d = &format.WorldData{}
 			for _, k := range w.Positions() {

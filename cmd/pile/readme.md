@@ -69,7 +69,7 @@ corruption, not tampering.
 
 | command | |
 |---------|---|
-| `pile compact <dir\|file>` | Rewrite indexed files without garbage (also retrains the shared compression dictionary). Solid files are always canonical already. |
+| `pile compact [--recover] <dir\|file>` | Rewrite indexed files without garbage (also retrains the shared compression dictionary). Solid files are always canonical already. A file whose newest checkpoint is damaged is refused, because compacting it would drop every chunk the damage hides; `--recover` accepts the older state and keeps the original as `<file>.damaged`. |
 | `pile upgrade <dir\|file>` | Re-encode at the current Minecraft block version so servers never pay state-upgrade cost at load. |
 | `pile prune (--bounds x1,z1,x2,z2 \| --empty) [--dry-run] [--no-backup] <world>` | Drop chunks outside a block box, or — with `--empty` — chunks that hold no blocks at all. Either may be given, or both. Backup in `snapshots/pre-prune`. See below. |
 
@@ -82,7 +82,7 @@ before touching it. These are how you reach those, and your own.
 |---------|---|
 | `pile snapshot <world> <name>` | Save the current state into `snapshots/<name>`. |
 | `pile snapshots <world>` | List them. |
-| `pile rollback [--backup name] <world> <name>` | Restore one. The current state is kept as `pre-rollback` first, so picking the wrong snapshot is itself recoverable; `--backup ""` skips that. |
+| `pile rollback [--backup name] <world> <name>` | Restore one. The current state is kept as `pre-rollback` first, so picking the wrong snapshot is itself recoverable; `--backup ""` skips that. Restoring `pre-rollback` itself keeps the current state as `pre-rollback-2`, or the next free number. |
 | `pile unsnapshot <world> <name>` | Delete one. |
 
 ### Why the metadata is checked across files

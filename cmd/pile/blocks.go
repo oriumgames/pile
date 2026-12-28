@@ -170,9 +170,9 @@ func pilePalettes(target string, limit decodeLimit) (map[string][]map[string]any
 			return nil, err
 		}
 		if mode == format.ModeIndexed {
-			w, err := format.OpenIndexed(f, world.DefaultBlockRegistry, true, limit.readOpts()...)
+			w, err := openIndexed(f, world.DefaultBlockRegistry, true, limit)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", f, err)
+				return nil, err
 			}
 			list, err := w.BlockStates()
 			_ = w.Close()

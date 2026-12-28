@@ -14,11 +14,12 @@ import (
 func cmdCompact(args []string) error {
 	fs := flag.NewFlagSet("compact", flag.ContinueOnError)
 	limit := addDecodeLimit(fs)
+	recoverDamaged := fs.Bool("recover", false, "accept the older state of a damaged file, keeping the original as <file>.damaged")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pile compact <dir|file> [--max-decoded n]")
+		return errors.New("usage: pile compact [--recover] [--max-decoded n] <dir|file>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {
@@ -49,6 +50,21 @@ func cmdCompact(args []string) error {
 		w, err := format.OpenIndexed(f, world.DefaultBlockRegistry, false, limit.readOpts()...)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f, err)
+		}
+		if damage := w.Damage(); damage != nil {
+			// Compaction keeps what the adopted checkpoint names and drops the
+			// rest, and the rest is everything the damage hid.
+			if !*recoverDamaged {
+				n := w.ChunkCount()
+				_ = w.Close()
+				return fmt.Errorf("%s: damaged: %w\nan older checkpoint holds %d chunks; restore a backup, or pass --recover to keep only those", f, damage, n)
+			}
+			keep, err := keepDamaged(f)
+			if err != nil {
+				_ = w.Close()
+				return fmt.Errorf("%s: keep a copy of the damaged file: %w", f, err)
+			}
+			fmt.Printf("%s: damaged, recovering %d chunks from an older checkpoint; original kept as %s\n", f, w.ChunkCount(), keep)
 		}
 		ratio := w.GarbageRatio()
 		if err := w.Compact(); err != nil {
@@ -145,7 +161,7 @@ func solidToIndexed(src, dst string, reg world.BlockRegistry, limit decodeLimit)
 }
 
 func indexedToSolid(src, dst string, reg world.BlockRegistry, limit decodeLimit) error {
-	w, err := format.OpenIndexed(src, reg, true, limit.readOpts()...)
+	w, err := openIndexed(src, reg, true, limit)
 	if err != nil {
 		return err
 	}

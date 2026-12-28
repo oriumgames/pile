@@ -254,9 +254,9 @@ func cmdUpgrade(args []string) error {
 			return err
 		}
 		if mode == format.ModeIndexed {
-			w, err := format.OpenIndexed(f, reg, false, limit.readOpts()...)
+			w, err := openIndexed(f, reg, false, limit)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f, err)
+				return err
 			}
 			// Compaction re-encodes every record and palette at the current
 			// block version.
@@ -349,9 +349,9 @@ func cmdCheck(args []string) error {
 		}
 		var unresolved []string
 		if mode == format.ModeIndexed {
-			w, err := format.OpenIndexed(f, reg, true, limit.readOpts()...)
+			w, err := openIndexed(f, reg, true, limit)
 			if err != nil {
-				return fmt.Errorf("%s: %w", f, err)
+				return err
 			}
 			unresolved, err = w.UnresolvedStates()
 			_ = w.Close()
@@ -363,7 +363,7 @@ func cmdCheck(args []string) error {
 			if err != nil {
 				return err
 			}
-			if unresolved, err = format.UnresolvedStates(data, reg); err != nil {
+			if unresolved, err = format.UnresolvedStates(data, reg, limit.readOpts()...); err != nil {
 				return fmt.Errorf("%s: %w", f, err)
 			}
 		}
