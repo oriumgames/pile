@@ -1132,4 +1132,27 @@ func TestTemplateInstanceInheritsPreservedStates(t *testing.T) {
 	}
 }
 
+// TestStoreKeepsLayersAfterABrokenBlock: layer 0 keeps a palette entry for the
+// broken stone, so it did not look like air, and compaction removed it and
+// moved the water above it down.
+func TestStoreKeepsLayersAfterABrokenBlock(t *testing.T) {
+	reg := testRegistry(t)
+	ch := chunk.New(reg, world.Overworld.Range())
+	water := reg.BlockRuntimeID(block.Water{Still: true, Depth: 8})
+	ch.SetBlock(0, 0, 0, 0, reg.BlockRuntimeID(block.Stone{}))
+	ch.SetBlock(0, 0, 0, 0, reg.AirRuntimeID())
+	ch.SetBlock(1, 0, 1, 1, water)
+	p := NewMemory(Registry(reg))
+	if err := p.StoreColumn(world.ChunkPos{}, world.Overworld, &chunk.Column{Chunk: ch}); err != nil {
+		t.Fatal(err)
+	}
+	col, err := p.LoadColumn(world.ChunkPos{}, world.Overworld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l0, l1 := col.Chunk.Block(1, 0, 1, 0), col.Chunk.Block(1, 0, 1, 1); l0 != reg.AirRuntimeID() || l1 != water {
+		t.Fatalf("layers came back as %d, %d; want air and water (%d)", l0, l1, water)
+	}
+}
+
 // TestCloseIsRetryable: a Close that fails leaves the provider usable.

@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -626,4 +627,83 @@ func TestIndexedColumnDecodesOutsideTheLockSafely(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// TestExplicitLimitBoundsRealMemory measures what a decode retains and holds an
+// explicit limit to it. The flat model charged 128 bytes for a storage that
+// costs kilobytes, so small files passed small limits and cost hundreds of
+// megabytes.
+func TestExplicitLimitBoundsRealMemory(t *testing.T) {
+	reg := testRegistry(t)
+	empty := &writer{}
+	hostileMetaPrefix(empty)
+	hostileEmptyPalettes(empty)
+	empty.uvarint(0)
+	empty.uvarint(8)
+	for i := range 8 {
+		empty.svarint(int64(min(i, 1)))
+		empty.svarint(0)
+		empty.svarint(0)
+		empty.uvarint(2048)
+		empty.raw(make([]byte, 512)) // both presence bitsets
+		empty.uvarint(0)
+		empty.uvarint(0)
+		empty.svarint(0)
+		empty.uvarint(0)
+		empty.blob(nil)
+	}
+	for _, c := range []struct {
+		name string
+		file []byte
+	}{
+		{"shared blob", oneBlobWorld(t, 2000, false)},
+		{"unknown sidecar", oneBlobWorld(t, 512, true)},
+		{"empty sections", hostileSeal(KindWorld, empty.bytes(), true)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// sync.Pool keeps idle decoders through two collections.
+			settle := func(m *runtime.MemStats) {
+				for range 3 {
+					runtime.GC()
+				}
+				runtime.ReadMemStats(m)
+			}
+			var before, after runtime.MemStats
+			settle(&before)
+			d, err := ReadWorld(c.file, reg)
+			if err != nil {
+				t.Fatalf("not a legal file: %v", err)
+			}
+			settle(&after)
+			live := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+			runtime.KeepAlive(d)
+			t.Logf("%d bytes on disk, %d live", len(c.file), live)
+			if live < 1<<20 {
+				t.Fatalf("the fixture costs only %d bytes, so it proves nothing", live)
+			}
+			if _, err := ReadWorld(c.file, reg, MaxDecodedBytes(live/2)); !errors.Is(err, ErrDecodeBudget) {
+				t.Fatalf("a limit of half the real cost: %v", err)
+			}
+			if _, err := ReadWorld(c.file, reg, MaxDecodedBytes(live*4)); err != nil {
+				t.Fatalf("a limit of four times the real cost: %v", err)
+			}
+		})
+	}
+}
+
+// TestExplicitLimitBoundsTheBody: the body was inflated in full before any
+// limit applied, and check ignored its limit altogether.
+func TestExplicitLimitBoundsTheBody(t *testing.T) {
+	reg := testRegistry(t)
+	file := oneBlobWorld(t, 1, false)
+	const limit = 1 << 10
+	for name, err := range map[string]error{
+		"ReadWorld":        func() error { _, err := ReadWorld(file, reg, MaxDecodedBytes(limit)); return err }(),
+		"UnresolvedStates": func() error { _, err := UnresolvedStates(file, reg, MaxDecodedBytes(limit)); return err }(),
+		"BlockStates":      func() error { _, err := BlockStates(file, MaxDecodedBytes(limit)); return err }(),
+	} {
+		if !errors.Is(err, ErrDecodeBudget) || errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: got %v, want a budget refusal", name, err)
+		}
+	}
 }

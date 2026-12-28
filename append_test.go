@@ -215,3 +215,63 @@ func TestSnapshotRollbackAppend(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAppendMetadataWithoutColumns: metadata set before the first column was
+// dropped by a save that returned nil, and stayed lost once a column arrived.
+func TestAppendMetadataWithoutColumns(t *testing.T) {
+	for _, store := range []bool{false, true} {
+		dir := t.TempDir()
+		p := mustOpen(t, dir, AppendMode())
+		p.SetUserData([]byte("spawn"))
+		if err := p.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if store {
+			mustStore(t, p, world.Overworld, world.ChunkPos{0, 0})
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		q := mustOpen(t, dir, AppendMode(), ReadOnly())
+		if got := q.UserData(); string(got) != "spawn" {
+			t.Fatalf("store=%v: user data came back as %q", store, got)
+		}
+	}
+}
+
+// TestAppendLaterOverworldKeepsMetadata: the overworld's copy wins on load, so
+// an overworld file created after the save must not be created without one.
+func TestAppendLaterOverworldKeepsMetadata(t *testing.T) {
+	dir := t.TempDir()
+	p := mustOpen(t, dir, AppendMode())
+	mustStore(t, p, world.Nether, world.ChunkPos{0, 0})
+	p.SetUserData([]byte("spawn"))
+	if err := p.Save(); err != nil {
+		t.Fatal(err)
+	}
+	mustStore(t, p, world.Overworld, world.ChunkPos{0, 0})
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOpen(t, dir, AppendMode(), ReadOnly()).UserData(); string(got) != "spawn" {
+		t.Fatalf("user data came back as %q", got)
+	}
+}
+
+// TestAppendRefusedMetadataStillSavesColumns: a blob over the format's limit
+// fails the save and must not hold back the checkpoint of the columns.
+func TestAppendRefusedMetadataStillSavesColumns(t *testing.T) {
+	dir := t.TempDir()
+	p := mustOpen(t, dir, AppendMode())
+	mustStore(t, p, world.Overworld, world.ChunkPos{0, 0})
+	p.SetUserData(make([]byte, 17<<20))
+	for range 2 { // still pending, so still reported, the second time
+		if err := p.Save(); err == nil {
+			t.Fatal("a 17 MiB blob was saved")
+		}
+	}
+	if got := mustOpen(t, dir, AppendMode(), ReadOnly()).ChunkCount(world.Overworld); got != 1 {
+		t.Fatalf("the checkpoint holds %d columns, want 1", got)
+	}
+	p.SetUserData(nil)
+}

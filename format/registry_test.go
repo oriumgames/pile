@@ -2,10 +2,12 @@ package format
 
 import (
 	"bytes"
+	"maps"
 	"testing"
 
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/df-mc/dragonfly/server/world/chunk"
+	"github.com/df-mc/worldupgrader/blockupgrader"
 )
 
 // shuffledRegistry is the default registry with its runtime ID space reversed.
@@ -242,5 +244,100 @@ func TestEdgeCellWholeStorageKeepsContent(t *testing.T) {
 	}
 	if !bytes.Equal(buf.Bytes(), second.Bytes()) {
 		t.Fatal("an edge-cell whole-storage sidecar does not survive a round trip")
+	}
+}
+
+// TestUnmatchedPropertiesStayUnresolved: dragonfly answers a known block with
+// unknown properties with the block's default state and reports success.
+func TestUnmatchedPropertiesStayUnresolved(t *testing.T) {
+	reg := testRegistry(t)
+	const name = "minecraft:oak_stairs"
+	defaults, ok := reg.DefaultProperties(name)
+	if !ok {
+		t.Fatalf("%s is not registered", name)
+	}
+	// A state other than the default, so a wrong answer is visible.
+	turned := maps.Clone(defaults)
+	turned["weirdo_direction"] = (defaults["weirdo_direction"].(int32) + 1) % 4
+	resolve := func(props map[string]any) (uint32, bool) {
+		return resolveState(parsedState{name: name, props: props}, reg, writeBlockVersion)
+	}
+	want, ok := resolve(turned)
+	if !ok {
+		t.Fatal("an exact state did not resolve")
+	}
+	if _, got, _ := reg.RuntimeIDToState(want); got["weirdo_direction"] != turned["weirdo_direction"] {
+		t.Fatalf("resolved to %v", got)
+	}
+
+	// One property too many and one missing: filling in the missing one must not
+	// reach the map the preserved state is written back from.
+	extra := maps.Clone(turned)
+	extra["future"] = "x"
+	delete(extra, "upside_down_bit")
+	before := maps.Clone(extra)
+	if _, ok := resolve(extra); ok {
+		t.Error("a state with an unknown property resolved")
+	}
+	if !maps.Equal(extra, before) {
+		t.Errorf("resolving changed the preserved properties: %v", extra)
+	}
+	bad := maps.Clone(turned)
+	bad["weirdo_direction"] = int32(99)
+	if _, ok := resolve(bad); ok {
+		t.Error("a state with an impossible value resolved")
+	}
+
+	// A property the file predates takes its default and nothing else moves.
+	for k := range turned {
+		if k == "weirdo_direction" {
+			continue
+		}
+		missing := maps.Clone(turned)
+		delete(missing, k)
+		full := maps.Clone(missing)
+		full[k] = defaults[k]
+		got, ok1 := resolve(missing)
+		exp, ok2 := resolve(full)
+		if !ok1 || !ok2 || got != exp {
+			t.Errorf("without %s: %d %v, want %d %v", k, got, ok1, exp, ok2)
+		}
+	}
+}
+
+// TestEveryRegisteredStateResolvesToItself guards the comparison above against
+// refusing states that are fine.
+func TestEveryRegisteredStateResolvesToItself(t *testing.T) {
+	reg := testRegistry(t)
+	bad := 0
+	for rid := range uint32(len(reg.Blocks())) {
+		name, props, ok := reg.RuntimeIDToState(rid)
+		if !ok {
+			continue
+		}
+		// Through the wire's own types, as a file would hold them.
+		wire := make(map[string]any, len(props))
+		for k, v := range props {
+			wire[k] = propertyValue(v)
+		}
+		got, ok := resolveState(parsedState{name: name, props: wire}, reg, writeBlockVersion)
+		if !ok {
+			if bad++; bad <= 5 {
+				t.Errorf("%s%v does not resolve", name, props)
+			}
+			continue
+		}
+		up := blockupgrader.Upgrade(blockupgrader.BlockState{Name: name, Properties: maps.Clone(wire), Version: writeBlockVersion})
+		if up.Name != name || !sameProperties(up.Properties, wire) {
+			continue // the game's own schema renames a few states at this version
+		}
+		if gotName, gotProps, _ := reg.RuntimeIDToState(got); gotName != name || !sameProperties(props, gotProps) {
+			if bad++; bad <= 5 {
+				t.Errorf("%s%v resolved to %s%v", name, props, gotName, gotProps)
+			}
+		}
+	}
+	if bad > 0 {
+		t.Fatalf("%d states affected", bad)
 	}
 }

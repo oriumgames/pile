@@ -168,3 +168,33 @@ func TestEvictedDictCodecStaysUsable(t *testing.T) {
 		t.Fatalf("read through an evicted codec: %v", err)
 	}
 }
+
+// TestDictionaryCacheComparesBytes: the cache key is a keyless hash of bytes a
+// file supplies.
+func TestDictionaryCacheComparesBytes(t *testing.T) {
+	samples := make([][]byte, 64)
+	for i := range samples {
+		samples[i] = []byte(fmt.Sprintf("record %d with some shared content and a tail %d", i, i*i*7919))
+	}
+	d, err := buildDictionary(samples, CompressionDefault)
+	if err != nil {
+		t.Skipf("no dictionary: %v", err)
+	}
+	c, err := sharedDictCodec(d, CompressionDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stand in for a collision: same key, different bytes behind it.
+	forged := append([]byte(nil), d...)
+	forged[len(forged)-1] ^= 1
+	saved := c.dec.dict
+	c.dec.dict = forged
+	defer func() { c.dec.dict = saved }()
+	got, err := sharedDictCodec(d, CompressionDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == c {
+		t.Fatal("a colliding entry was returned for different bytes")
+	}
+}

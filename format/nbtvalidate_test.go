@@ -1,6 +1,9 @@
 package format
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 // TestNBTValidatorRejectsHostileLengths covers the allocation-amplification
 // shapes: a list count that cannot fit, oversized arrays, and deep nesting.
@@ -62,5 +65,59 @@ func TestNBTValidatorAcceptsRealBlobs(t *testing.T) {
 	}
 	if _, err := unmarshalNBT(blob); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestNBTWriterRefusesWhatTheReaderCannotRead: gophertunnel's decoder counts
+// every byte, int and long list as a level it never leaves.
+func TestNBTWriterRefusesWhatTheReaderCannotRead(t *testing.T) {
+	lists := func(n int) map[string]any {
+		m := map[string]any{}
+		for i := range n {
+			switch key := fmt.Sprintf("k%04d", i); i % 4 {
+			case 0:
+				m[key] = []int32{1}
+			case 1:
+				m[key] = []byte{1}
+			case 2:
+				m[key] = []int64{1}
+			case 3:
+				m[key] = []any{int32(1)}
+			}
+		}
+		return m
+	}
+	nested := func(depth int, leaf any) map[string]any {
+		m := map[string]any{"v": leaf}
+		for range depth {
+			m = map[string]any{"v": m}
+		}
+		return m
+	}
+	refused := 0
+	check := func(what string, m map[string]any) {
+		t.Helper()
+		b, err := MarshalNBT(m)
+		if err != nil {
+			refused++
+			return
+		}
+		if _, err := UnmarshalNBT(b); err != nil {
+			t.Fatalf("%s: written and cannot be read: %v", what, err)
+		}
+	}
+	for n := 440; n <= 520; n++ {
+		check(fmt.Sprintf("%d lists", n), lists(n))
+	}
+	if refused == 0 {
+		t.Fatal("nothing was refused, so the limit is not where this test thinks")
+	}
+	if _, err := MarshalNBT(lists(510)); err != nil {
+		t.Fatalf("510 lists are readable and were refused: %v", err)
+	}
+	for depth := 58; depth <= 66; depth++ {
+		for _, leaf := range []any{[]int32{1}, []byte{1}, []int64{1}, []string{"a"}, []float32{1}, []float64{1}, []int16{1}, []any{int32(1)}, []int32{}} {
+			check(fmt.Sprintf("%T at %d", leaf, depth), nested(depth, leaf))
+		}
 	}
 }

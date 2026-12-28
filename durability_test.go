@@ -1,6 +1,8 @@
 package pile
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,6 +164,59 @@ func TestSaveAsMetadataOnly(t *testing.T) {
 	defer q.Close()
 	if q.Settings().Name != "meta-only" || string(q.UserData()) != "cfg" {
 		t.Fatalf("metadata-only world did not round trip: %+v %q", q.Settings(), q.UserData())
+	}
+}
+
+// TestDamagedAppendWorldIsNotErased: one flipped byte used to open as an older,
+// usually empty world, and Close then compacted the intact columns away.
+func TestDamagedAppendWorldIsNotErased(t *testing.T) {
+	dir, path := damagedWorld(t, 25)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range [][]Option{{AppendMode()}, {AppendMode(), ReadOnly()}} {
+		if _, err := Open(dir, opts...); !errors.Is(err, ErrDamaged) || !errors.Is(err, format.ErrChecksum) {
+			t.Fatalf("opening a damaged world: %v", err)
+		}
+	}
+	if _, err := LoadWorldFiles(dir, testRegistry(t)); !errors.Is(err, ErrDamaged) {
+		t.Fatalf("loading a damaged world for a tool: %v", err)
+	}
+
+	p := mustOpen(t, dir, AppendMode(), RecoverDamaged())
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{path, path + ".damaged"} {
+		if got, err := os.ReadFile(f); err != nil || !bytes.HasPrefix(got, before) {
+			t.Fatalf("%s no longer holds the original bytes (%d bytes, was %d): %v", f, len(got), len(before), err)
+		}
+	}
+}
+
+// TestTornAppendWorldStillOpens: a crash that leaves half a checkpoint at the
+// end of the file is what recovery is for and needs no option.
+func TestTornAppendWorldStillOpens(t *testing.T) {
+	dir := t.TempDir()
+	p := mustOpen(t, dir, AppendMode())
+	mustStore(t, p, world.Overworld, world.ChunkPos{0, 0})
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "overworld.pile")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte{7}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOpen(t, dir, AppendMode()).ChunkCount(world.Overworld); got != 1 {
+		t.Fatalf("got %d columns, want 1", got)
 	}
 }
 

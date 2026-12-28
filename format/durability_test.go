@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -947,5 +948,53 @@ func TestCreateIndexedRefusesAnExistingPath(t *testing.T) {
 	got, err := os.ReadFile(outside)
 	if err != nil || string(got) != "untouched" {
 		t.Fatalf("CreateIndexed wrote through the symlink: %q %v", got, err)
+	}
+}
+
+var errFlaky = errors.New("input/output error")
+
+// flakyFile fails reads that start at one offset, as a disk does and a damaged
+// file does not.
+type flakyFile struct {
+	indexedFile
+	off int64
+}
+
+func (f flakyFile) ReadAt(b []byte, off int64) (int, error) {
+	if off == f.off {
+		return 0, errFlaky
+	}
+	return f.indexedFile.ReadAt(b, off)
+}
+
+// TestReadErrorIsNotDamage: stepping back to an older checkpoint because one
+// read failed loses columns from a file with nothing wrong with it.
+func TestReadErrorIsNotDamage(t *testing.T) {
+	reg := testRegistry(t)
+	path := filepath.Join(t.TempDir(), "w.pile")
+	w, err := CreateIndexed(path, reg, Options{Compression: CompressionDefault})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Store(buildTestColumn(t, reg, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	off := w.dir[[2]int32{0, 0}].off
+	f, err := w.reopenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := openIndexedOn(flakyFile{f, off}, path, reg, true); err == nil {
+		n := r.ChunkCount()
+		_ = r.Close()
+		t.Fatalf("opened with %d columns", n)
+	} else if !errors.Is(err, errFlaky) {
+		t.Fatalf("got %v, want the read error", err)
+	}
+	if !damagedContent(io.ErrUnexpectedEOF) {
+		t.Error("a truncated file is damage")
 	}
 }
