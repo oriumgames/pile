@@ -34,28 +34,18 @@ func IsPile(dir string) bool {
 // ImportMCDB converts a dragonfly leveldb world into a fresh pile world and
 // returns the number of columns converted.
 //
-// The output is garbage-free by construction: only live columns are visited,
-// and a pile save is a canonical full rewrite, so the result is byte-identical
-// to any other conversion of the same content. That is the property worth
-// converting for -- an mcdb world accumulates dead keys that a copy preserves.
+// Only live columns are visited, so dead keys in the source are left behind.
+// Options are those the destination is opened with; the source is read with the
+// same registry and is never modified.
 //
-// dst must not already hold a pile world. Refusing rather than merging is
-// deliberate: a conversion into an existing world would mix two worlds' columns
-// and leave no way to tell which came from where. It must not be src or lie
-// inside it either. Nothing appears in dst until the conversion has succeeded.
-//
-// Options are the provider options the destination is opened with, so a caller
-// can choose compression, append mode or a block registry. Reading the source
-// takes none: it is a leveldb world and its cost is bounded by its own files.
+// It fails if dst already holds a pile world, or is src or lies inside it.
+// Nothing appears in dst until the conversion has succeeded.
 func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 	if IsPile(dst) {
 		return 0, fmt.Errorf("pile: %s already contains a pile world; refusing to write into it", dst)
 	}
-	// The source is read with the same registry the destination is written
-	// with. mcdb.Open would use dragonfly's default, so a caller who passed
-	// Registry() -- the only way to convert a world holding blocks from a
-	// behaviour pack, see RegisterMCDBStates -- had their registry used for
-	// one half of the conversion and ignored for the other.
+	// The source is read with the destination's registry; mcdb.Open would use
+	// dragonfly's default and fail on states only the caller's registry knows.
 	conf := defaultConfig()
 	for _, o := range opts {
 		o(&conf)
@@ -68,8 +58,8 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 	} else if inside {
 		return 0, fmt.Errorf("pile: destination %s is the source world %s or lies inside it", dst, src)
 	}
-	// Read-only: goleveldb's default rewrites the manifest and journal on open,
-	// so converting a world modified it.
+	// Read-only, because goleveldb's default rewrites the manifest and journal
+	// on open.
 	db, err := (mcdb.Config{
 		Blocks:     conf.registry,
 		LDBOptions: &opt.Options{ReadOnly: true},
@@ -111,9 +101,8 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 		return 0, fmt.Errorf("pile: iterate mcdb: %w", err)
 	}
 	p.SaveSettings(db.Settings())
-	// Close is where a solid world is written, so it is where validation
-	// happens: every column above can store fine and the whole conversion
-	// still fail here.
+	// A solid world is encoded and validated here, so the conversion can still
+	// fail after every store succeeded.
 	if err := p.Close(); err != nil {
 		return 0, err
 	}
@@ -125,14 +114,9 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 }
 
 // stageConversion creates a directory to build dst's world in and returns the
-// path to build it at. The caller publishes the world once it is complete and
-// calls cleanup either way.
-//
-// A conversion that fails must leave nothing, since a partial world opens,
-// renders and looks like a finished one, and it must not take anything else
-// with it: ImportMCDB used to remove dst on failure, which deleted whatever dst
-// already held, and the source world itself when the two were the same
-// directory.
+// path to build it at. The caller publishes the finished world and calls
+// cleanup either way. Building beside dst means a failed conversion leaves no
+// partial world, which would open like a finished one, and dst is not touched.
 func stageConversion(dst string) (built string, cleanup func(), err error) {
 	parent, base := filepath.Split(filepath.Clean(dst))
 	if parent == "" {
@@ -150,8 +134,8 @@ func stageConversion(dst string) (built string, cleanup func(), err error) {
 	return filepath.Join(partial, "world"), func() { _ = os.RemoveAll(partial) }, nil
 }
 
-// publishConversion moves a finished conversion to dst. A dst that already exists
-// keeps what it holds and gains the world's files.
+// publishConversion moves a finished conversion to dst. An existing dst keeps
+// what it holds and gains the world's files.
 func publishConversion(built, dst string) error {
 	if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
 		if err := os.Rename(built, dst); err != nil {
@@ -183,9 +167,8 @@ func publishConversion(built, dst string) error {
 	return staging.SyncDir(dst)
 }
 
-// isWithin reports whether path is dir or lies inside it, comparing directories
-// rather than names so a symlink or a relative path does not hide it. path need
-// not exist.
+// isWithin reports whether path is dir or lies inside it. It compares file
+// identity, so symlinks and relative paths are seen through. path need not exist.
 func isWithin(path, dir string) (bool, error) {
 	want, err := os.Stat(dir)
 	if err != nil {
@@ -220,21 +203,16 @@ func isWithin(path, dir string) (bool, error) {
 // ExportMCDB converts a pile world into a freshly created leveldb world and
 // returns the number of columns converted.
 //
-// dst must not already hold an mcdb world, so the result contains only live
-// keys rather than whatever was there plus this world on top. Nothing appears
-// in dst until the conversion has succeeded.
+// dst must not already hold an mcdb world. Nothing appears in dst until the
+// conversion has succeeded.
 //
-// Block states the registry does not know, which pile preserves, are written
-// under their own names. The exported world is then like any other that uses a
-// behaviour pack: dragonfly loads those chunks only with the states registered,
-// and ImportMCDB needs RegisterMCDBStates. A biome the registry does not know
-// fails the export, because leveldb stores biomes by number and pile only has
-// the name.
+// Unknown block states are written under their own names, so dragonfly loads
+// those chunks only with the states registered (see RegisterMCDBStates). An
+// unknown biome fails the export: leveldb stores biomes by number and pile only
+// has the name.
 //
-// Options are the provider options the *source* is opened with. A caller
-// converting a world it did not write should pass MaxDecodedBytes: this walks
-// every column of every dimension, so it is exactly the operation a hostile
-// file makes expensive.
+// Options are those the source is opened with. This reads every column, so pass
+// MaxDecodedBytes for a world you did not write.
 func ExportMCDB(src, dst string, opts ...Option) (int, error) {
 	if IsMCDB(dst) {
 		return 0, fmt.Errorf("pile: %s already contains an mcdb world; refusing to write into it", dst)
@@ -279,8 +257,7 @@ func ExportMCDB(src, dst string, opts ...Option) (int, error) {
 }
 
 // exportDimension writes every column of a dimension to db, reading append-mode
-// columns one at a time. The columns are not copied: the provider is the
-// export's own.
+// columns one at a time. It does not copy them: the provider is the export's own.
 func (p *Provider) exportDimension(db *mcdb.DB, dim world.Dimension) (int, error) {
 	ds := p.dim(dim)
 	n := 0
@@ -306,11 +283,9 @@ func (p *Provider) exportDimension(db *mcdb.DB, dim world.Dimension) (int, error
 	return n, nil
 }
 
-// exportRegistry is a block registry that also holds every state it is asked
-// for and does not know, under runtime IDs past the real ones. Decoding a world
-// with it resolves everything, so the encoder on the other side writes back the
-// states the file has rather than a placeholder's. It is only good for moving
-// states: such a runtime ID has no block behind it.
+// exportRegistry is a block registry that gives every unknown state it is asked
+// for a runtime ID past the real ones, so an export writes back the states the
+// file has and not a placeholder. Such an ID has no block behind it.
 type exportRegistry struct {
 	world.BlockRegistry
 	mu     sync.Mutex
@@ -371,15 +346,10 @@ func exportKey(props map[string]any) string {
 	return stateKey(typed)
 }
 
-// dedupeBlockEntities drops block entities that repeat an earlier one at the
-// same position exactly.
-//
-// The format requires one block entity per position, since two have no defined
-// record order, and real worlds carry repeats: one bedwars map stores the same
-// Jukebox four times at one block. An exact repeat states the same fact twice,
-// so keeping the first loses nothing. Entries that differ are left alone and
-// the writer refuses them, because choosing between two different facts at one
-// position would be guessing.
+// dedupeBlockEntities drops block entities that exactly repeat an earlier one at
+// the same position, which real worlds contain and the format does not allow.
+// Entries that differ are kept, and the writer refuses them: choosing between
+// them would be guessing.
 func dedupeBlockEntities(col *chunk.Column) {
 	if len(col.BlockEntities) < 2 {
 		return

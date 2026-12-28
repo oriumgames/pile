@@ -12,11 +12,10 @@ import (
 	"github.com/oriumgames/pile/internal/staging"
 )
 
-// Save synchronously writes all dirty dimensions. Unchanged dimensions are
-// not rewritten unless world metadata changed (metadata is duplicated into
-// every dimension file). A failure from an earlier background save is
-// surfaced here (and cleared). Encoding and file I/O run outside the
-// provider lock, so a save does not stall the world.
+// Save synchronously writes all dirty dimensions, or all of them when world
+// metadata changed, since every dimension file carries a copy. It also returns,
+// and clears, the error of an earlier background save. Encoding and file I/O run
+// outside the provider lock, so a save does not stall the world.
 func (p *Provider) Save() error {
 	if p.conf.readOnly {
 		return ErrReadOnly
@@ -34,22 +33,12 @@ func (p *Provider) Save() error {
 // SaveAsync schedules a background save. Multiple calls coalesce; the last
 // scheduled save always observes the latest state. No-op when read-only.
 //
-// It reports nothing, because there is nobody to report to. A background save
-// that fails is remembered and returned by the next Save, and what it did not
-// write stays pending, so Close tries again and reports that attempt. Only the
-// most recent failure is kept, and a process that only ever calls SaveAsync
-// never observes any of them. Anything that must know a save succeeded has to
-// call Save.
+// A background save that fails is reported by the next Save, and what it did not
+// write stays pending, so Close tries it again. Only the most recent failure is
+// kept. Call Save when you must know that a save succeeded.
 func (p *Provider) SaveAsync() {
-	// This guard has no input of its own and no test can give it one: every
-	// method that could set a dirty flag refuses a read-only provider first,
-	// so a read-only save finds nothing to write and produces no file either
-	// way. It is kept as the second line of that defence rather than removed,
-	// because what stands behind it is ten other guards and not an argument.
-	// It has no distinguishing input and so no control that can fail: every
-	// method able to set a dirty flag refuses read-only first, so a read-only
-	// save finds nothing to write either way. Kept as the second line of a
-	// property whose first line is those ten guards.
+	// Redundant today, since every method that sets a dirty flag refuses a
+	// read-only provider. Kept as a second line of defence.
 	if p.conf.readOnly {
 		return
 	}
@@ -91,9 +80,8 @@ type saveJob struct {
 	data *format.WorldData
 }
 
-// saveNow snapshots dirty state under p.mu and performs encoding and file
-// I/O outside it. saveMu serializes concurrent saves. A stored column is never
-// changed in place: StoreColumn compacts its own copy before publishing it,
+// saveNow snapshots dirty state under p.mu, then encodes and writes outside it.
+// saveMu serializes concurrent saves. A stored column is never changed in place:
 // encoding only reads, and a later store replaces the pointer. Copying the
 // pointers is therefore safe against concurrent loads and stores.
 func (p *Provider) saveNow() error {
@@ -102,8 +90,8 @@ func (p *Provider) saveNow() error {
 	return p.saveHeld()
 }
 
-// saveHeld performs a save with saveMu already held, so callers that must
-// stay serialised with the write phase (Snapshot) can bracket more work.
+// saveHeld performs a save. Callers hold saveMu, so they can keep more work
+// serialized with the writes, and do not hold p.mu.
 func (p *Provider) saveHeld() error {
 	if p.dir == "" { // in-memory provider: nothing to persist
 		return nil
@@ -127,9 +115,8 @@ func (p *Provider) saveHeld() error {
 			ds *dimState
 			iw *format.IndexedWorld
 		}
-		// A world with metadata and no columns yet has no file to put it in.
-		// Skipping it reported success and dropped the metadata, so make the
-		// overworld file now, as a solid save does.
+		// Metadata needs a file to live in, so a world without columns gets an
+		// overworld file, as in a solid save.
 		if p.metaDirty && !p.hasIndexed() {
 			if err := p.createIndexed(p.dim(world.Overworld)); err != nil {
 				p.mu.Unlock()
@@ -196,11 +183,8 @@ func (p *Provider) saveHeld() error {
 		})
 		ds.dirty = false
 	}
-	// A world with metadata but no columns must still be representable. Without
-	// this, SetUserData or SaveSettings on a world that has no chunks yet
-	// reported success and wrote nothing at all: the directory was never
-	// created, Close returned nil, and the metadata was gone. SaveAs has always
-	// handled this case; the save behind Close did not.
+	// A world with metadata but no columns still needs a file, or the metadata
+	// would be dropped without an error.
 	if metaDirty && len(jobs) == 0 {
 		ds := p.dim(world.Overworld)
 		jobs = append(jobs, saveJob{
@@ -222,8 +206,7 @@ func (p *Provider) saveHeld() error {
 			p.mu.Lock()
 			j.ds.dirty = true // retry on the next save
 			if metaDirty {
-				// A world with no columns has nothing else to bring the next
-				// save back here.
+				// Without columns nothing else brings the next save back here.
 				p.metaDirty = true
 			}
 			p.mu.Unlock()
@@ -247,10 +230,9 @@ func (p *Provider) hasIndexed() bool {
 	return false
 }
 
-// SaveAs writes the provider's complete current state (including
-// base-provider columns for instances) as a fresh world at dir. The provider
-// itself is unchanged; an in-memory instance stays in memory. Works on
-// read-only providers: it writes a copy, not the source.
+// SaveAs writes the provider's complete current state, template columns
+// included, as a fresh world at dir. The provider itself is unchanged, so this
+// also works on read-only and in-memory ones.
 func (p *Provider) SaveAs(dir string) error {
 	settings, err := p.lockWithSettings()
 	if err != nil {
@@ -301,8 +283,7 @@ func (p *Provider) SaveAs(dir string) error {
 		}
 	}
 	if !wrote {
-		// A world with metadata but no columns must still be representable,
-		// or SaveAs would silently produce nothing to reopen.
+		// Without a file the metadata would be dropped without an error.
 		return p.writeFile(filepath.Join(dir, "overworld.pile"), &format.WorldData{
 			Settings: settings, UserData: userData})
 	}
@@ -359,18 +340,17 @@ func (p *Provider) writeFile(path string, d *format.WorldData) error {
 // append-mode dimension file automatically.
 const compactThreshold = 0.5
 
-// Close saves pending changes (unless read-only) and marks the provider
-// closed. It waits for any in-flight background save to finish first. In
-// append mode, dimension files past the garbage threshold are compacted.
+// Close saves pending changes (unless read-only) and closes the provider, after
+// waiting for a running save. Append-mode files past the garbage threshold are
+// compacted.
 //
-// A store that returned nil before or during Close is saved by it, and a later
-// one returns ErrClosed. Worlds sharing a provider therefore have to be closed
-// before the one that closes it, which in dragonfly is the one created first.
+// A store that returned nil is saved by Close; a later one returns ErrClosed.
+// Worlds sharing a provider must therefore be closed before the one that closes
+// it, which in dragonfly is the one created first.
 //
-// A Close whose save fails does not close the provider: the error is returned,
-// the state stays dirty, and Close may be retried once the underlying problem
-// (a full disk, say) is resolved. An error from compacting or closing an
-// append-mode file is reported with the provider closed.
+// If the save fails, the provider stays open with its changes pending, and Close
+// may be retried. An error from compacting or closing a file is returned with
+// the provider closed.
 func (p *Provider) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -400,8 +380,8 @@ func (p *Provider) Close() error {
 		if ds.iw == nil {
 			continue
 		}
-		// Not on a world that stepped back past a damaged checkpoint: what
-		// counts as garbage there is mostly the columns that were lost.
+		// Never compact after falling back past a damaged checkpoint: most of
+		// the garbage there is the lost columns.
 		if !p.conf.readOnly && ds.iw.Damage() == nil && ds.iw.GarbageRatio() > compactThreshold {
 			if cerr := ds.iw.Compact(); cerr != nil && firstErr == nil {
 				firstErr = cerr
@@ -419,10 +399,9 @@ func (p *Provider) Close() error {
 const closeSaves = 3
 
 // saveUntilClean saves until nothing is pending and returns with p.mu held, so
-// the caller can close the provider before another store gets in. A save writes
-// outside p.mu and stores are accepted meanwhile; closing after a single save
-// dropped those although they had returned nil. If stores keep coming, the last
-// save refuses them. Callers hold saveMu.
+// the caller can close the provider before another store gets in. Stores are
+// accepted while a save writes outside p.mu, so one save is not enough; if they
+// keep coming, the last save refuses them. Callers hold saveMu.
 func (p *Provider) saveUntilClean() error {
 	for n := 1; !p.conf.readOnly && p.dir != ""; n++ {
 		err := p.saveHeld()

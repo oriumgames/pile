@@ -48,9 +48,8 @@ func (p *Provider) Snapshot(name string) error {
 	if err := validateSnapshotName(name); err != nil {
 		return err
 	}
-	// Hold saveMu across both the save and the copies: a concurrent save
-	// writes files outside p.mu, so copying without it could mix dimensions
-	// from different generations into one snapshot.
+	// Hold saveMu across the save and the copies: a concurrent save writes files
+	// outside p.mu, which could mix dimensions of different generations.
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if err := p.saveHeld(); err != nil {
@@ -83,12 +82,11 @@ func (p *Provider) Snapshot(name string) error {
 	return nil
 }
 
-// publishSnapshot copies files into snapshots/<name>, replacing a snapshot of
-// that name.
+// publishSnapshot copies files into snapshots/<name>, replacing any there.
 //
-// The copies are made in a staging directory and renamed into place once all of
-// them are durable. A snapshot under its own name is therefore always complete,
-// and a copy that fails, on a full disk say, leaves the previous one as it was.
+// The copies are made in a staging directory and renamed into place once all are
+// durable. A snapshot under its own name is therefore complete, and a failed
+// copy leaves the previous one as it was.
 func publishSnapshot(dir, name string, files []string) error {
 	if len(files) == 0 {
 		return ErrNoWorldFiles
@@ -175,8 +173,8 @@ func (p *Provider) Snapshots() ([]string, error) {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), stagingPrefix) {
 			continue
 		}
-		// An aside whose snapshot is missing is that snapshot; see
-		// healSnapshot. Otherwise it is a duplicate, dropped by Compact.
+		// An aside whose snapshot is missing stands in for it; see healSnapshot.
+		// Otherwise it is a duplicate, dropped by Compact.
 		names = append(names, strings.TrimPrefix(e.Name(), replacedPrefix))
 	}
 	slices.Sort(names)
@@ -241,14 +239,13 @@ func checkInterruptedRollback(dir string) error {
 	return nil
 }
 
-// Rollback replaces the world's current state with a snapshot. All unsaved
-// and saved changes since the snapshot are discarded; the provider reloads
-// from the restored files. When it fails, the world is as it was before,
-// unsaved changes included.
+// Rollback replaces the world's current state with a snapshot and reloads,
+// discarding all changes since, saved or not. When it fails, the world is as it
+// was before, unsaved changes included.
 //
 // Do not call it while a dragonfly World is running on the provider. The World
-// keeps its own copy of loaded chunks and writes them back on its next save,
-// which undoes the rollback for those chunks.
+// writes its own copies of loaded chunks back on its next save, which undoes the
+// rollback for those chunks.
 func (p *Provider) Rollback(name string) error {
 	if p.conf.readOnly {
 		return ErrReadOnly
@@ -260,8 +257,8 @@ func (p *Provider) Rollback(name string) error {
 		return err
 	}
 
-	// Serialize with any in-flight save: a save writing the old files while
-	// rollback replaces them would corrupt the restored state.
+	// Serialize with any running save, which would write the old state over the
+	// restored files.
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	p.mu.Lock()
@@ -278,8 +275,8 @@ func (p *Provider) Rollback(name string) error {
 		return fmt.Errorf("pile: snapshot %q: %w", name, err)
 	}
 
-	// Stage every snapshot file beside its destination first, while the world
-	// is still open and untouched, so a failure to copy costs nothing.
+	// Stage every file beside its destination first, while the world is still
+	// open and untouched, so a failed copy costs nothing.
 	type staged struct{ tmp, dst string }
 	var files []staged
 	cleanup := func() {
@@ -289,10 +286,8 @@ func (p *Provider) Rollback(name string) error {
 	}
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !isDimensionFile(e.Name()) {
-			// Not a regular file: a directory, a device node, or a FIFO, which
-			// copyFile's os.Open would block on until somebody wrote to it. A
-			// snapshots directory arrives with the world it belongs to and is
-			// not necessarily something this process produced.
+			// Snapshots arrive with worlds from elsewhere, so the directory can
+			// hold anything. Opening a FIFO, for one, would block.
 			continue
 		}
 		f := staged{dst: filepath.Join(p.dir, e.Name())}
@@ -313,23 +308,14 @@ func (p *Provider) Rollback(name string) error {
 		return fmt.Errorf("pile: snapshot %q: %w", name, ErrNoWorldFiles)
 	}
 
-	// Move the current dimension files aside rather than deleting them, and
-	// keep them until the restored world has been read back.
-	//
-	// This used to remove the files the snapshot does not contain, rename the
-	// snapshot's copies over the rest, and then reload — so a snapshot
-	// directory holding a file that is not a world (or a dimension file this
-	// build cannot open, or one whose chunk data is broken) replaced a working
-	// world with it, the reload failed, and the world was gone: not only from
-	// the provider but from the directory, permanently. `snapshots/` travels
-	// inside a world somebody hands you, and Rollback is the operator-facing
-	// grief-recovery command, so the two meet.
+	// Move the current files aside, and delete them only once the restored world
+	// has been read back. The snapshot may come from someone else or not load at
+	// all, and then the current files must come back.
 	type parked struct{ path, aside string }
 	var park []parked
 	var placed []string
 	dims, settings, extra := p.dims, p.settings, p.settingsExtra
 	userData, metaDirty := p.userData, p.metaDirty
-	// fail puts the directory and the provider back the way they were.
 	fail := func(err error) error {
 		err = fmt.Errorf("pile: rollback %s: %w", name, err)
 		_ = p.closeIndexed()
@@ -343,8 +329,8 @@ func (p *Provider) Rollback(name string) error {
 		cleanup()
 		undoErr = errors.Join(undoErr, staging.SyncDir(p.dir))
 		if p.conf.appendMode {
-			// The handles were closed, which checkpointed them, so the files
-			// hold every column that was stored.
+			// Closing the handles checkpointed them, so the files hold every
+			// stored column.
 			undoErr = errors.Join(undoErr, p.loadFromDisk())
 		} else {
 			// Columns not saved yet exist only here.

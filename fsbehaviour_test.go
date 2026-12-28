@@ -12,16 +12,9 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// The filesystem behaviour audit, as tests.
-//
-// Four things have to be deliberate rather than accidental: path
-// traversal, symlinks on atomic rename, permission bits, and temp-file naming.
-// Each is pinned here, including the ones whose answer is "this is what it
-// does and it is on purpose" — a documented decision with no test is a
-// decision that changes the next time someone edits the line.
-//
-// Each case below states what it covers; what none of them cover is a second
-// process on the same world directory, which is out of scope by contract.
+// Tests for path traversal, symlinks on atomic rename, permission bits and
+// temp-file naming. A second process on the same world directory is out of
+// scope by contract.
 
 // symlinkOrSkip creates a symlink, skipping on filesystems that have none.
 func symlinkOrSkip(t *testing.T, target, link string) {
@@ -51,12 +44,8 @@ func mustWorld(t *testing.T, dir string) {
 }
 
 // TestStagedNamesAreNeverWrittenThrough drives every path that stages a file
-// under a predictable name, with that name pre-created as a symlink pointing
-// at a file the process can write. None of them may write through it.
-//
-// The unit test on createExclusive proves the helper refuses; this proves the
-// helper is what each path actually calls, which is the half that has gone
-// missing before.
+// under a predictable name, with a symlink to a writable file already at that
+// name. None may write through it.
 func TestStagedNamesAreNeverWrittenThrough(t *testing.T) {
 	reg := testRegistry(t)
 	for _, tc := range []struct {
@@ -144,8 +133,8 @@ func TestStagedNamesAreNeverWrittenThrough(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			// The target lives outside the world directory, the way an
-			// attacker's would: nothing this operation does should reach it.
+			// The target is outside the world directory, as an attacker's would
+			// be.
 			outside := filepath.Join(t.TempDir(), "victim")
 			if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
 				t.Fatal(err)
@@ -163,21 +152,15 @@ func TestStagedNamesAreNeverWrittenThrough(t *testing.T) {
 	}
 }
 
-// TestSaveReplacesASymlinkDestination: the destination of an atomic replace
-// may itself be a symlink. rename(2) replaces the link, it does not follow it,
-// so a save cannot be redirected by planting one at the world file's own name.
-//
-// The consequence is deliberate and worth stating: a dimension file that an
-// operator symlinked onto another disk becomes a real file at its original
-// location on the first solid-mode save. Append mode is the other way round
-// (see TestAppendModeWritesThroughASymlinkedDimensionFile), because it opens
-// the file in place instead of replacing it.
+// TestSaveReplacesASymlinkDestination: rename(2) replaces a symlink and does
+// not follow it, so a link at the world file's name cannot redirect a save. A
+// dimension file an operator symlinked to another disk therefore becomes a
+// regular file on the first solid save.
 func TestSaveReplacesASymlinkDestination(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
-	// A dangling link, so following it would have to create the target: the
-	// question is not only whether an existing file survives but whether the
-	// save can be made to write outside the world directory at all.
+	// A dangling link: following it would create a file outside the world
+	// directory.
 	outside := filepath.Join(t.TempDir(), "victim")
 	symlinkOrSkip(t, outside, filepath.Join(dir, "overworld.pile"))
 
@@ -205,12 +188,9 @@ func TestSaveReplacesASymlinkDestination(t *testing.T) {
 	}
 }
 
-// TestAppendModeWritesThroughASymlinkedDimensionFile pins the deliberate
-// asymmetry. An indexed world is appended to in place — that is the whole
-// point of the mode — so the path is opened, not replaced, and a symlink there
-// is followed like any other. That is the caller's own file, named by the
-// caller, and refusing symlinked world files would break the ordinary reason
-// to have one (a dimension parked on another disk).
+// TestAppendModeWritesThroughASymlinkedDimensionFile: append mode opens the
+// dimension file in place, so it follows a symlink. This is deliberate: an
+// operator may keep a dimension on another disk.
 func TestAppendModeWritesThroughASymlinkedDimensionFile(t *testing.T) {
 	reg := testRegistry(t)
 	dir, store := t.TempDir(), t.TempDir()
@@ -252,9 +232,9 @@ func TestAppendModeWritesThroughASymlinkedDimensionFile(t *testing.T) {
 	}
 }
 
-// TestSnapshotNamesCannotEscape: a snapshot name is the one caller-supplied
-// string that becomes a path component, so it is the one place a traversal can
-// start. Every operation that takes one must reject the same set.
+// TestSnapshotNamesCannotEscape: a snapshot name is the only caller-supplied
+// string that becomes a path component. Every operation that takes one must
+// reject the same set.
 func TestSnapshotNamesCannotEscape(t *testing.T) {
 	bad := []string{
 		"", ".", "..", "../evil", "a/b", `a\b`, "/abs", "./x", "..",
@@ -293,10 +273,8 @@ func TestSnapshotNamesCannotEscape(t *testing.T) {
 	}
 }
 
-// TestCreatedFilesAndDirectoriesHaveTheIntendedMode pins the permission bits.
-// Files are staged 0644 and directories 0755, both less the process umask,
-// which is the conventional answer for a server's data directory: readable by
-// the operator's tooling, writable only by the owner.
+// TestCreatedFilesAndDirectoriesHaveTheIntendedMode: files are created 0644 and
+// directories 0755, both less the process umask.
 func TestCreatedFilesAndDirectoriesHaveTheIntendedMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permission bits are not meaningful here")
@@ -333,10 +311,9 @@ func TestCreatedFilesAndDirectoriesHaveTheIntendedMode(t *testing.T) {
 	}
 }
 
-// TestSavePreservesAnExistingFilesMode: a save replaces the destination inode,
-// so without help the file that lands carries the staging mode rather than the
-// one it replaced, and a world an operator had closed to 0600 quietly became
-// world-readable on its first save.
+// TestSavePreservesAnExistingFilesMode: a save replaces the inode, so it has to
+// copy the old mode. Otherwise a world closed to 0600 would become
+// world-readable.
 func TestSavePreservesAnExistingFilesMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permission bits are not meaningful here")
@@ -405,9 +382,8 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-// TestNoStagingFileSurvivesAFailedSave: a staging name left on disk is not
-// only litter. It is the next save's O_EXCL target, and it is a file whose
-// contents are a half-written world sitting beside a good one.
+// TestNoStagingFileSurvivesAFailedSave: a leftover staging file is a
+// half-written world, and it blocks the next save's O_EXCL create.
 func TestNoStagingFileSurvivesAFailedSave(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -419,9 +395,7 @@ func TestNoStagingFileSurvivesAFailedSave(t *testing.T) {
 	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Nether, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
 		t.Fatal(err)
 	}
-	// A directory at the destination makes the rename fail with everything
-	// before it having succeeded, which is the only way to reach the failure
-	// path without a fault-injecting filesystem.
+	// A directory at the destination makes only the final rename fail.
 	if err := os.MkdirAll(filepath.Join(dir, "nether.pile"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -440,10 +414,8 @@ func TestNoStagingFileSurvivesAFailedSave(t *testing.T) {
 	_ = p.Close()
 }
 
-// TestOpenRefusesADimensionFileThatIsADirectory: a world directory is not
-// necessarily one this process created. Every entry it reads by name may be
-// something other than a file, and the answer must be an error rather than a
-// panic or a silently empty world.
+// TestOpenRefusesADimensionFileThatIsADirectory: a directory at a dimension
+// file's name is an error, not a panic or an empty world.
 func TestOpenRefusesADimensionFileThatIsADirectory(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "overworld.pile"), 0o755); err != nil {

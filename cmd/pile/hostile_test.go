@@ -18,13 +18,10 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Hostile files and hostile arguments driven through the subcommands.
-//
-// The CLI is the surface a person points at a file somebody sent them, before
-// any server is involved, so its arguments are as much an input as the file is.
-// Everything here must fail with an error, refuse, or produce a bounded result;
-// nothing may panic, hang, or reserve memory the input does not justify.
-
+// hostileReg returns the finalized default registry. The tests in this file
+// drive hostile files and arguments through the subcommands: each must fail,
+// refuse or give a bounded result, and none may panic, hang or reserve memory
+// the input does not justify.
 func hostileReg(t testing.TB) world.BlockRegistry {
 	t.Helper()
 	reg := world.DefaultBlockRegistry
@@ -62,17 +59,10 @@ func solidColumn(t testing.TB, x, z int32) format.Column {
 	return format.Column{X: x, Z: z, Col: &chunk.Column{Chunk: ch}}
 }
 
-// TestRenderRefusesAWorldWhoseSpanWrapsInt32.
-//
-// The image size came from int32(maxCX-minCX)+1, and the difference of two
-// chunk coordinates does not fit an int32: a world holding one column at
-// X=-2147483648 and one at X=0 produced a width of -34359738352, which is not
-// above 8192 and so passed the "too large to render" test. image.Rect
-// canonicalises a negative rectangle into a positive one, so image.NewRGBA then
-// reserved four bytes per pixel of a 34,359,738,352 x 16 image: measured at
-// 2,199,023,190,016 bytes of heap from a 4,269-byte file holding two chunks. On
-// a machine that cannot reserve two terabytes of address space it is a fatal
-// out-of-memory instead.
+// TestRenderRefusesAWorldWhoseSpanWrapsInt32: the distance between two chunk
+// coordinates does not fit an int32. A wrapped span is negative, passes the
+// size check and makes image.NewRGBA reserve terabytes for a file of two
+// chunks.
 func TestRenderRefusesAWorldWhoseSpanWrapsInt32(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -80,8 +70,7 @@ func TestRenderRefusesAWorldWhoseSpanWrapsInt32(t *testing.T) {
 	}{
 		{"full int32 span", math.MinInt32, math.MaxInt32},
 		{"half int32 span", math.MinInt32, 0},
-		// Not a wrap: this span really is too large, and was refused before
-		// and after. It is here so the wrapping cases are not the only ones.
+		// No wrap here: this span is simply too large.
 		{"genuinely too large", math.MinInt32, -1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -106,8 +95,8 @@ func TestRenderRefusesAWorldWhoseSpanWrapsInt32(t *testing.T) {
 	}
 }
 
-// TestRenderStillRendersAnOrdinaryWorld is the other half: the bound must not
-// have been tightened onto worlds people actually have.
+// TestRenderStillRendersAnOrdinaryWorld: the size check does not refuse worlds
+// within it.
 func TestRenderStillRendersAnOrdinaryWorld(t *testing.T) {
 	dir := t.TempDir()
 	var cols []format.Column
@@ -138,10 +127,9 @@ func TestRenderStillRendersAnOrdinaryWorld(t *testing.T) {
 	}
 }
 
-// TestExtractRefusesAnUnrepresentableBox: `pile extract --max 4294967296,0,0`
-// used to never return. The span narrowed to int32 before it became a structure
-// size, so the size was 1 and the chunk loop underneath walked 268,435,457
-// positions.
+// TestExtractRefusesAnUnrepresentableBox: a box whose size does not fit an
+// int32 is refused. Narrowed, it would pass as size 1 while the chunk loop
+// walked the full span.
 func TestExtractRefusesAnUnrepresentableBox(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -169,23 +157,22 @@ func TestExtractRefusesAnUnrepresentableBox(t *testing.T) {
 	}
 }
 
-// TestPruneHandlesExtremeBounds: --bounds is four integers from the command
-// line, and every one of them may be at its limit, inverted, malformed or
-// missing. What survives is asserted rather than merely that nothing failed,
-// because "no error" is true of a prune that kept the wrong chunks.
+// TestPruneHandlesExtremeBounds: --bounds values may be at their limits,
+// inverted, malformed or missing. The surviving chunks are checked, because a
+// prune that kept the wrong ones also returns no error.
 func TestPruneHandlesExtremeBounds(t *testing.T) {
 	const maxI = "9223372036854775807"
 	const minI = "-9223372036854775808"
 	for _, c := range []struct {
 		bounds  string
 		wantErr bool
-		// keep is the set of chunk X coordinates that must survive, of the two
-		// the fixture holds: (0,0) and (1000,1000).
+		// keep holds the chunk X coordinates that must survive, of (0,0) and
+		// (1000,1000).
 		keep []int32
 	}{
 		{bounds: minI + "," + minI + "," + maxI + "," + maxI, keep: []int32{0, 1000}},
 		{bounds: "0,0," + maxI + "," + maxI, keep: []int32{0, 1000}},
-		// Inverted: the box is normalised, so it is the same box as above.
+		// Inverted: normalised to the box above.
 		{bounds: maxI + "," + maxI + ",0,0", keep: []int32{0, 1000}},
 		{bounds: "0,0,15,15", keep: []int32{0}},
 		{bounds: "16000,16000,16015,16015", keep: []int32{1000}},
@@ -234,13 +221,9 @@ func TestPruneHandlesExtremeBounds(t *testing.T) {
 	}
 }
 
-// TestMoveHandlesExtremeOffsets: --by takes three integers with no range of
-// their own, and the offset is applied to every position in the world.
-//
-// The vertical cases go through pile.MoveWorld rather than cmdMove because the
-// clip refusal is an os.Exit(1) in the command, which a test in this process
-// cannot survive. What is under test is the arithmetic, which is the same on
-// both sides of that call.
+// TestMoveHandlesExtremeOffsets: --by takes any three integers. The vertical
+// cases call pile.MoveWorld directly, because cmdMove reports a clip with
+// os.Exit(1).
 func TestMoveHandlesExtremeOffsets(t *testing.T) {
 	for _, by := range []string{
 		"9223372036854775807,0,0",
@@ -277,10 +260,8 @@ func TestMoveHandlesExtremeOffsets(t *testing.T) {
 		})
 	}
 
-	// A horizontal offset that no longer fits the format's 32-bit position
-	// fields must be refused rather than narrowed: a silent narrowing would put
-	// columns at coordinates nobody asked for and collide two of them onto one
-	// key, which is chunks quietly lost.
+	// An offset past the 32-bit position fields must be refused: narrowing
+	// could put two columns on one key and lose chunks.
 	for _, dx := range []int{1 << 31, 1 << 40, math.MaxInt64, math.MinInt64} {
 		dir := t.TempDir()
 		writeWorldAt(t, filepath.Join(dir, "overworld.pile"),
@@ -301,8 +282,8 @@ func TestMoveHandlesExtremeOffsets(t *testing.T) {
 		}
 	}
 
-	// A vertical offset no column can survive must be reported as a clip, with
-	// counts, rather than wrapping into a plausible-looking small move.
+	// A vertical offset no column survives is reported as a clip, not wrapped
+	// to a small move.
 	for _, dy := range []int{math.MaxInt64, math.MinInt64, 1 << 40} {
 		dir := t.TempDir()
 		writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -317,8 +298,8 @@ func TestMoveHandlesExtremeOffsets(t *testing.T) {
 }
 
 // TestEveryCommandRefusesGarbage drives every subcommand at a file that is not
-// a pile file, and at a directory that holds one. None may panic, and none may
-// report success.
+// a pile file and at a directory holding one. Each must return an error without
+// panicking.
 func TestEveryCommandRefusesGarbage(t *testing.T) {
 	junk := []struct {
 		name    string
@@ -337,9 +318,8 @@ func TestEveryCommandRefusesGarbage(t *testing.T) {
 		{"inspect", func(dir, file, out string) error { return cmdInspect([]string{file}) }},
 		{"verify", func(dir, file, out string) error { return cmdVerify([]string{file}) }},
 		{"stats", func(dir, file, out string) error { return cmdStats([]string{file}) }},
-		// cmdCheck exits the process when it finds unresolved states, but every
-		// shape here fails before that, which is the point: a garbage file must
-		// be an error and not an exit code about block states.
+		// cmdCheck exits the process on unresolved states, but garbage must
+		// fail before that.
 		{"check", func(dir, file, out string) error { return cmdCheck([]string{file}) }},
 		{"compact", func(dir, file, out string) error { return cmdCompact([]string{file}) }},
 		{"mode", func(dir, file, out string) error { return cmdMode([]string{file, "indexed"}) }},
@@ -380,10 +360,8 @@ func TestEveryCommandRefusesGarbage(t *testing.T) {
 	}
 }
 
-// TestCommandsHonourTheDecodeCeiling: the README tells a reader to reach for
-// pile.MaxDecodedBytes when opening worlds they did not write, and the CLI is
-// the first thing they point at such a world. Every command that decodes chunk
-// content has to have the same dial, and it has to actually reach the reader.
+// TestCommandsHonourTheDecodeCeiling: every command that decodes chunks takes
+// --max-decoded, and the value reaches the reader.
 func TestCommandsHonourTheDecodeCeiling(t *testing.T) {
 	dir := t.TempDir()
 	var cols []format.Column
@@ -426,16 +404,15 @@ func TestCommandsHonourTheDecodeCeiling(t *testing.T) {
 			}
 		})
 	}
-	// And with no ceiling the same world is fine, so the flag is a policy dial
-	// and not a new validity rule.
+	// Without a ceiling the same world is fine: the flag is a policy, not a
+	// validity rule.
 	if err := cmdVerify([]string{file}); err != nil {
 		t.Fatalf("the world does not verify without a ceiling: %v", err)
 	}
 }
 
-// TestApplyRefusesAHostilePatch: a .pilepatch is a file somebody sends you, and
-// its header fields are counts and lengths this tool reads before it has the
-// bytes they promise.
+// TestApplyRefusesAHostilePatch: a patch's header holds counts and lengths that
+// are read before the bytes they promise.
 func TestApplyRefusesAHostilePatch(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -474,9 +451,8 @@ func TestApplyRefusesAHostilePatch(t *testing.T) {
 	}
 }
 
-// TestOriginRefusesAnUnrepresentableAnchor: --set takes three integers and the
-// anchor is three int32s on the wire. A value that does not fit used to be
-// narrowed silently, so the tool reported an anchor it had not set.
+// TestOriginRefusesAnUnrepresentableAnchor: the anchor is three int32s on the
+// wire, so a --set value that does not fit is refused rather than narrowed.
 func TestOriginRefusesAnUnrepresentableAnchor(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -501,9 +477,8 @@ func TestOriginRefusesAnUnrepresentableAnchor(t *testing.T) {
 	}
 }
 
-// TestPileFilesRefusesADirectoryOfNonPileFiles: `pile verify some/dir` globs
-// *.pile, and a directory holding none must say so rather than reporting
-// success over an empty list.
+// TestPileFilesRefusesADirectoryOfNonPileFiles: a directory without *.pile
+// files is an error, not a success over an empty list.
 func TestPileFilesRefusesADirectoryOfNonPileFiles(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "readme.txt"), []byte("hi"), 0o644); err != nil {
@@ -517,10 +492,9 @@ func TestPileFilesRefusesADirectoryOfNonPileFiles(t *testing.T) {
 	}
 }
 
-// TestPasteRefusesAnUnaddressablePosition: --at is three integers, and the
-// chunk keys the paste writes are int32. A position outside that range used to
-// be narrowed silently: the structure landed at coordinates nobody asked for,
-// and two of its columns could collide onto one key.
+// TestPasteRefusesAnUnaddressablePosition: chunk keys are int32, so an --at
+// outside their range is refused. Narrowed, two columns could collide on one
+// key.
 func TestPasteRefusesAnUnaddressablePosition(t *testing.T) {
 	src := t.TempDir()
 	writeWorldAt(t, filepath.Join(src, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -552,23 +526,15 @@ func TestPasteRefusesAnUnaddressablePosition(t *testing.T) {
 	}
 }
 
-// emptyColumn is a stored column with nothing in it: what a converted world
-// carries by the thousand where a map's spawn area was pre-generated and never
-// built on.
+// emptyColumn is a stored column that holds nothing.
 func emptyColumn(t testing.TB, x, z int32) format.Column {
 	t.Helper()
 	return format.Column{X: x, Z: z, Col: &chunk.Column{Chunk: chunk.New(hostileReg(t), cube.Range{0, 15})}}
 }
 
-// TestRenderIgnoresEmptyColumnsWhenSizingTheImage.
-//
-// The bounding box was measured over every stored column while the render loop
-// drew only non-air surfaces, so a column that contributes no pixel still set
-// the image's width. Converted Bedrock worlds carry those in bulk: a Skywars
-// map arrived with 5 041 empty chunks at the origin and the map itself at chunk
-// X 5 405, which measured 88 192 pixels wide and was refused outright -- and
-// had the ceiling been higher it would have written a 412 MB image that was
-// blank apart from one corner.
+// TestRenderIgnoresEmptyColumnsWhenSizingTheImage: columns that draw no pixel
+// must not widen the image. Converted worlds can hold thousands of them, far
+// from the map itself.
 func TestRenderIgnoresEmptyColumnsWhenSizingTheImage(t *testing.T) {
 	dir := t.TempDir()
 	cols := []format.Column{solidColumn(t, 5405, 0), solidColumn(t, 5406, 0)}
@@ -598,9 +564,8 @@ func TestRenderIgnoresEmptyColumnsWhenSizingTheImage(t *testing.T) {
 	}
 }
 
-// TestRenderReportsAWorldWithNothingToDraw: once the box is measured over
-// drawing columns there may be none, and a blank PNG of no stated size is a
-// worse answer than saying so.
+// TestRenderReportsAWorldWithNothingToDraw: a world with only empty columns is
+// an error, not a blank PNG.
 func TestRenderReportsAWorldWithNothingToDraw(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"),
@@ -614,30 +579,21 @@ func TestRenderReportsAWorldWithNothingToDraw(t *testing.T) {
 	}
 }
 
-// TestPruneEmptyKeepsEverythingThatIsNotAir.
-//
-// Bedrock writes a chunk record for every chunk that has ever entered
-// simulation, so a converted minigame map arrives mostly air: one Skywars map
-// held 10 225 columns of which 68 contained a block. They cost 700 bytes on
-// disk, where they are identical and compress away, and 54 MB in memory once a
-// server loads them, which is the reason --empty exists.
-//
-// Dropping a chunk is not the same as never storing one -- an absent chunk
-// sends the server to its generator -- so this is opt-in, and everything that
-// is not literally air has to survive it.
+// TestPruneEmptyKeepsEverythingThatIsNotAir: --empty drops only columns that
+// hold nothing. A dropped chunk is regenerated by the server, so anything else
+// must survive.
 func TestPruneEmptyKeepsEverythingThatIsNotAir(t *testing.T) {
 	reg := hostileReg(t)
 	stone := reg.BlockRuntimeID(nil) + 1
 
-	// An empty column carrying a block entity: the blocks are gone but the
-	// entry is not recoverable from anything else in the file.
+	// An empty column with a block entity, which nothing else in the file could
+	// restore.
 	withBE := emptyColumn(t, 2, 0)
 	withBE.Col.BlockEntities = []chunk.BlockEntity{
 		{Pos: cube.Pos{32, 1, 0}, Data: map[string]any{"id": "minecraft:chest"}},
 	}
-	// A waterlogged-only section: layer 0 is uniform air and layer 1 holds the
-	// block. Two storages, so it is not empty -- the case the format spends a
-	// rule on, and the one a naive "is the surface air" test would delete.
+	// Waterlogged only: layer 0 is uniform air and layer 1 holds the block, so
+	// the section has two storages and is not empty (§4.3).
 	waterlogged := emptyColumn(t, 3, 0)
 	waterlogged.Col.Chunk.SetBlock(0, 1, 0, 1, stone)
 	// An empty column carrying chunk user data.
@@ -675,8 +631,7 @@ func TestPruneEmptyKeepsEverythingThatIsNotAir(t *testing.T) {
 	}
 }
 
-// TestPruneRequiresAFilter: --bounds stopped being mandatory when --empty
-// arrived, so the two must not have left a form that drops nothing silently.
+// TestPruneRequiresAFilter: prune needs --bounds or --empty.
 func TestPruneRequiresAFilter(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{solidColumn(t, 0, 0)})
@@ -685,14 +640,9 @@ func TestPruneRequiresAFilter(t *testing.T) {
 	}
 }
 
-// TestRenderBoundsPicksOneOfSeveralBuilds.
-//
-// A converted world is not always one map. A CubeCraft BedWars export turned
-// out to hold five separate builds spread over 20 752 blocks of Z -- two of
-// them quad maps, one a garden, none of them air -- so the bounding box was
-// genuine and --empty had nothing to drop. Without a way to say which one you
-// meant, the only answer the command could give was that the world was too
-// large.
+// TestRenderBoundsPicksOneOfSeveralBuilds: a world can hold several distant
+// builds that together are too large to render, and --bounds selects one of
+// them.
 func TestRenderBoundsPicksOneOfSeveralBuilds(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{
@@ -701,7 +651,7 @@ func TestRenderBoundsPicksOneOfSeveralBuilds(t *testing.T) {
 		solidColumn(t, 0, 1000), // a second build, 16 000 blocks away
 	})
 
-	// Whole world: refused, and the message has to name the way out.
+	// The whole world is refused, and the message names --bounds.
 	err := cmdRender([]string{"-o", filepath.Join(dir, "all.png"), dir})
 	if err == nil {
 		t.Fatal("a world spanning 16 000 blocks was rendered")
@@ -727,21 +677,16 @@ func TestRenderBoundsPicksOneOfSeveralBuilds(t *testing.T) {
 		t.Errorf("image is %dx%d, want 32x16", cfg.Width, cfg.Height)
 	}
 
-	// A box with nothing in it says so rather than writing an empty image.
+	// A box with nothing in it is an error, not an empty image.
 	err = cmdRender([]string{"--bounds", "5000,5000,5100,5100", "-o", filepath.Join(dir, "n.png"), dir})
 	if err == nil || !strings.Contains(err.Error(), "nothing to render") {
 		t.Fatalf("an empty box gave %v", err)
 	}
 }
 
-// TestPruneEmptyKeepsColumnsAtTheEdgeOfTheWorld.
-//
-// prune shares its box filter with render, and the box that means "everywhere"
-// was written with int32 bounds while the columns are compared in block
-// coordinates. A column at chunk X math.MinInt32 begins at block
-// -34 359 738 368, which is below math.MinInt32, so the filter placed it
-// outside the everywhere-box: prune --empty, given no --bounds at all, would
-// have deleted it for being out of range.
+// TestPruneEmptyKeepsColumnsAtTheEdgeOfTheWorld: the default box is in block
+// coordinates, where chunk X math.MinInt32 starts at -34 359 738 368. Bounds
+// limited to int32 would delete that column.
 func TestPruneEmptyKeepsColumnsAtTheEdgeOfTheWorld(t *testing.T) {
 	dir := t.TempDir()
 	writeWorldAt(t, filepath.Join(dir, "overworld.pile"), []format.Column{
@@ -768,12 +713,8 @@ func TestPruneEmptyKeepsColumnsAtTheEdgeOfTheWorld(t *testing.T) {
 	}
 }
 
-// TestRenderRefusalListsTheBuildsItFound.
-//
-// "pick one with --bounds" is half an answer if nothing says which boxes exist:
-// the coordinates are in the file, and finding them otherwise means writing a
-// program, which is what it took the first time a five-build CubeCraft export
-// turned up here.
+// TestRenderRefusalListsTheBuildsItFound: the refusal lists the --bounds box of
+// each build.
 func TestRenderRefusalListsTheBuildsItFound(t *testing.T) {
 	dir := t.TempDir()
 	cols := []format.Column{
@@ -791,13 +732,13 @@ func TestRenderRefusalListsTheBuildsItFound(t *testing.T) {
 	if !strings.Contains(msg, "3 separate places") {
 		t.Errorf("the refusal did not count the builds:\n%s", msg)
 	}
-	// The largest is listed first, and every line must be a box that works.
+	// The largest is listed first.
 	for _, want := range []string{"--bounds 0,0,31,31", "--bounds 0,16000,15,16015", "--bounds 14400,0,14415,15"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("the refusal is missing %q:\n%s", want, msg)
 		}
 	}
-	// Feeding a listed box back in has to render, which is the whole promise.
+	// A listed box has to render.
 	out := filepath.Join(dir, "one.png")
 	if err := cmdRender([]string{"--bounds", "0,0,31,31", "-o", out, dir}); err != nil {
 		t.Fatalf("a box the refusal suggested did not render: %v", err)

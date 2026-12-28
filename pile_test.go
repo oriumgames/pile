@@ -31,14 +31,8 @@ func testRegistry(t testing.TB) world.BlockRegistry {
 }
 
 // testColumn builds a filled column for the chunk position it will be stored
-// at, defaulting to the origin.
-//
-// The position matters: a block entity's position is absolute, and a record
-// stores its x and z as one packed nibble pair, so a block entity outside the
-// column it is stored in has no representation. The writer used to fold it back
-// in silently — this fixture's (3,1,5) chest, stored at chunk (1,2), was written
-// and read back as (19,1,37) — and now refuses instead. Every caller that stores
-// away from the origin has to say where.
+// at, by default the origin. The position matters because block entity
+// positions are absolute, and the writer refuses one outside its column.
 func testColumn(t testing.TB, reg world.BlockRegistry, at ...world.ChunkPos) *chunk.Column {
 	t.Helper()
 	pos := world.ChunkPos{0, 0}
@@ -189,10 +183,7 @@ func TestReadOnly(t *testing.T) {
 }
 
 // TestReadOnlyRefusesEveryMutator: every method that changes state has its own
-// read-only guard, and Save's guard covers only itself. Snapshot, Rollback and
-// DeleteSnapshot write to disk directly, and the setters change what the
-// provider reports whether or not a save follows, so a test on Save alone
-// leaves ten guards with nothing behind them.
+// read-only guard, so each one is tested.
 func TestReadOnlyRefusesEveryMutator(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -294,10 +285,9 @@ func worldFingerprint(t *testing.T, dir string) map[string]uint64 {
 	return out
 }
 
-// TestSaveSkipsCleanDimensions: a dimension that is on disk, unchanged, and
-// whose world metadata is unchanged is not rewritten. The bytes would be
-// identical either way — the world encodes deterministically — so the only
-// thing that can show it is that no file was replaced.
+// TestSaveSkipsCleanDimensions: an unchanged dimension is not rewritten. The
+// encoding is deterministic, so only the file being replaced, not its bytes,
+// can show a rewrite.
 func TestSaveSkipsCleanDimensions(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -328,7 +318,7 @@ func TestSaveSkipsCleanDimensions(t *testing.T) {
 		t.Fatalf("a clean dimension was rewritten: mtime moved to %v", st.ModTime())
 	}
 
-	// And a dirty one still is, so the skip is not simply refusing every save.
+	// A dirty one is rewritten.
 	if err := p.StoreColumn(world.ChunkPos{1, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{1, 0})); err != nil {
 		t.Fatal(err)
 	}
@@ -375,8 +365,7 @@ func TestSkipAndFilters(t *testing.T) {
 	}
 }
 
-// tickColumn is testColumn plus a scheduled update and a distinctive biome,
-// so a test can exercise the store categories testColumn leaves empty.
+// tickColumn is testColumn plus a scheduled update and a distinctive biome.
 func tickColumn(t testing.TB, reg world.BlockRegistry) *chunk.Column {
 	t.Helper()
 	col := testColumn(t, reg)
@@ -386,14 +375,12 @@ func tickColumn(t testing.TB, reg world.BlockRegistry) *chunk.Column {
 	return col
 }
 
-// TestStoreSkipMaskCoversEveryCategory: SkipMask has five bits and the store
-// path acts on four of them in four separate branches. The existing fixture
-// set two and carried no scheduled update and no chunk user data, so three of
-// the four could be disabled with the suite still green.
+// TestStoreSkipMaskCoversEveryCategory: the store path acts on each SkipMask
+// category in its own branch, so the fixture carries all of them.
 func TestStoreSkipMaskCoversEveryCategory(t *testing.T) {
 	reg := testRegistry(t)
 
-	// First, without any skipping, so the fixture is known to carry all four.
+	// Without skipping, the fixture must carry all four categories.
 	plain := t.TempDir()
 	p, err := Open(plain)
 	if err != nil {
@@ -429,8 +416,8 @@ func TestStoreSkipMaskCoversEveryCategory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// User data attaches to a stored column, and the store is what drops it,
-	// so the second store is the one under test.
+	// User data attaches to a stored column and is dropped by a store, so the
+	// second store is the one under test.
 	if err := r.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, tickColumn(t, reg)); err != nil {
 		t.Fatal(err)
 	}
@@ -467,8 +454,8 @@ func TestStoreSkipMaskCoversEveryCategory(t *testing.T) {
 	}
 }
 
-// TestFilterEntityDropsOnStore: FilterEntity sits in the else arm of
-// SkipEntities, so a fixture that sets SkipEntities can never reach it.
+// TestFilterEntityDropsOnStore: FilterEntity runs only when SkipEntities is not
+// set, so it needs a fixture of its own.
 func TestFilterEntityDropsOnStore(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -502,10 +489,8 @@ func TestFilterEntityDropsOnStore(t *testing.T) {
 	}
 }
 
-// TestStoreLightAndSkipBiomesReachTheWriter: both options are carried into the
-// encoder's Options by one field each in the save path, and nothing else
-// carries them, so a suite that never asserts on the resulting file cannot see
-// either field go.
+// TestStoreLightAndSkipBiomesReachTheWriter: both options reach the encoder, as
+// the resulting file shows.
 func TestStoreLightAndSkipBiomesReachTheWriter(t *testing.T) {
 	reg := testRegistry(t)
 	desert, ok := world.BiomeByName("desert")
@@ -519,8 +504,7 @@ func TestStoreLightAndSkipBiomesReachTheWriter(t *testing.T) {
 	}
 	col := testColumn(t, reg)
 	col.Chunk.SetBiome(0, -60, 0, uint32(desert.EncodeBiome()))
-	// StoreLight only claims light the records actually carry, so the column
-	// has to hold some.
+	// StoreLight is only recorded if a column holds light.
 	chunk.LightArea([]*chunk.Chunk{col.Chunk}, 0, 0).Fill()
 	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
 		t.Fatal(err)
@@ -536,8 +520,7 @@ func TestStoreLightAndSkipBiomesReachTheWriter(t *testing.T) {
 		t.Fatalf("StoreLight did not reach the writer: flags %#x", flags)
 	}
 
-	// SkipBiomes, in its own world so the two assertions cannot borrow each
-	// other's file.
+	// In its own world, so the two assertions cannot share a file.
 	nobio := t.TempDir()
 	q, err := Open(nobio, Skip(SkipBiomes))
 	if err != nil {

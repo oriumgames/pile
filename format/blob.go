@@ -25,11 +25,10 @@ type secData struct {
 	idx []uint16
 }
 
-// extractStorage reads a PalettedStorage into secData via the unsafe mirror:
-// the packed index words are unpacked directly and the palette is compacted
-// to used entries only, so uncompacted storages (biomes, live chunks) still
-// produce canonical output. add maps a palette value (block runtime ID or
-// biome ID) to a build-order global palette index, counting the reference.
+// extractStorage reads a PalettedStorage into secData via the unsafe mirror,
+// compacting the palette to used entries so uncompacted storages still produce
+// canonical output. add maps a palette value (block runtime ID or biome ID) to a
+// build-order global palette index, counting the reference.
 func extractStorage(storage *chunk.PalettedStorage, add func(v uint32) uint32) secData {
 	palette, bits, words := storageRaw(storage)
 	if len(palette) == 0 {
@@ -77,10 +76,9 @@ func (sd secData) uniform() (uint32, bool) {
 	return 0, false
 }
 
-// canonicalBlob encodes secData as a canonical section blob: global references
-// remapped through the finalized palette order, sorted ascending, indices
-// remapped accordingly. Identical content therefore yields identical bytes
-// regardless of the order values were first seen in.
+// canonicalBlob encodes secData as a canonical section blob (§3.3), with global
+// references remapped through the finalized palette order. Identical content
+// yields identical bytes whatever order values were first seen in.
 func canonicalBlob(sd secData, remap []uint32) []byte {
 	final := make([]uint32, len(sd.pal))
 	for i, b := range sd.pal {
@@ -96,12 +94,9 @@ func canonicalBlob(sd secData, remap []uint32) []byte {
 		return int(final[a]) - int(final[b])
 	})
 
-	// Two local entries can point at one global entry: the global palette
-	// merges states that encode identically, so distinct runtime IDs that
-	// describe the same state arrive here already collapsed. Local references
-	// must strictly ascend, so the duplicates are folded away here too. Left
-	// in, they would emit a reference twice (which readers reject) and could
-	// hold a section at a wider index than its true entry count needs.
+	// Fold duplicates: the global palette merges states that encode identically,
+	// so two local entries can point at one global entry. Left in, they would
+	// repeat a reference, which readers reject, and could widen the indices.
 	inv := make([]uint16, len(final))
 	refs := make([]uint32, 0, len(final))
 	for _, oldLocal := range order {
@@ -197,9 +192,8 @@ func decodeOneBlob(r *reader) (decBlob, error) {
 	if pn == 0 {
 		return decBlob{}, corruptf("empty section palette in blob")
 	}
-	// A reference is at least one byte and the width code follows them, so a
-	// count larger than what is left cannot be honest. Sizing the slice from
-	// the declared count alone let four bytes of input ask for 65,536 entries.
+	// A reference is at least one byte, so a larger count cannot be honest and
+	// must not size the slice.
 	if pn > r.remaining() {
 		return decBlob{}, corruptf("section palette count %d exceeds input", pn)
 	}
@@ -212,8 +206,7 @@ func decodeOneBlob(r *reader) (decBlob, error) {
 		if v > maxPalette {
 			return decBlob{}, corruptf("palette reference %d out of range", v)
 		}
-		// Canonical form: references ascend strictly, so a section has
-		// exactly one encoding and duplicates cannot hide.
+		// Canonical form: references ascend strictly (§3.3).
 		if j > 0 && uint32(v) <= refs[j-1] {
 			return decBlob{}, corruptf("section palette references are not strictly ascending")
 		}
@@ -231,19 +224,13 @@ func decodeOneBlob(r *reader) (decBlob, error) {
 		}
 	case widthU8:
 		if pn == 1 {
-			// The rule is "width is 0 if and only if paletteN is 1". Only the
-			// forward direction was checked, so a uniform section could also
-			// be written with a byte index array of 4096 zeroes: a second
-			// encoding of the same section, which is the one thing a canonical
-			// blob may not have.
+			// §3.3: width is 0 if and only if paletteN is 1. Byte indices here
+			// would be a second encoding of a uniform section.
 			return decBlob{}, corruptf("single-entry palette must use the uniform width")
 		}
-		// A byte index cannot name an entry past 255, so a wider palette always
-		// leaves one unnamed and §3.3's used-entry rule below refuses it anyway:
-		// there is no input this condition alone rejects. It is kept as a cheap
-		// pre-bound, not as enforcement -- it refuses before the 4096-byte scan
-		// and the pn-sized bitmap that rule needs -- and it is the one that names
-		// the width relation in its message.
+		// The used-entry rule below would refuse this anyway, since a byte index
+		// cannot name an entry past 255. This is a cheap pre-bound that avoids the
+		// index scan and names the width relation in its message.
 		if pn > 256 {
 			return decBlob{}, corruptf("u8 indices with %d palette entries", pn)
 		}
@@ -251,11 +238,7 @@ func decodeOneBlob(r *reader) (decBlob, error) {
 			return decBlob{}, err
 		}
 	case widthU16:
-		// pn == 1 is not tested separately here as it is for widthU8: it is
-		// covered by the same condition that refuses every other palette too
-		// small for 16-bit indices, so a check for it could not fail. The
-		// widthU8 arm needs its own because a single-entry palette passes its
-		// upper bound.
+		// This also covers pn == 1.
 		if pn <= 256 {
 			return decBlob{}, corruptf("non-minimal index width for %d palette entries", pn)
 		}
@@ -265,19 +248,11 @@ func decodeOneBlob(r *reader) (decBlob, error) {
 	default:
 		return decBlob{}, corruptf("unknown index width %d", width)
 	}
-	// Canonical form: the local palette holds only entries the indices actually
-	// use. An unused entry is not merely dead weight two writers could differ
-	// on; it hides what the section really is. A blob whose palette is
-	// [air, stone] with all 4096 indices zero is uniform air, and every rule
-	// that turns on uniformity -- §4.3's "an all-air section MUST be absent",
-	// §4.3's trailing-all-air-layer rule, §4.7's uniform-default biome omission
-	// -- reads the palette length to decide. With an unused entry admitted,
-	// each of those is bypassed by padding the palette, so this check is what
-	// makes them hold at all.
-	//
-	// An index at or past paletteN marks nothing here and is rejected where the
-	// section is applied; two entries cannot both be justified by one index, so
-	// a blob that survives this has a use for every entry it declares.
+	// Canonical form: the palette holds only entries the indices use (§3.3). Every
+	// rule that turns on uniformity (all-air sections and trailing layers in §4.3,
+	// the default biome in §4.7) reads the palette length, so padding the palette
+	// would bypass it. An index at or past paletteN marks nothing here and is
+	// rejected where the section is applied.
 	if idx != nil {
 		used := make([]bool, pn)
 		unseen := pn
@@ -316,19 +291,13 @@ func decodeBlobTable(r *reader) ([]decBlob, error) {
 	if n > r.remaining()/3+1 {
 		return nil, corruptf("blob table count %d exceeds input", n)
 	}
-	// The count is bounded by the input, and that is not the same as bounding
-	// the allocation: a decBlob is 56 bytes, and a map entry and a span are
-	// another forty between them, so three bytes of input reserved about a
-	// hundred here and a 1,634-byte file asked for 2.42 GiB before a single
-	// blob was parsed. Cap every hint and let append and the map grow, which
-	// costs one reallocation on a file that really does hold that many blobs.
+	// Bounding the count by the input does not bound the allocation: three bytes
+	// of input would reserve about a hundred here. Cap every hint and let append
+	// and the map grow.
 	hint := min(n, maxPrealloc)
 	blobs := make([]decBlob, 0, hint)
-	// Duplicate detection by hash over spans of the body, not by copying every
-	// blob into a map key: a section blob is 4 KiB or 8 KiB of indices, so
-	// keying on the bytes made reading a file cost more than the file. The
-	// xxhash-then-compare prefilter is the one blobTable.add already uses to
-	// deduplicate on the way in.
+	// Detect duplicates by hash over spans of the body, then compare: keying a map
+	// on the bytes would copy every 4 or 8 KiB blob.
 	seen := make(map[uint64][]int, hint)
 	spans := make([][2]int, 0, hint)
 	for i := range n {
@@ -339,10 +308,7 @@ func decodeBlobTable(r *reader) ([]decBlob, error) {
 		}
 		raw := r.b[start:r.off]
 		h := xxhash.Sum64(raw)
-		// The table exists to store identical bytes once, so a repeat is a
-		// second encoding of the same file. A reader can check this even
-		// though it cannot check the palette's order, and where it can check
-		// it should.
+		// A repeated blob is a second encoding of the same file (§3.4).
 		for _, prev := range seen[h] {
 			if bytes.Equal(r.b[spans[prev][0]:spans[prev][1]], raw) {
 				return nil, corruptf("blob %d repeats blob %d", i, prev)

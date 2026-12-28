@@ -1,30 +1,12 @@
 package format
 
-// A second reader, written from format.md rather than from the encoder.
+// A second reader written from format.md, not from the encoder, so a change made to
+// both halves of the codec cannot pass unnoticed. It records a named span for every
+// byte, requires them to tile the file, checks the spec's validity rules itself, and
+// pins field offsets and widths.
 //
-// The conformance vectors would prove very little if they were only decoded by
-// the decoder that wrote them: a change made in both halves at once would move
-// the bytes and every test would stay green. This file therefore parses a
-// vector the way an independent implementer would, from the layout tables in
-// the specification, and records a named span for every byte it consumes. The
-// vector test then checks three things a round trip cannot:
-//
-//   - that the spans tile the file exactly, so no vecField was added, dropped or
-//     reordered without a test noticing;
-//   - that the spec's own validity rules (varint minimality, bitset padding,
-//     blob canonicality, Morton ordering, NBT key order) hold on the bytes,
-//     independent of what decode.go checks;
-//   - that specific fields sit at specific offsets with specific widths, which
-//     is what the vector documentation quotes.
-//
-// It deliberately shares nothing with the production reader but xxhash, and
-// restates the specification's constants as literals so a change to
-// format.go's constants shows up as a disagreement rather than as agreement.
-//
-// It handles uncompressed solid files only (kind 0 and 1, mode 0). Every
-// positive vector is written uncompressed for exactly that reason: compressed
-// bytes are not part of the format's identity (§4.8), so there is nothing in
-// them for a conformance vector to pin.
+// It shares only xxhash with the production reader and restates constants as
+// literals. It handles uncompressed solid files only (kind 0 and 1, mode 0).
 
 import (
 	"errors"
@@ -38,12 +20,8 @@ import (
 // Specification constants, restated from format.md rather than imported from
 // format.go. If the two ever disagree, a vector fails.
 const (
-	// vecSpecVersion is the version §2.1 says a header carries. It is written
-	// out rather than taken from format.Version on purpose: this walker is the
-	// arbiter a second implementation checks itself against, and an arbiter
-	// derived from the thing it arbitrates proves nothing. Bumping the format
-	// therefore means editing this line by hand — TestWalkerVersionMatchesFormat
-	// is what makes that a failing test rather than a step someone misses.
+	// vecSpecVersion is §2.1's version, deliberately not format.Version: a bump must edit
+	// this line, and TestWalkerVersionMatchesFormat fails until it does.
 	vecSpecVersion = 2
 
 	vecHeaderSize = 16
@@ -54,10 +32,7 @@ const (
 	vecFlagReserved2    = uint32(1) << 2
 	vecFlagDefaultBiome = uint32(1) << 3
 	vecFlagUncompressed = uint32(1) << 4
-	// Bits 5-7 held a dimension field and are reserved now. The walker keeps
-	// its own literal rather than importing the mask, for the same reason it
-	// keeps every other constant: a reader derived from the decoder cannot
-	// contradict the decoder.
+	// Bits 5-7 are reserved; a literal, like every constant here.
 	vecReservedDimBits   = uint32(0b111) << 5
 	vecDefaultBiomeShift = 16
 	// Bits 8-15 are reserved (§2.3) and bit 2 with them.
@@ -145,9 +120,7 @@ type vecRecord struct {
 	ticks         int
 }
 
-// look returns the span at path, failing loudly when the walker never
-// recorded one: a test asserting on a vecField that does not exist is a test
-// asserting nothing.
+// look returns the span at path, or an error if the walker never recorded it.
 func (l *vecLayout) look(path string) (vecSpan, error) {
 	s, ok := l.index[path]
 	if !ok {
@@ -207,9 +180,7 @@ func (r *vecReader) fixed(path string, n int) (uint64, error) {
 	return v, nil
 }
 
-// uvarint decodes an unsigned LEB128 and enforces §1's minimality rule: a
-// value whose final byte is zero after a continuation byte is overlong, and
-// two byte sequences would denote one number.
+// uvarint decodes unsigned LEB128, enforcing §1's minimality rule.
 func (r *vecReader) uvarint(path string) (uint64, error) {
 	var v uint64
 	var shift uint
@@ -253,9 +224,7 @@ func (r *vecReader) svarint(path string) (int64, error) {
 	return v, nil
 }
 
-// str reads a length-prefixed UTF-8 string, enforcing §1's ceiling and the
-// requirement that the bytes decode: palettes are ordered by byte comparison,
-// so an implementation that decodes before comparing must see the same bytes.
+// str reads a length-prefixed string, enforcing §1's ceiling and UTF-8 validity.
 func (r *vecReader) str(path string) (string, error) {
 	n, err := r.uvarint(path + ".len")
 	if err != nil {
@@ -291,8 +260,7 @@ func (r *vecReader) blob(path string) ([]byte, error) {
 	return r.take(path, int(n))
 }
 
-// bitset reads ceil(n/8) bytes and enforces that the padding bits above n are
-// zero, so one set of presence bits has one encoding.
+// bitset reads ceil(n/8) bytes and requires zero padding bits.
 func (r *vecReader) bitset(path string, n int) ([]byte, error) {
 	b, err := r.take(path, (n+7)/8)
 	if err != nil {
@@ -399,9 +367,8 @@ func vecWalk(file []byte) (*vecLayout, error) {
 		return nil, errors.New("the vector walker handles uncompressed bodies only")
 	}
 
-	// §2.2 Footer, 44 bytes at the end. Parsed before the body so its bytes can
-	// be excluded from the body walk; the spans are re-sorted by offset at the
-	// end, so recording it early does not disturb the coverage check.
+	// §2.2 Footer, 44 bytes at the end. Walked first to exclude it from the body; spans
+	// are sorted by offset for the coverage check.
 	fr := &vecReader{b: file, off: len(file) - vecFooterSize, l: l}
 	wantHash, err := fr.fixed("footer.hash", 8)
 	if err != nil {
@@ -449,13 +416,9 @@ func vecWalk(file []byte) (*vecLayout, error) {
 	return l, nil
 }
 
-// vecCheckCoverage requires the recorded spans to tile the file exactly: in
-// ascending offset order, with no gap and no overlap, from byte 0 to the end.
-// A vecField added, removed or reordered breaks this before any value assertion
-// gets a chance to.
+// vecCheckCoverage requires the spans to tile the file with no gap or overlap.
 func vecCheckCoverage(l *vecLayout) error {
-	// Empty blobs and empty strings record a zero-width span, which consumes
-	// no bytes and cannot participate in a tiling.
+	// Zero-width spans consume nothing.
 	spans := make([]vecSpan, 0, len(l.spans))
 	for _, s := range l.spans {
 		if s.size > 0 {
@@ -675,10 +638,8 @@ func vecWalkStatePalette(r *vecReader, path string, paletteVersion int32) ([]vec
 		if i > 0 && d == 0 {
 			return nil, fmt.Errorf("%s: zero delta, indices strictly ascend", op)
 		}
-		// A uvarint can carry the modular representative of a negative step, so
-		// the running index has to be checked for a wrap before it is checked
-		// against the palette: 2^64-2 after index 5 lands on index 3, which is
-		// in range and is a descent.
+		// A delta can wrap the running index (2^64-2 after 5 lands on 3), so check the wrap
+		// before the palette bound.
 		if idx+d < idx {
 			return nil, fmt.Errorf("%s: delta %d wraps the index chain past index %d", op, d, idx)
 		}
@@ -793,9 +754,7 @@ func vecWalkWorld(r *vecReader, l *vecLayout) error {
 		return fmt.Errorf("chunkN %d exceeds 2^32-1", n)
 	}
 	blobUsed := make([]bool, len(l.blobs))
-	// §3.4: blob ids are assigned in first-use order, which is checkable on the
-	// wire: the first reference must be 0 and each later one must repeat an id
-	// already seen or be exactly the next unseen id.
+	// §3.4: blob ids are assigned in first-use order.
 	nextID := uint32(0)
 	useBlob := func(id uint32, where string) error {
 		if int(id) >= len(l.blobs) {

@@ -1,41 +1,9 @@
 package format
 
-// The hostile-input matrix for the *writers*.
-//
-// `format/hostile_test.go` is the reader half: bytes cut at every boundary and
-// counts at 0, 1, max and max+1, driven through the four decoders. This file is
-// the other half, and it is a different problem. The inputs here are Go values,
-// not bytes — a WorldData or a StructureData a caller can construct and a
-// decoder would never produce — so there is no truncation axis and no count
-// field to walk. What there is instead is §8's requirement that a writer refuse
-// content its own reader would reject, which was found unimplemented for the
-// NBT container budget one pass ago and had no systematic check anywhere else.
-//
-// The finding class that matters most, and that TestHostileWriteShapes exists
-// to catch generically, is therefore: **a writer emitting a file its own reader
-// refuses.** Its close relatives are a writer that silently changes the content
-// it was handed and reports success, and a write that costs far more than the
-// value it was given — the latter reachable from ContentHash, which decodes and
-// re-encodes and is therefore an ordinary-tooling entry point for
-// attacker-controlled bytes.
-//
-// Five of those were live when this file was written. Each has a named test
-// below with its measured before:
-//
-//  1. A block entity or scheduled update outside the column it is stored in.
-//     X and Z are folded into one packed nibble pair, so (100,0,200) in chunk
-//     (0,0) was written and read back as (4,0,8); two positions 16 apart folded
-//     onto one and the reader then refused the file. Y was not folded but not
-//     bounded either, and the reader requires it inside the record's span.
-//  2. A structure whose cell grid passes §8's ceiling while every axis is legal.
-//  3. A block runtime ID the registry does not know, stored as air.
-//  4. The sidecar-layer scan, quadratic in cells x preserved states: 125 s of
-//     CPU inside ContentHash on a 155-byte file.
-//  5. A nil *WorldData or *StructureData, which panicked.
-//
-// Nothing here may change which files a *reader* accepts, and nothing here may
-// move a byte any writer produces for content it already accepts: the goldens
-// and both vector suites are the check on both, and they were green throughout.
+// The hostile-input matrix for the writers; hostile_test.go is the reader half. The
+// inputs are Go values a decoder would never produce, held to §8: a writer refuses
+// content its own reader would. It must not emit an unreadable file, silently change
+// content, or cost far more than the value given (ContentHash re-encodes untrusted bytes).
 
 import (
 	"bytes"
@@ -101,14 +69,12 @@ func hwStructure(t testing.TB, reg world.BlockRegistry, size [3]int32) *Structur
 // The generic engine
 // ---------------------------------------------------------------------------
 
-// hwWorldShape is one hostile world a caller can construct. build returns a
-// fresh value on every call, because a writer is allowed to consume it (and
-// WriteStructure does).
+// hwWorldShape is one hostile world a caller can construct. build returns a fresh
+// value per call because a writer may consume it.
 type hwWorldShape struct {
 	name  string
 	build func(t *testing.T, reg world.BlockRegistry) *WorldData
-	// mustRefuse is set where the shape is one the writer is now required to
-	// reject rather than merely required not to mis-encode.
+	// mustRefuse marks shapes the writer must reject, not merely encode correctly.
 	mustRefuse bool
 }
 
@@ -118,9 +84,8 @@ type hwStructShape struct {
 	mustRefuse bool
 }
 
-// TestHostileWriteShapes drives WriteWorld over values a decoder would never
-// produce. It is the generic net: any shape that reaches the wire and comes
-// back wrong fails here whether or not anyone thought to name the rule.
+// TestHostileWriteShapes drives WriteWorld over hostile values: anything accepted
+// must round trip.
 func TestHostileWriteShapes(t *testing.T) {
 	reg := testRegistry(t)
 	small := cube.Range{0, 15}
@@ -169,10 +134,7 @@ func TestHostileWriteShapes(t *testing.T) {
 			return &WorldData{Columns: []Column{c}}
 		}},
 		{name: "a trailing all-air layer above a populated one", build: func(t *testing.T, reg world.BlockRegistry) *WorldData {
-			// Not a rule the caller can violate directly: the writer drops the
-			// layer. It is here because it is the shape that goes wrong when it
-			// stops doing so, and the engine's "its own reader accepts it" half
-			// is what catches that.
+			// The writer drops the layer; the reader check catches it if it stops doing so.
 			c := hwColumn(t, reg, 0, 0, small)
 			c.Col.Chunk.Sub()[0].SetBlock(0, 0, 0, 1, reg.AirRuntimeID())
 			c.Col.Chunk.Sub()[0].SetBlock(0, 0, 0, 2, reg.AirRuntimeID())
@@ -245,10 +207,8 @@ func TestHostileWriteShapes(t *testing.T) {
 			return &WorldData{Columns: []Column{c}}
 		}},
 		{name: "two preserved states that collide after version normalisation", build: func(t *testing.T, reg world.BlockRegistry) *WorldData {
-			// Version 0 means "the palette's own version" and an explicit
-			// current version means the same thing, so these are one entry.
-			// A writer that kept both would put two indistinguishable entries in
-			// the palette, which the reader refuses as a duplicate.
+			// Version 0 and the explicit current version are one entry; two would be refused
+			// by the reader as duplicates.
 			c := hwColumn(t, reg, 0, 0, small)
 			c.Col.Chunk.Sub()[0].SetBlock(0, 0, 0, 0, placeholderRid(reg))
 			c.Col.Chunk.Sub()[0].SetBlock(1, 0, 0, 0, placeholderRid(reg))
@@ -298,9 +258,7 @@ func TestHostileWriteShapes(t *testing.T) {
 		}},
 		{name: "unknown biome name without a namespace", mustRefuse: true, build: func(t *testing.T, reg world.BlockRegistry) *WorldData {
 			c := hwColumn(t, reg, 0, 0, small)
-			// The sidecar re-emits a preserved name only where the fallback
-			// biome is still in place, so the section has to be plains for the
-			// entry to reach the palette at all.
+			// A preserved name is re-emitted only where the fallback (plains) is in place.
 			hwFillPlains(c.Col.Chunk)
 			c.UnknownBiomes = []UnknownBlock{{Section: 0, Index: WholeStorage, State: 0}}
 			c.UnknownBiomeNames = []string{"bare"}
@@ -368,13 +326,8 @@ func TestHostileWriteShapes(t *testing.T) {
 	}
 }
 
-// hwFixedPoint is the property every accepted shape is held to: the file the
-// writer emitted must be one its own reader accepts, and re-encoding what that
-// reader produced must not move a byte. A writer that emits a readable file
-// which then re-encodes differently has two encodings of one content, which is
-// what the canonical form forbids, and it is also what would make ContentHash
-// report two different worlds depending on how many times a file had been
-// rewritten.
+// hwFixedPoint requires the reader to accept the writer's file and re-encoding to
+// reproduce it byte for byte, so one content has one encoding and ContentHash.
 func hwFixedPoint(t *testing.T, reg world.BlockRegistry, first []byte) {
 	t.Helper()
 	d, err := ReadWorld(first, reg)
@@ -401,8 +354,7 @@ func hwFixedPoint(t *testing.T, reg world.BlockRegistry, first []byte) {
 	}
 }
 
-// hwRecover turns a panic into an error so the engine can report which shape
-// produced it rather than losing the table position in a stack trace.
+// hwRecover turns a panic into an error so the failing shape is reported.
 func hwRecover(fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -544,10 +496,8 @@ func TestHostileWriteStructureShapes(t *testing.T) {
 // The named findings
 // ---------------------------------------------------------------------------
 
-// TestHostileWriteRejectsPositionsOutsideTheColumn is finding 1. A record packs
-// a block entity's x and z into one byte of nibbles, so the writer had no way
-// to represent a position outside the column and folded it in instead. The
-// three cases below are the three distinguishable consequences.
+// TestHostileWriteRejectsPositionsOutsideTheColumn: a record packs x and z into one
+// byte of nibbles and bounds y to its span, so outside positions must be refused.
 func TestHostileWriteRejectsPositionsOutsideTheColumn(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -612,8 +562,7 @@ func TestHostileWriteRejectsPositionsOutsideTheColumn(t *testing.T) {
 			if err == nil {
 				t.Fatalf("accepted (%d bytes); before the fix: %s", buf.Len(), c.before)
 			}
-			// The same input must be refused by every writer, not only by the
-			// solid one: Store shares validateColumn and Compact goes through it.
+			// Store and Compact must refuse it too.
 			path := filepath.Join(t.TempDir(), "w.pile")
 			w, cerr := CreateIndexed(path, reg, Options{Compression: CompressionNone})
 			if cerr != nil {
@@ -627,11 +576,8 @@ func TestHostileWriteRejectsPositionsOutsideTheColumn(t *testing.T) {
 	}
 }
 
-// TestHostileWriteRejectsUnknownRuntimeID is finding 3. A runtime ID the
-// registry does not know used to be stored as minecraft:air, which lost the
-// block without a word and, where the section held nothing else, produced a
-// record whose only layer resolves to uniform air — which §4.3 says an absent
-// section is, so ReadWorld refused it.
+// TestHostileWriteRejectsUnknownRuntimeID requires an unknown runtime ID to be
+// refused rather than stored as air.
 func TestHostileWriteRejectsUnknownRuntimeID(t *testing.T) {
 	reg := testRegistry(t)
 	const bogus = 1 << 24
@@ -689,9 +635,8 @@ func TestHostileWriteRejectsUnknownRuntimeID(t *testing.T) {
 	})
 }
 
-// TestHostileWriteStructureCellCeiling is finding 2. Every axis of
-// [1048576, 272, 16] is legal and its grid is 1,114,112 cells, one row past
-// §8's ceiling of 1,048,576 — 8.9 MB of pointers, which a caller can hold.
+// TestHostileWriteStructureCellCeiling: every axis legal but the grid past §8's
+// ceiling of 1,048,576 cells must be refused.
 func TestHostileWriteStructureCellCeiling(t *testing.T) {
 	reg := testRegistry(t)
 	at := func(size [3]int32) error {
@@ -710,8 +655,7 @@ func TestHostileWriteStructureCellCeiling(t *testing.T) {
 		}
 		return nil
 	}
-	// At the ceiling exactly: 65,536 x 16 x 1 = 1,048,576 cells, and it must
-	// still round trip, or the fix has moved the accept boundary.
+	// Exactly at the ceiling must still round trip.
 	if err := at([3]int32{maxStructureSize, 256, 16}); err != nil {
 		t.Fatalf("a structure at the cell ceiling must still be writable: %v", err)
 	}
@@ -727,19 +671,8 @@ func TestHostileWriteStructureCellCeiling(t *testing.T) {
 	}
 }
 
-// TestHostileWriteSidecarScanIsLinear is finding 4, and it is the one reachable
-// from ordinary tooling: ContentHash decodes and re-encodes, so a legal file is
-// enough to reach it.
-//
-// The writers folded a column's or structure's preserved-state sidecar into a
-// map keyed by (section, layer), then asked that map, once per section or cell,
-// how many layers that one section reached — by scanning every key. Cost was
-// cells x keys, and both factors are bounded only by §8's own ceilings.
-//
-// The measurement: a **155-byte** structure file declaring 1,048,576 cells, of
-// which 4,096 hold one unresolvable state each, took **2 m 4 s** inside
-// ContentHash. 1,024 present cells took 45 s and 256 took 17 s — linear in the
-// key count, on a file whose size barely moves, which is the shape of the bug.
+// TestHostileWriteSidecarScanIsLinear requires preserved-state lookup to stay linear
+// in cells plus keys: ContentHash reaches it with a small legal file.
 func TestHostileWriteSidecarScanIsLinear(t *testing.T) {
 	if testing.Short() {
 		t.Skip("decodes a million-cell structure")
@@ -761,20 +694,15 @@ func TestHostileWriteSidecarScanIsLinear(t *testing.T) {
 	elapsed := time.Since(start)
 	t.Logf("ContentHash over a %d-byte file of %d cells and %d preserved states: %v (before: 2m4s)",
 		len(f), len(s.Cells), len(s.Unknown), elapsed)
-	// The ceiling is three orders of magnitude under the measured before, not a
-	// tight bound on the fixed code, because what is being guarded against is
-	// quadratic growth and not ten per cent.
+	// Generous: the guard is against quadratic growth.
 	if elapsed > 10*time.Second {
 		t.Fatalf("ContentHash over %d bytes took %v: the per-section sidecar scan is quadratic again",
 			len(f), elapsed)
 	}
 }
 
-// hwStructureSidecarFile builds a legal structure file whose grid is the size
-// implied by the three axes and whose first `present` cells each hold one
-// uniform layer of a state no registry resolves. Assembled from bytes rather
-// than through WriteStructure, because building it through the writer would run
-// the very loop it is measuring.
+// hwStructureSidecarFile builds a legal structure file whose first `present` cells
+// each hold an unresolvable state. Built from bytes so the writer's loop does not run.
 func hwStructureSidecarFile(sizeX, sizeY, sizeZ uint64, present int) []byte {
 	w := &writer{}
 	hostileMetaPrefix(w)
@@ -810,8 +738,7 @@ func hwStructureSidecarFile(sizeX, sizeY, sizeZ uint64, present int) []byte {
 	return hostileSeal(KindStructure, w.bytes(), true)
 }
 
-// TestHostileWriteNilInputs is finding 5. Both entry points dereferenced their
-// argument before looking at it.
+// TestHostileWriteNilInputs requires nil data to be refused without a panic.
 func TestHostileWriteNilInputs(t *testing.T) {
 	reg := testRegistry(t)
 	var buf bytes.Buffer
@@ -831,11 +758,8 @@ func TestHostileWriteNilInputs(t *testing.T) {
 // ContentHash: the entry point that re-encodes attacker-controlled bytes
 // ---------------------------------------------------------------------------
 
-// TestHostileContentHashOverNegativeVectors runs ContentHash over every file
-// the conformance appendix says a reader must refuse. ContentHash reaches the
-// writers, so a vector that gets past the reader on one of its two paths and
-// into an encoder is exactly the shape this file exists to catch; what is
-// required is a clean return, never a panic and never a hang.
+// TestHostileContentHashOverNegativeVectors runs ContentHash, which reaches the
+// writers, over every negative vector: no panic, no hang.
 func TestHostileContentHashOverNegativeVectors(t *testing.T) {
 	reg := testRegistry(t)
 	entries, err := os.ReadDir(vectorDir)
@@ -862,9 +786,8 @@ func TestHostileContentHashOverNegativeVectors(t *testing.T) {
 				t.Fatalf("ContentHash panicked: %v", perr)
 			}
 			if herr == nil {
-				// An indexed negative vector is not a solid file, so ContentHash
-				// may legitimately fail to reach the rule the vector holds; what
-				// it may never do is succeed on a file both readers refuse.
+				// An indexed vector is not a solid file; ContentHash need only never succeed on a
+				// file both readers refuse.
 				if _, rw := ReadWorld(file, reg); rw != nil {
 					t.Fatalf("ContentHash succeeded on a file ReadWorld refuses: %v", rw)
 				}
@@ -878,10 +801,8 @@ func TestHostileContentHashOverNegativeVectors(t *testing.T) {
 	}
 }
 
-// TestHostileContentHashIsAFixedPointOverFixtures: ContentHash is defined as
-// the hash of the canonical re-encoding, so hashing a file and hashing the file
-// that re-encoding produces must agree. If they did not, the identity of a
-// world would depend on how many times it had been rewritten.
+// TestHostileContentHashIsAFixedPointOverFixtures: a file and its canonical
+// re-encoding must hash the same.
 func TestHostileContentHashIsAFixedPointOverFixtures(t *testing.T) {
 	reg := testRegistry(t)
 	var files []string
@@ -944,11 +865,8 @@ func TestHostileContentHashIsAFixedPointOverFixtures(t *testing.T) {
 // NBT: the writer must refuse what the reader refuses
 // ---------------------------------------------------------------------------
 
-// TestHostileWriteNBTCeilings drives the marshaller at and past each of the
-// three ceilings §8 puts on an NBT blob, through the surface a caller actually
-// reaches it by — a block entity's data. The rule is an equivalence and not an
-// implication: at the ceiling the writer must accept and the reader must
-// accept; past it the writer must refuse.
+// TestHostileWriteNBTCeilings drives the marshaller at and past each §8 NBT ceiling
+// through block entity data: writer and reader must agree on both sides.
 func TestHostileWriteNBTCeilings(t *testing.T) {
 	reg := testRegistry(t)
 	nest := func(depth int) map[string]any {
@@ -977,19 +895,15 @@ func TestHostileWriteNBTCeilings(t *testing.T) {
 		data  map[string]any
 		valid bool // whether the reader accepts a blob of this shape
 	}{
-		// nest(n) wraps a leaf compound n times, so the root plus n levels is
-		// n+1 deep and the last accepted value is one below the ceiling.
+		// nest(n) is n+1 deep including the root.
 		{"depth at the ceiling", nest(maxNBTDepth - 1), true},
 		{"depth one past the ceiling", nest(maxNBTDepth), false},
-		// The field holding the list is itself a container and is charged one,
-		// so a list of exactly the ceiling is already one over.
+		// The list field is itself charged one.
 		{"list elements at the ceiling", listOf(maxNBTElements - 1), true},
 		{"list elements one past", listOf(maxNBTElements), false},
 		{"sibling compounds at the ceiling", siblings(maxNBTElements), true},
 		{"sibling compounds one past", siblings(maxNBTElements + 1), false},
-		// Finding 6: §1 and §8 put an NBT string at 65,535 and the decoder
-		// takes the length as a signed int16, so 32,768 is where it really
-		// stops. The writer now stops there too.
+		// §1: decoders take the NBT string length as int16, so 32,768 is refused.
 		{"nbt string at the length the decoder accepts", map[string]any{"s": strings.Repeat("a", maxNBTStringWrite)}, true},
 		{"nbt string one past it", map[string]any{"s": strings.Repeat("a", maxNBTStringWrite+1)}, false},
 		{"nbt string at the length §8 states", map[string]any{"s": strings.Repeat("a", maxStringLen)}, false},
@@ -1011,15 +925,12 @@ func TestHostileWriteNBTCeilings(t *testing.T) {
 			if err := validateNBT(blob); err != nil {
 				t.Fatalf("the writer emitted a blob its own validator refuses: %v", err)
 			}
-			// validateNBT is a structural walk; unmarshalNBT is what a record's
-			// block entity and entity blobs are actually read back through, and
-			// the two do not have the same accept boundary. Finding 6 lived in
-			// exactly that gap.
+			// Block entity and entity blobs are read back through unmarshalNBT, whose accept
+			// boundary differs from validateNBT's.
 			if _, err := unmarshalNBT(blob); err != nil {
 				t.Fatalf("the writer emitted a blob unmarshalNBT refuses: %v", err)
 			}
-			// And through the real surface, so the check is on a path a caller
-			// reaches rather than on the marshaller alone.
+			// And through the public surface.
 			if len(blob) > maxBlobLen {
 				return
 			}
@@ -1040,12 +951,9 @@ func TestHostileWriteNBTCeilings(t *testing.T) {
 // The indexed write surface
 // ---------------------------------------------------------------------------
 
-// TestHostileIndexedWriteSurface drives Store, Checkpoint, Compact and Close
-// with the same shapes, and requires the file to be reopenable and every stored
-// column readable after each. A refused Store must also leave nothing behind:
-// palette entries added before the rejection would still reach the next
-// checkpoint, and an empty world that had refused a column would then not
-// encode like an empty world that never saw one.
+// TestHostileIndexedWriteSurface drives Store, Checkpoint, Compact and Close with
+// hostile shapes: the file must reopen readable, and a refused Store must leave
+// nothing behind, palette entries included.
 func TestHostileIndexedWriteSurface(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -1082,11 +990,8 @@ func TestHostileIndexedWriteSurface(t *testing.T) {
 		}},
 	}
 
-	// A column that resolves part of its palette and then fails. Everything in
-	// `bad` above is refused by validateColumn, which runs before a single
-	// palette entry is touched, so none of it can prove the wind-back exists.
-	// This one gets one preserved state admitted and fails on the second, which
-	// is the only shape that leaves anything behind.
+	// This column admits one preserved state and fails on the second, so it exercises
+	// palette wind-back; the `bad` cases fail before touching the palette.
 	halfResolved := func() Column {
 		c := hwColumn(t, reg, 8, 8, cube.Range{0, 15})
 		c.Col.Chunk.Sub()[0].SetBlock(0, 0, 0, 0, placeholderRid(reg))
@@ -1126,10 +1031,8 @@ func TestHostileIndexedWriteSurface(t *testing.T) {
 	if err := hwRecover(func() error { return w.Store(halfResolved()) }); err == nil {
 		t.Fatal("Store accepted a column whose palette it could not finish")
 	}
-	// Every rejection wound the palettes back: a checkpoint taken now must hold
-	// exactly what the one before the rejections held, and — the part the
-	// projected content hash cannot see — must not carry the palette entry the
-	// refused column got as far as admitting.
+	// A checkpoint now must equal the earlier one, with no palette entry from the
+	// refused column, which the content hash cannot see.
 	if err := w.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
@@ -1170,10 +1073,8 @@ func TestHostileIndexedWriteSurface(t *testing.T) {
 	}
 }
 
-// hwIndexedHash returns a content identity for the live set of an indexed
-// world, by projecting it into a solid file. w must be the open handle: the
-// point is to compare the world across operations, not the file's bytes, which
-// indexed mode is explicitly not required to keep stable.
+// hwIndexedHash returns a content identity for an open indexed world by projecting
+// it into a solid file; indexed bytes need not be stable.
 func hwIndexedHash(t *testing.T, path string, reg world.BlockRegistry, w *IndexedWorld) uint64 {
 	t.Helper()
 	d := &WorldData{}

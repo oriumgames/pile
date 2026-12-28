@@ -16,21 +16,10 @@ import (
 
 // Property tests.
 //
-// The golden files pin the bytes of a handful of fixed worlds, which catches a
-// format change but only for the shapes someone thought to build. Several
-// defects survived many review rounds because no fixture had the shape that
-// exposed them: an all-air layer under a populated one, a preserved biome name
-// on an elided section, two runtime IDs for one state.
-//
-// These tests state the properties instead, and run them over generated worlds
-// that deliberately reach into the corners. The central one is canonicality:
-// encoding is a function of content, so decoding and re-encoding must not move
-// a byte. Almost every canonicality defect found so far shows up as a failure
-// of exactly that.
+// Goldens pin only the shapes someone built. These state properties over generated
+// corner cases, chiefly canonicality: decoding and re-encoding must not move a byte.
 
-// canonical checks encode(decode(encode(x))) == encode(x), the property that
-// says the encoder has one output per content. A second decode and encode
-// catches anything that oscillates rather than converging.
+// canonical checks that re-encoding is stable, twice over to catch oscillation.
 func canonical(t *testing.T, reg world.BlockRegistry, d *WorldData, opts Options) []byte {
 	t.Helper()
 	var first bytes.Buffer
@@ -63,10 +52,7 @@ func canonical(t *testing.T, reg world.BlockRegistry, d *WorldData, opts Options
 	return first.Bytes()
 }
 
-// TestPropertyCanonicalOverBoundaryMatrix runs the canonicality property over
-// the generated corner cases. The matrix is the point: each axis is a place
-// where a count, a width or an omission rule changes behaviour, and the
-// product reaches combinations no hand-written fixture covers.
+// TestPropertyCanonicalOverBoundaryMatrix runs canonicality over the corner cases.
 func TestPropertyCanonicalOverBoundaryMatrix(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range boundaryCases(t, reg) {
@@ -87,9 +73,8 @@ func TestPropertyCanonicalCompressed(t *testing.T) {
 	}
 }
 
-// TestPropertyOptionsDoNotChangeContent: an option selects how the file is
-// written, never what it says. Stats, light and compression must all decode to
-// the same content hash.
+// TestPropertyOptionsDoNotChangeContent: stats, light and compression must all
+// decode to the same content hash.
 func TestPropertyOptionsDoNotChangeContent(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range boundaryCases(t, reg) {
@@ -128,18 +113,13 @@ func TestPropertyOptionsDoNotChangeContent(t *testing.T) {
 	}
 }
 
-// TestPropertyMutationIsRejectedOrVisible is the adversarial direction. A
-// canonical format admits one encoding per content, so flipping a byte of a
-// valid file must either fail to decode or decode to something that re-encodes
-// differently. A mutation that survives and re-encodes to the original bytes is
-// a second encoding of one world, which is exactly what a canonical format
-// promises cannot exist.
+// TestPropertyMutationIsRejectedOrVisible: a flipped byte must fail to decode or
+// re-encode differently, else one world has two encodings.
 func TestPropertyMutationIsRejectedOrVisible(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
 
-	// The footer's hash covers the header and body, so a mutation there is
-	// caught by the checksum rather than by canonicality; rehash after each
+	// Rehash after each change so rules, not the checksum, are tested.
 	// change so the test exercises the rules rather than the checksum.
 	rng := rand.New(rand.NewPCG(1, 2))
 	bodyStart, bodyEnd := headerSize, len(file)-footerSize
@@ -166,8 +146,7 @@ func TestPropertyMutationIsRejectedOrVisible(t *testing.T) {
 				"the file has two encodings", pos-bodyStart)
 		}
 	}
-	// If every mutation were rejected outright the test would pass while
-	// proving nothing about canonicality, so require that some got past the
+	// Require some mutations to pass the reader, or nothing about canonicality is proven.
 	// reader and were caught by re-encoding instead.
 	if survived == 0 {
 		t.Fatal("no mutation survived decoding: the test exercised only the reader's bounds")
@@ -175,10 +154,8 @@ func TestPropertyMutationIsRejectedOrVisible(t *testing.T) {
 	t.Logf("%d of 400 mutations decoded and were caught by re-encoding", survived)
 }
 
-// aliasWidthCase builds a section whose local palette holds one more slot than
-// the one-byte index width allows, where exactly one pair of slots are aliases
-// of a single state. Folding them before the width is chosen keeps the section
-// at the narrower width; choosing first would widen every index in it.
+// aliasWidthCase has 257 local slots that fold to 256 because two alias one state;
+// folding must precede the width choice.
 func aliasWidthCase(t *testing.T) boundaryCase {
 	t.Helper()
 	reg := newAliasRegistry(testRegistry(t))
@@ -210,12 +187,8 @@ func aliasWidthCase(t *testing.T) boundaryCase {
 type boundaryCase struct {
 	name  string
 	world *WorldData
-	// reg is the registry the case's chunks were built against, when that is
-	// not the default one. It used to be absent, and the alias case was
-	// therefore encoded under a registry that did not know its second alias:
-	// the folding it exists to exercise was being done by the writer's
-	// unknown-runtime-ID fallback instead, which now refuses. A case built
-	// against a registry must be written with it.
+	// reg is the registry the case's chunks were built against, if not the default; the
+	// case must be written with it.
 	reg world.BlockRegistry
 }
 
@@ -227,11 +200,8 @@ func (c boundaryCase) registry(dflt world.BlockRegistry) world.BlockRegistry {
 	return dflt
 }
 
-// boundaryCases generates the corner cases worth running every property over.
-// The axes are the ones that have actually produced defects: palette widths at
-// their transition, layer counts and which layers hold air, section spans,
-// preserved states and their versions, biome uniformity, and empty versus
-// populated collections.
+// boundaryCases generates corner cases: palette widths, air layers, section spans,
+// preserved states, biome uniformity, empty and tied collections.
 func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 	t.Helper()
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -317,9 +287,8 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 	ch.SetBlock(0, -64, 0, 0, stone)
 	cases = append(cases, wrap("tied_collections", Column{X: 0, Z: 0, Col: &chunk.Column{
 		Chunk: ch,
-		// Ties that remain legal now that the keys themselves are unique:
-		// block entities at different positions carrying identical NBT,
-		// entities sharing an id, and updates at one position differing only
+		// Legal ties: identical block entity NBT, shared entity ids, updates differing only
+		// in block.
 		// in the block they name.
 		BlockEntities: []chunk.BlockEntity{
 			{Pos: cube.Pos{2, -60, 1}, Data: map[string]any{"id": "minecraft:chest"}},
@@ -336,9 +305,7 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 		},
 	}}))
 
-	// Section spans other than the vanilla 24. A 24-section chunk makes every
-	// presence bitset a whole number of bytes, so the padding rules are never
-	// exercised by the matrix; the smallest and largest legal spans are.
+	// A 24-section span gives whole-byte bitsets, so use the extremes to hit padding.
 	for _, span := range []cube.Range{{0, 15}, {-64, 111}, {-2048 * 16, -2048*16 + 16*100 - 1}} {
 		ch := chunk.New(reg, span)
 		ch.SetBlock(0, int16(span[0]), 0, 0, stone)
@@ -349,9 +316,7 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 		})
 	}
 
-	// Baked light. The matrix sets StoreLight but never installs any light, so
-	// no case could produce a set light-presence bit: the independence of
-	// light from block presence, its one-sided flags and its own bitset
+	// Installed light, so light-presence bits and their padding are exercised.
 	// padding were all unreachable.
 	lit := chunk.New(reg, r)
 	lit.SetBlock(0, -64, 0, 0, stone)
@@ -359,10 +324,7 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 	cases = append(cases, boundaryCase{name: "baked_light",
 		world: &WorldData{Columns: []Column{{X: 0, Z: 0, Col: &chunk.Column{Chunk: lit}}}}})
 
-	// A local palette that crosses the index-width boundary only after alias
-	// folding: 257 slots resolving to 256 entries must still choose the
-	// one-byte width. Registry-independent generation cannot produce this, so
-	// it needs the aliasing registry.
+	// Crosses the width boundary only after alias folding; needs the aliasing registry.
 	cases = append(cases, aliasWidthCase(t))
 
 	// Chunk coordinates at both int32 extremes and adjacent, so Morton keys and
@@ -381,9 +343,8 @@ func boundaryCases(t *testing.T, reg world.BlockRegistry) []boundaryCase {
 	return cases
 }
 
-// TestPropertyStructureCanonical runs the canonicality property over structure
-// files. Structures share the palette, blob and layer machinery with worlds but
-// have their own envelope rules, so they need their own pass.
+// TestPropertyStructureCanonical runs canonicality over structures, which have their
+// own envelope rules.
 func TestPropertyStructureCanonical(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range structureBoundaryCases(t, reg) {
@@ -450,8 +411,7 @@ func structureBoundaryCases(t *testing.T, reg world.BlockRegistry) []structureCa
 		out = append(out, structureCase{name + "_filled", filled})
 	}
 
-	// An air layer 0 under a populated layer 1, the shape that renumbered
-	// layers until it was caught.
+	// Air layer 0 under a populated layer 1 must not renumber layers.
 	logged := make(t, [3]int32{16, 16, 16})
 	sub := chunk.NewSubChunk(air)
 	sub.SetBlock(1, 2, 3, 1, water)
@@ -470,10 +430,8 @@ func structureBoundaryCases(t *testing.T, reg world.BlockRegistry) []structureCa
 	return out
 }
 
-// TestPropertyIndexedCanonicalContent: indexed files are history dependent by
-// design, so their bytes are not a function of content. Their *content* still
-// is: storing the same columns in any order, with or without checkpoints
-// between, must yield the same content hash.
+// TestPropertyIndexedCanonicalContent: storing the same columns in any order, with
+// any checkpoints, must give the same content hash.
 func TestPropertyIndexedCanonicalContent(t *testing.T) {
 	reg := testRegistry(t)
 	cases := boundaryCases(t, reg)
@@ -522,9 +480,7 @@ func TestPropertyIndexedCanonicalContent(t *testing.T) {
 	}
 }
 
-// indexedContentHash reduces an indexed world to the identity of what it
-// holds, by reading it out and re-encoding it as a solid file. Indexed bytes
-// depend on the order things were written; content does not.
+// indexedContentHash hashes an indexed world's content re-encoded as solid.
 func indexedContentHash(t *testing.T, path string, reg world.BlockRegistry) uint64 {
 	t.Helper()
 	w, err := OpenIndexed(path, reg, true)
@@ -554,11 +510,8 @@ func indexedContentHash(t *testing.T, path string, reg world.BlockRegistry) uint
 	return h
 }
 
-// TestPropertyTornCheckpointRecovers: truncating an indexed file anywhere past
-// its first checkpoint must leave a file that still opens, on the newest
-// checkpoint that survived intact. A truncation that opens as something other
-// than a prefix of the history would mean the footer chain does not bound what
-// a reader can believe.
+// TestPropertyTornCheckpointRecovers: truncating past the first checkpoint must
+// leave a file that opens on the newest intact checkpoint.
 func TestPropertyTornCheckpointRecovers(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -619,10 +572,8 @@ func TestPropertyTornCheckpointRecovers(t *testing.T) {
 	t.Logf("%d truncation points recovered a usable world", recovered)
 }
 
-// TestPropertyCanonicalWithLight runs the canonicality property with light
-// stored, so a difference only the light path can produce still shows up. The
-// matrix's other properties run without it, and light is the one option whose
-// content the writer collects rather than the caller supplying.
+// TestPropertyCanonicalWithLight runs canonicality with light stored, which the
+// writer collects itself.
 func TestPropertyCanonicalWithLight(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range boundaryCases(t, reg) {

@@ -8,9 +8,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 )
 
-// TestDragonflyWorldIntegration drives the provider through a real dragonfly
-// World: blocks set through a transaction must survive world close, provider
-// reopen and a second world session.
+// TestDragonflyWorldIntegration: blocks set through a real dragonfly World
+// survive its close, a provider reopen and a second world session.
 func TestDragonflyWorldIntegration(t *testing.T) {
 	testRegistry(t)
 	dir := t.TempDir()
@@ -67,8 +66,8 @@ func TestDragonflyWorldIntegration(t *testing.T) {
 }
 
 // TestDragonflyWorldTemplateInstance serves a template instance to a real
-// dragonfly world: edits must stay in the instance, the template file must
-// stay byte-identical.
+// dragonfly World: edits stay in the instance, and the template file stays
+// byte-identical.
 func TestDragonflyWorldTemplateInstance(t *testing.T) {
 	testRegistry(t)
 	dir := t.TempDir()

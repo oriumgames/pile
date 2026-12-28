@@ -38,21 +38,13 @@ func isMcdb(dir string) bool { return pile.IsMCDB(dir) }
 
 func isPile(dir string) bool { return pile.IsPile(dir) }
 
-// convertMcdbToPile is pile.ImportMCDB plus the line the CLI prints.
-//
-// Under --permissive the source's own palettes are scanned first and every
-// state the registry does not know is registered as a placeholder, which is
-// what lets a world built on a behaviour pack convert at all: dragonfly's chunk
-// decoder fails outright on a state it cannot resolve, so one block from a pack
-// stops the conversion at whichever chunk holds it.
+// convertMcdbToPile is pile.ImportMCDB plus the line the CLI prints. With
+// permissive set, every source state the registry does not know is first
+// registered as a placeholder; without it, dragonfly's decoder stops at the
+// first chunk holding such a state.
 func convertMcdbToPile(src, dst string, permissive bool) error {
-	// The process-wide registry, not a clone. world.NewBlockRegistry would be
-	// the better answer -- placeholders belong to one conversion rather than to
-	// the process -- but in dragonfly v0.11.1 it panics on Finalize: Clone
-	// resets bitSize to 0 and the block hashes then collide ("block Stairs...
-	// already registered by block.Stairs..."). Until that is fixed upstream a
-	// converter gets one shot at the registry, which is fine for a CLI whose
-	// process ends with the conversion.
+	// The process-wide registry, because in dragonfly v0.11.1 a clone panics on
+	// Finalize. The placeholders leak into it, but this CLI then exits.
 	reg := world.DefaultBlockRegistry
 	if permissive {
 		added, err := pile.RegisterMCDBStates(src, reg)
@@ -86,23 +78,15 @@ func convertPileToMcdb(src, dst string, limit decodeLimit) error {
 }
 
 // unresolvedConvertError explains a conversion that stopped on a block state
-// the registry could not resolve.
-//
-// There are two quite different reasons for that and the same message used to
-// be given for both. A behaviour pack's block is a block this build could never
-// have known, and --permissive is the whole answer. A minecraft: block is one
-// this build ought to know, and its absence means the world was written by a
-// Minecraft newer than the dragonfly this is built against -- for which
-// --permissive still converts, but leaves vanilla blocks showing as
-// placeholders on the server, which is not what anybody wants from a lobby.
-//
-// Telling those apart needs the world's own palette, so it is scanned here, on
-// the failure path only.
+// the registry could not resolve. A custom block needs --permissive. A
+// minecraft: block means the world and this build's Minecraft version differ,
+// and --permissive would leave vanilla blocks as placeholders. The world's
+// palette is scanned to tell the two apart.
 func unresolvedConvertError(cause error, src string) error {
 	states, scanErr := pile.MCDBBlockStates(src)
 	if scanErr != nil {
-		// The scan is an explanation, not the outcome. If it fails, the
-		// original error is still the answer.
+		// The scan only adds an explanation. If it fails, the original error
+		// still stands.
 		return fmt.Errorf("%w\n\nthis world uses blocks this build does not know; "+
 			"re-run with --permissive to convert it anyway", cause)
 	}
@@ -112,10 +96,8 @@ func unresolvedConvertError(cause error, src string) error {
 	vanilla, custom := map[string]int{}, map[string]int{}
 	worldVersion := int32(0)
 	for _, st := range states {
-		// The world's own version is the highest any palette entry declares,
-		// taken over every state rather than the unresolved ones: a world is
-		// as new as its newest entry, and the entries that fail to resolve are
-		// typically the oldest ones in it.
+		// A world is as new as its newest entry, so take the maximum over every
+		// state; the unresolved ones are typically the oldest.
 		worldVersion = max(worldVersion, st.Version)
 		if _, ok := reg.StateToRuntimeID(st.Name, st.Properties); ok {
 			continue

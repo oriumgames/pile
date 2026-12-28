@@ -1,33 +1,10 @@
 package format
 
-// The conformance vector appendix. vectors.md is the document an independent
-// implementer reads; this file is what verifies it.
-//
-// A vector is a file whose exact bytes are checked into
-// testdata/vectors, together with what a conforming implementation must
-// conclude from them. They exist because the specification concedes that where
-// prose and implementation disagree the implementation wins: a second
-// implementation needs something more precise than prose to check itself
-// against, and this is it.
-//
-// Three things are asserted per positive vector:
-//
-//  1. the checked-in bytes are exactly what the writer produces for the
-//     vector's content (so a change in the writer fails here as it does in the
-//     golden suite);
-//  2. the bytes decode, and decoding and re-encoding reproduces them;
-//  3. an independent walker (vectorwalk_test.go), written from format.md
-//     rather than from this package's decoder, parses the file, accounts for
-//     every byte, and agrees with the specification about the fields it finds.
-//
-// Negative vectors are files a conforming reader must reject. Each is a named
-// mutation of a positive vector with its checkpoint hash repaired, so the file
-// fails for the rule it is named after rather than for a checksum.
-//
-// Regenerating is guarded exactly as the golden suite is: `-update` rewrites
-// the files, and `-update` refuses to bless changed bytes while format.Version
-// is unchanged unless `-format-change` says the change is deliberate. The same
-// two flags gate both suites, so locking out `-update` at freeze locks both.
+// The conformance vector appendix, documented for implementers in vectors.md.
+// Positive vectors are checked-in files whose bytes must equal the writer's output,
+// survive decode and re-encode, and satisfy the independent walker (vectorwalk_test.go).
+// Negative vectors are named mutations of them, rehashed so each fails for its rule.
+// -update and -format-change gate regeneration as in the golden suite.
 
 import (
 	"bytes"
@@ -61,9 +38,7 @@ const (
 		"# name  xxhash64(file)  (no content hash: these files do not decode)\n"
 )
 
-// vecOneSection is the smallest legal vertical range: aligned to 16 and one
-// section deep. Records store minSection and sectionN, so a range like this
-// costs two varints and one presence bit per bitset.
+// vecOneSection is the smallest legal vertical range: one aligned section.
 var vecOneSection = cube.Range{-64, -49}
 
 // ---------------------------------------------------------------------------
@@ -73,13 +48,11 @@ var vecOneSection = cube.Range{-64, -49}
 // vectorCase is one positive vector.
 type vectorCase struct {
 	name string
-	// build returns the file bytes. Every positive vector is written
-	// uncompressed: compressed bytes are not part of the format's identity
-	// (§4.8), so there is nothing in them for a vector to pin.
+	// build returns the file bytes, uncompressed since compressed bytes are not part of
+	// the format's identity (§4.8).
 	build func(t *testing.T, reg world.BlockRegistry) []byte
-	// check asserts the facts the specification fixes about this vector,
-	// against the independent walker's view of the bytes. It is what stops a
-	// vector from merely moving with the implementation.
+	// check asserts the facts the specification fixes, against the walker's view, so a
+	// vector cannot merely move with the implementation.
 	check func(t *testing.T, l *vecLayout, file []byte)
 	// contentHash is skipped for indexed files, which parseFrame will not
 	// accept; those carry indexedIdentity instead.
@@ -121,9 +94,8 @@ func vecWrite(t *testing.T, d *WorldData, reg world.BlockRegistry, opts Options)
 
 var vecPlain = Options{Compression: CompressionNone}
 
-// minimalWorld is one column holding one section of solid stone: the smallest
-// world with any block in it. It is also the overworld member of the dimension
-// trio, so the three dimension vectors differ only in the header's flag bits.
+// minimalWorld is one section of stone. It is also the overworld vector of the
+// dimension trio, which differ only in header flag bits.
 func minimalWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	t.Helper()
 	ch := chunk.New(reg, vecOneSection)
@@ -150,9 +122,8 @@ func buildWorldEmptyChunk(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// buildWorldWaterlogged puts water in layer 1 with nothing in layer 0, the
-// case §4.3 calls out: layer 0 is uniform air and is still stored, because a
-// decoder that treated it as an absent section would lose the water above it.
+// buildWorldWaterlogged puts water in layer 1 over air layer 0, which must still be
+// stored (§4.3).
 func buildWorldWaterlogged(t *testing.T, reg world.BlockRegistry) []byte {
 	ch := chunk.New(reg, vecOneSection)
 	water := rid(t, reg, block.Water{Depth: 8, Still: true})
@@ -161,12 +132,8 @@ func buildWorldWaterlogged(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// paletteWorld fills one section with n distinct block states, so the
-// section-local palette has exactly n entries. n = 256 is the widest palette a
-// u8 index array can address and n = 257 the narrowest that needs u16 (§3.3).
-//
-// The states are synthetic preserved states rather than registry blocks: a
-// registry-independent fixture does not move when dragonfly renumbers its
+// paletteWorld fills one section with n distinct states; 256 and 257 straddle the
+// u8/u16 index width (§3.3). Preserved states keep it independent of the registry.
 // block table, and the index-width path is the same either way.
 func paletteWorld(t *testing.T, reg world.BlockRegistry, n int) *WorldData {
 	t.Helper()
@@ -205,9 +172,8 @@ func buildWorldPalette257(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, paletteWorld(t, reg, 257), reg, vecPlain)
 }
 
-// buildWorldLayers exercises §4.3's layer numbering: layer 1 is all air and is
-// kept because layer 2 holds content, while everything above layer 2 is
-// dropped. Removing the internal layer would renumber the layers above it and
+// buildWorldLayers pins §4.3's layer numbering: an internal all-air layer is kept
+// and trailing ones are dropped.
 // turn waterlogging into a solid liquid.
 func buildWorldLayers(t *testing.T, reg world.BlockRegistry) []byte {
 	ch := chunk.New(reg, vecOneSection)
@@ -219,9 +185,8 @@ func buildWorldLayers(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// buildWorldDefaultBiome exercises §4.7. Two biomes each hold two uniform
-// sections, so their uniform-section counts tie and only the stated tie-break
-// (lowest global biome palette reference) decides which one the file elides.
+// buildWorldDefaultBiome ties two biomes' uniform-section counts so §4.7's
+// tie-break decides which is elided.
 func buildWorldDefaultBiome(t *testing.T, reg world.BlockRegistry) []byte {
 	desert, ok := lookupBiome("minecraft:desert")
 	if !ok {
@@ -261,9 +226,8 @@ func buildWorldDefaultBiome(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// buildWorldDedupMorton stores four identical columns. Identical section blobs
-// share one blob table entry (§3.4) and the records come out in Morton order
-// rather than in the order they were handed over (§4).
+// buildWorldDedupMorton stores four identical columns: blobs dedupe (§3.4) and
+// records come out in Morton order (§4).
 func buildWorldDedupMorton(t *testing.T, reg world.BlockRegistry) []byte {
 	stone := rid(t, reg, block.Stone{})
 	col := func(x, z int32) Column {
@@ -280,9 +244,7 @@ func buildWorldDedupMorton(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// buildWorldCollections pins the per-column collections and the total orders
-// §4.8 fixes for them: block entities by (y, z, x), entities by UniqueID,
-// scheduled updates by (y, z, x) then tick then block reference.
+// buildWorldCollections pins the §4.8 total orders of the per-column collections.
 func buildWorldCollections(t *testing.T, reg world.BlockRegistry) []byte {
 	ch := chunk.New(reg, vecOneSection)
 	stone := rid(t, reg, block.Stone{})
@@ -327,9 +289,7 @@ func buildWorldCollections(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// buildWorldLight sets flag StoreLight over a column whose light is baked.
-// §4.6 makes light presence independent of block presence, which this file
-// shows directly: sections with no blocks still carry sky light.
+// buildWorldLight bakes light; sections with no blocks still carry sky light (§4.6).
 func buildWorldLight(t *testing.T, reg world.BlockRegistry) []byte {
 	rng := cube.Range{-64, -17}
 	ch := chunk.New(reg, rng)
@@ -349,11 +309,8 @@ func buildWorldStats(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, minimalWorld(t, reg), reg, Options{Compression: CompressionNone, Stats: true})
 }
 
-// buildWorldPreserved is the preserved-state sidecar case (§9): block states
-// and a biome name that no registry resolves, carried through as palette
-// entries with their own block versions, plus a scheduled update naming one of
-// them. The two states sit at different versions, so the §3.1 override table
-// has two entries and its delta encoding is exercised.
+// buildWorldPreserved covers the preserved sidecar (§9): unresolved block states and
+// a biome, with two different versions to exercise the §3.1 override delta encoding.
 func buildWorldPreserved(t *testing.T, reg world.BlockRegistry) []byte {
 	ch := chunk.New(reg, vecOneSection)
 	placeholder := placeholderRid(reg)
@@ -380,10 +337,8 @@ func buildWorldPreserved(t *testing.T, reg world.BlockRegistry) []byte {
 			{Pos: cube.Pos{0, -64, 0}, Block: placeholder, Tick: 99},
 		}},
 		UnknownStates: []BlockState{
-			// Two versions, neither of them the palette's own, so both entries
-			// need an override and the delta encoding has two entries to walk.
-			// Two properties, so the vector also pins §3.1's property block:
-			// keys ascend bytewise and each carries its own type byte.
+			// Two non-default versions need two overrides; two properties pin §3.1's property
+			// block ordering and type bytes.
 			{Name: "vector:missing", Properties: map[string]any{"level": int32(2), "variant": "a"}, Version: 17825806},
 			{Name: "vector:other", Properties: map[string]any{"n": int32(3)}, Version: 17959425},
 		},
@@ -400,10 +355,8 @@ func buildWorldPreserved(t *testing.T, reg world.BlockRegistry) []byte {
 	return vecWrite(t, d, reg, vecPlain)
 }
 
-// edgeStructure is a box whose sides are not multiples of 16, so its cells
-// have padding outside the declared box. §6 requires that padding to be air in
-// every layer: two structures differing only there are the same structure and
-// must encode identically, which buildStructureEdge asserts directly.
+// edgeStructure is a box with sides off the 16 grid. §6 requires the padding to be
+// air, which buildStructureEdge asserts.
 func edgeStructure(t *testing.T, reg world.BlockRegistry, dirtyPadding bool) *StructureData {
 	t.Helper()
 	s, err := NewStructureData([3]int32{17, 3, 18})
@@ -426,8 +379,7 @@ func edgeStructure(t *testing.T, reg world.BlockRegistry, dirtyPadding bool) *St
 	set(16, 0, 17, dirt) // the far corner, inside the box and inside an edge cell
 	set(16, 2, 0, stone)
 	if dirtyPadding {
-		// Outside the declared box, inside an edge cell. A conforming writer
-		// clears these before encoding.
+		// Outside the box but inside an edge cell; the writer clears it.
 		set(17, 0, 0, dirt)
 		set(16, 0, 18, stone)
 		set(0, 3, 0, stone)
@@ -443,9 +395,8 @@ func buildStructureEdge(t *testing.T, reg world.BlockRegistry) []byte {
 	return buf.Bytes()
 }
 
-// buildStructureFull carries the parts of §6 the edge vector leaves out: a
-// negative origin, an internal all-air layer, block entities, entities and a
-// user data blob.
+// buildStructureFull covers the rest of §6: negative origin, internal all-air layer,
+// block entities, entities and user data.
 func buildStructureFull(t *testing.T, reg world.BlockRegistry) []byte {
 	s, err := NewStructureData([3]int32{16, 16, 32})
 	if err != nil {
@@ -463,8 +414,7 @@ func buildStructureFull(t *testing.T, reg world.BlockRegistry) []byte {
 		return s.Cells[i]
 	}
 	cell(CellIndex(s.Size, 0, 0, 0)).SetBlock(0, 0, 0, 0, stone)
-	// Layer 1 left as air under a populated layer 2: an internal all-air layer
-	// is kept because layer numbers are semantic (§6).
+	// An internal all-air layer is kept: layer numbers are semantic (§6).
 	cell(CellIndex(s.Size, 0, 0, 0)).SetBlock(1, 1, 1, 2, water)
 	cell(CellIndex(s.Size, 0, 0, 1)).SetBlock(2, 2, 2, 0, stone)
 	s.BlockEntities = []StructureBlockEntity{
@@ -482,9 +432,8 @@ func buildStructureFull(t *testing.T, reg world.BlockRegistry) []byte {
 	return buf.Bytes()
 }
 
-// buildIndexedTorn writes an indexed world with two checkpoints and destroys
-// the newest footer, the torn write §5.6 exists for. Opening it must fall back
-// to the previous checkpoint rather than fail.
+// buildIndexedTorn writes two checkpoints and destroys the newest footer; opening it
+// must fall back (§5.6).
 func buildIndexedTorn(t *testing.T, reg world.BlockRegistry) []byte {
 	path := filepath.Join(t.TempDir(), "torn.pile")
 	w, err := CreateIndexed(path, reg, Options{Compression: CompressionNone})
@@ -524,8 +473,7 @@ func buildIndexedTorn(t *testing.T, reg world.BlockRegistry) []byte {
 // Per-vector specification assertions
 // ---------------------------------------------------------------------------
 
-// vecField fetches a named span, failing the test when the walker never produced
-// one: an assertion on a vecField that does not exist asserts nothing.
+// vecField fetches a named span, failing if the walker never produced it.
 func vecField(t *testing.T, l *vecLayout, path string) vecSpan {
 	t.Helper()
 	s, err := l.look(path)
@@ -581,8 +529,7 @@ func checkWorldMinimal(t *testing.T, l *vecLayout, file []byte) {
 	if len(l.blobs) != 1 {
 		t.Fatalf("want a single blob, got %d", len(l.blobs))
 	}
-	// A section of one block state is uniform: width 0 and no index array
-	// (§3.3), which is what makes a flat world collapse to a few bytes.
+	// One state is uniform: width 0 and no index array (§3.3).
 	if l.blobs[0].width != 0 || len(l.blobs[0].refs) != 1 || l.blobs[0].idx != nil {
 		t.Errorf("blob 0 = width %d, %d refs, %d indices; want a uniform blob", l.blobs[0].width, len(l.blobs[0].refs), len(l.blobs[0].idx))
 	}
@@ -607,8 +554,7 @@ func checkWorldEmptyChunk(t *testing.T, l *vecLayout, file []byte) {
 		t.Fatalf("got %d records, want 1", len(l.records))
 	}
 	r := l.records[0]
-	// §4.3: an empty chunk carries the dimension's full span with every
-	// presence bit clear. Trimming would give one chunk several encodings.
+	// §4.3: an empty chunk carries the full span with every presence bit clear.
 	if r.minSection != -4 || r.sectionN != 24 {
 		t.Errorf("span = minSection %d sectionN %d; want -4 and 24, the full overworld range", r.minSection, r.sectionN)
 	}
@@ -636,9 +582,7 @@ func checkWorldWaterlogged(t *testing.T, l *vecLayout, file []byte) {
 	if len(layers) != 2 {
 		t.Fatalf("want 2 layers, got %d", len(layers))
 	}
-	// Layer 0 is uniform air and is stored anyway: dropping it would lose the
-	// water above it, and a reader must not read a uniform-air layer 0 as an
-	// absent section (§4.3).
+	// Air layer 0 is stored; it must not read as an absent section (§4.3).
 	l0 := l.blobs[layers[0]]
 	if l0.width != 0 || len(l0.refs) != 1 {
 		t.Errorf("layer 0 blob = width %d with %d refs; want uniform", l0.width, len(l0.refs))
@@ -676,8 +620,7 @@ func checkPaletteWidth(t *testing.T, l *vecLayout, n int, wantWidth uint8, wantB
 }
 
 func checkPalette256(t *testing.T, l *vecLayout, file []byte) {
-	// 256 entries is the largest a u8 index can address, so width 1 and 4096
-	// index bytes. A reader that widens here produces a second encoding.
+	// 256 entries still fit u8; widening here would be a second encoding.
 	checkPaletteWidth(t, l, 256, 1, 4096)
 }
 
@@ -749,10 +692,7 @@ func checkWorldCollections(t *testing.T, l *vecLayout, file []byte) {
 	if r.tick != 4242 {
 		t.Errorf("column tick = %d, want 4242", r.tick)
 	}
-	// §4.4: the block entity written first is the one lowest in (y, z, x). The
-	// walker already rejects a file whose order disagrees; this pins which
-	// entry that is, so the vector shows the order rather than just permitting
-	// it.
+	// §4.4: pins which block entity is lowest in (y, z, x).
 	if y := int64(vecField(t, l, "record[0].be[0].y").val); y != -64 {
 		t.Errorf("first block entity y = %d; (y,z,x) order puts the y=-64 entry first", y)
 	}
@@ -799,8 +739,7 @@ func checkWorldStats(t *testing.T, l *vecLayout, file []byte) {
 	if err != nil {
 		t.Fatalf("stats blob: %v", err)
 	}
-	// §4.2: every counter is a long, because the format's own ceilings exceed
-	// what a 32-bit tag holds.
+	// §4.2: every counter is a long, since ceilings exceed 32 bits.
 	for _, k := range []string{"chunks", "filledSections", "uniqueBlobs", "blockStates", "biomes"} {
 		v, ok := m[k]
 		if !ok {
@@ -817,9 +756,7 @@ func checkWorldStats(t *testing.T, l *vecLayout, file []byte) {
 }
 
 func checkWorldPreserved(t *testing.T, l *vecLayout, file []byte) {
-	// §3.1: preserved states are ordinary palette entries carrying a version
-	// override, and only they can. Every other entry sits at the palette's own
-	// version.
+	// §3.1: only preserved states carry a version override.
 	var overrides int
 	for _, e := range l.blockPalette {
 		if e.version != 0 {
@@ -965,12 +902,8 @@ func writeVectorManifest(t *testing.T, path, header string, recs map[string]vect
 	}
 }
 
-// vectorManifestGuard is the golden suite's guard, applied to the vectors: a
-// regeneration that changes bytes while format.Version stays put is a wire
-// format change made by accident unless -format-change says otherwise. The
-// vectors are as much the arbiter as the goldens, so the freeze lockout applies
-// to them too: requireUnfrozen refuses -update outright while format.Version is
-// format.FrozenVersion, before either suite writes a file.
+// vectorManifestGuard refuses to change vector bytes while format.Version is
+// unchanged unless -format-change is set; requireUnfrozen covers the freeze.
 func vectorManifestGuard(t *testing.T, path, header string, prevVersion int, prev, next map[string]vectorRecord) {
 	t.Helper()
 	if !*update {
@@ -996,10 +929,8 @@ func vectorManifestGuard(t *testing.T, path, header string, prevVersion int, pre
 // The tests
 // ---------------------------------------------------------------------------
 
-// TestConformanceVectors generates (under -update) and verifies the vector
-// appendix. Without -update it is a pure check: bytes, content hashes, a
-// decode/re-encode round trip and the independent walker's reading of every
-// vecField.
+// TestConformanceVectors verifies the appendix (or regenerates it under -update):
+// bytes, content hashes, round trip and the walker's reading.
 func TestConformanceVectors(t *testing.T) {
 	requireUnfrozen(t)
 	reg := testRegistry(t)
@@ -1071,9 +1002,7 @@ func TestConformanceVectors(t *testing.T) {
 	}
 }
 
-// vectorRoundTrip decodes a vector and re-encodes it, requiring the bytes back.
-// This is the property that makes a ContentHash meaningful: the canonical form
-// is a fixed point of decode-then-encode.
+// vectorRoundTrip requires decode then re-encode to reproduce the bytes.
 func vectorRoundTrip(t *testing.T, file []byte, reg world.BlockRegistry) {
 	t.Helper()
 	m, err := ReadMeta(file)
@@ -1106,9 +1035,8 @@ func vectorRoundTrip(t *testing.T, file []byte, reg world.BlockRegistry) {
 	}
 }
 
-// vectorIndexedIdentity reduces an indexed file to the identity of the content
-// it holds, by opening it and re-encoding what it yields as a solid file.
-// Indexed bytes are history-dependent (§5); their content is not.
+// vectorIndexedIdentity hashes an indexed file's content re-encoded as solid, since
+// indexed bytes are history-dependent (§5).
 func vectorIndexedIdentity(t *testing.T, file []byte, reg world.BlockRegistry) uint64 {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "vector.pile")
@@ -1142,10 +1070,8 @@ func vectorIndexedIdentity(t *testing.T, file []byte, reg world.BlockRegistry) u
 	return h
 }
 
-// TestVectorStructurePaddingIsNotStored is the one §6 rule a reader cannot
-// check: padding lies outside the declared box by definition, so a file
-// carrying it decodes to the same structure as one that cleared it. It is
-// verified the only way it can be, by encoding both and comparing.
+// TestVectorStructurePaddingIsNotStored checks the §6 padding rule a reader cannot
+// see, by encoding both and comparing.
 func TestVectorStructurePaddingIsNotStored(t *testing.T) {
 	reg := testRegistry(t)
 	var clean, dirty bytes.Buffer

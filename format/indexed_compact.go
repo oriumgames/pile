@@ -10,8 +10,7 @@ import (
 	"github.com/oriumgames/pile/internal/staging"
 )
 
-// reopenFile opens the file at path for the compaction that has just renamed a
-// fresh one over it.
+// reopenFile opens the file that compaction has just renamed into place.
 func (w *IndexedWorld) reopenFile(path string) (indexedFile, error) {
 	if w.reopen != nil {
 		return w.reopen(path)
@@ -19,10 +18,9 @@ func (w *IndexedWorld) reopenFile(path string) (indexedFile, error) {
 	return os.OpenFile(path, os.O_RDWR, 0)
 }
 
-// Compact rewrites the live set into a fresh file (atomic rename), removing
-// all garbage and canonicalizing palettes, then reopens the world from it.
-// The world is locked for the duration: concurrent Store/Column calls block
-// until compaction finishes instead of being silently discarded.
+// Compact rewrites the live set into a fresh file (atomic rename), removing all
+// garbage and canonicalizing palettes, then reopens the world from it. The world
+// is locked for the duration, so concurrent Store and Column calls block.
 func (w *IndexedWorld) Compact() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -49,8 +47,6 @@ func (w *IndexedWorld) Compact() error {
 	})
 	opts, path := w.opts, w.path
 
-	// Train a shared dictionary from the live record bodies when there is
-	// enough material for it to pay off.
 	var trained []byte
 	if opts.Compression != CompressionNone && len(keys) >= dictMinSamples {
 		stride := dictSampleStride(len(keys))
@@ -67,11 +63,8 @@ func (w *IndexedWorld) Compact() error {
 			}
 			samples = append(samples, body)
 			total += len(body)
-			// The dictionary this produces is capped at a few kilobytes, and
-			// it cannot extract more signal from every record in the world
-			// than from a representative slice of them. Holding them all was
-			// hundreds of gigabytes on a large world, on a path Close runs by
-			// itself whenever garbage passes half the file.
+			// A bounded sample is enough for a dictionary of a few kilobytes, and
+			// holding every record would exhaust memory on a large world.
 			if len(samples) >= dictMaxSamples || total >= dictMaxSampleBytes {
 				break
 			}
@@ -117,9 +110,8 @@ func (w *IndexedWorld) Compact() error {
 	if err := nw.closeFile(); err != nil {
 		return fail(err)
 	}
-	// A rename swaps the inode, so the compacted file would carry the staging
-	// mode (0644 less umask) rather than the one the world had. Compaction is
-	// not the place to widen a file an operator closed.
+	// A rename swaps the inode, so carry the world's mode over: compaction must
+	// not widen a file an operator closed.
 	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
 		if err := os.Chmod(tmp, fi.Mode().Perm()); err != nil {
 			return fail(fmt.Errorf("pile: preserve mode of %s: %w", path, err))
@@ -128,9 +120,8 @@ func (w *IndexedWorld) Compact() error {
 	if err := os.Rename(tmp, path); err != nil {
 		return fail(err)
 	}
-	// The rename has happened: the old inode is unlinked, so the handle must
-	// be replaced before anything else can be written through it, whatever
-	// the directory sync reports.
+	// The old inode is unlinked, so the handle must be replaced before anything
+	// else is written through it, whatever the directory sync reports.
 	syncErr := staging.SyncDir(filepath.Dir(path))
 
 	_ = w.f.Close()

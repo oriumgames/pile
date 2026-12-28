@@ -37,14 +37,9 @@ func editRead(t *testing.T, dir string) editData {
 	return readEditData(p)
 }
 
-// TestEditRoundTrip drives the whole shape: read, change every kind of field,
-// apply, read back.
-//
-// The typed structs are the point. NBT distinguishes an int32 from an int64 and
-// JSON has one number type, so a round trip through a raw NBT map turns every
-// integer property into a float64 -- which is how a custom block with a numeric
-// property crashed a server earlier in this project's life. Settings go
-// through fields with declared types, so the types survive.
+// TestEditRoundTrip reads the metadata, changes every kind of field, applies it
+// and reads it back. JSON has one number type, so only the typed settings
+// fields keep NBT integer types.
 func TestEditRoundTrip(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -71,12 +66,11 @@ func TestEditRoundTrip(t *testing.T) {
 		after.Settings.Time != 12345 || after.Settings.TickRange != 9 {
 		t.Errorf("settings did not round trip: %+v", after.Settings)
 	}
-	// Compared as content: the blob is shown inline, so marshalling and an
-	// editor both reflow it. What must survive is what it says.
+	// Compare content, because marshalling reflows the inline blob.
 	if !sameJSON(after.UserData, []byte(`{"stage":"beta"}`)) {
 		t.Errorf("user data did not round trip: %s", after.UserData)
 	}
-	// The chunks are not this command's business and must be untouched.
+	// The chunks must be untouched.
 	q, err := pile.Open(dir, pile.Registry(reg), pile.ReadOnly())
 	if err != nil {
 		t.Fatal(err)
@@ -91,14 +85,9 @@ func TestEditRoundTrip(t *testing.T) {
 	}
 }
 
-// TestEditRefusedLeavesTheWorldAlone: a bad edit has to fail with nothing
-// changed rather than half applied.
-//
-// The settings go through typed fields, so the JSON cannot express a value the
-// §7.1 schema refuses. What it can express is a malformed userDataBase64, and
-// that used to be caught after the settings had already been handed to the
-// provider -- where the error path's Close is itself a save, so the refusal
-// wrote half the edit and then reported failure.
+// TestEditRefusedLeavesTheWorldAlone: a refused edit changes nothing. The
+// malformed userDataBase64 must be caught before the settings are applied,
+// because the provider's Close saves.
 func TestEditRefusedLeavesTheWorldAlone(t *testing.T) {
 	dir := t.TempDir()
 	buildWorldA(t, dir)
@@ -127,8 +116,7 @@ func TestEditRefusedLeavesTheWorldAlone(t *testing.T) {
 	}
 }
 
-// TestEditTakesASnapshot: metadata is small and easy to get wrong, so the
-// default has to leave something to go back to.
+// TestEditTakesASnapshot: by default an edit leaves a snapshot to go back to.
 func TestEditTakesASnapshot(t *testing.T) {
 	dir := t.TempDir()
 	buildWorldA(t, dir)
@@ -164,8 +152,7 @@ func TestEditorCommand(t *testing.T) {
 	if name, _ := editorCommand(); name == "" {
 		t.Error("no editor chosen when neither VISUAL nor EDITOR is set")
 	}
-	// A value may carry arguments: "code --wait" is the common case, and an
-	// editor that returns before the file is saved discards the edit silently.
+	// A value may carry arguments, as "code --wait" does.
 	t.Setenv("EDITOR", "code --wait")
 	name, args := editorCommand()
 	if name != "code" || len(args) != 1 || args[0] != "--wait" {
@@ -177,13 +164,9 @@ func TestEditorCommand(t *testing.T) {
 	}
 }
 
-// TestEditLeavesUntouchedUserDataAlone: a blob the edit did not change must come
-// out of this command as the same bytes it went in as.
-//
-// It is shown inline so it can be edited, and marshalling reflows it, so the
-// naive implementation rewrites an application's own bytes -- and moves the
-// world's ContentHash -- because somebody changed the spawn. The blob is
-// therefore written back only when its content actually changed.
+// TestEditLeavesUntouchedUserDataAlone: a blob the edit did not change keeps
+// its exact bytes, although it is shown reflowed. Rewriting it would change the
+// world's ContentHash.
 func TestEditLeavesUntouchedUserDataAlone(t *testing.T) {
 	dir := t.TempDir()
 	buildWorldA(t, dir)
@@ -216,8 +199,7 @@ func TestEditLeavesUntouchedUserDataAlone(t *testing.T) {
 	}
 }
 
-// TestEditWritesChangedUserData is the other half: the preservation above must
-// not turn into never writing the blob at all.
+// TestEditWritesChangedUserData: a blob the edit did change is written.
 func TestEditWritesChangedUserData(t *testing.T) {
 	dir := t.TempDir()
 	buildWorldA(t, dir)
@@ -241,11 +223,8 @@ func TestEditWritesChangedUserData(t *testing.T) {
 	}
 }
 
-// TestMetadataDivergence: a world's dimension files each carry a copy of the
-// metadata, and the provider reads the overworld's. Nothing in the format
-// requires the copies to agree -- a reader only ever sees one file -- so a
-// divergence is valid, loads, and silently ignores every copy but one. verify
-// is the only place that sees all of them at once.
+// TestMetadataDivergence: dimension files with differing metadata copies are
+// valid, but the provider ignores all except one, so verify has to report them.
 func TestMetadataDivergence(t *testing.T) {
 	meta := func(settings, userData string) *format.Meta {
 		return &format.Meta{Settings: []byte(settings), UserData: []byte(userData)}
@@ -304,13 +283,8 @@ func TestMetadataDivergence(t *testing.T) {
 	}
 }
 
-// TestEditPreservesNonJSONUserData: a user data blob that is not JSON is shown
-// as a base64 string alongside `"userData": null` -- null being what the always
-// present empty field renders as, not a claim that the world has none.
-//
-// Applying that back unchanged has to leave the blob alone. Reading the JSON
-// field first instead made the null win, so opening the editor on any world
-// whose user data was not JSON and saving without typing anything destroyed it.
+// TestEditPreservesNonJSONUserData: a non-JSON blob is shown as base64 next to
+// "userData": null, and applying that form back must keep the blob.
 func TestEditPreservesNonJSONUserData(t *testing.T) {
 	dir := t.TempDir()
 	buildWorldA(t, dir)
@@ -332,7 +306,7 @@ func TestEditPreservesNonJSONUserData(t *testing.T) {
 	if !isJSONNull(d.UserData) {
 		t.Fatalf("userData is %s, want the empty field's null", d.UserData)
 	}
-	// An edit that changes something else entirely, applied verbatim.
+	// An edit that changes something else entirely.
 	d.Settings.Name = "renamed"
 	if err := editRoundTrip(t, dir, d); err != nil {
 		t.Fatal(err)
@@ -348,10 +322,8 @@ func TestEditPreservesNonJSONUserData(t *testing.T) {
 	}
 }
 
-// TestEditRefusesAPathWithNoWorld: pile.Open does not fail on a directory
-// holding no world, because it is also how a world is created. Editing a
-// mistyped path therefore printed a default world, and --apply would have
-// written one there.
+// TestEditRefusesAPathWithNoWorld: pile.Open also creates worlds, so edit
+// itself has to refuse a directory that holds none.
 func TestEditRefusesAPathWithNoWorld(t *testing.T) {
 	empty := t.TempDir()
 	err := cmdEdit([]string{"--print", filepath.Join(empty, "nothing-here")})

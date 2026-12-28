@@ -20,9 +20,8 @@ func NewMemory(opts ...Option) *Provider {
 }
 
 // Template is a shared, read-only base world from which any number of
-// independent instances can be created. The template's decoded state is
-// shared by all instances copy-on-write: an instance only holds the columns
-// it modified.
+// independent instances can be created. An instance only holds the columns it
+// modified.
 type Template struct {
 	p *Provider
 }
@@ -41,10 +40,10 @@ func OpenTemplate(dir string, opts ...Option) (*Template, error) {
 // template world directly.
 func (t *Template) Provider() *Provider { return t.p }
 
-// Instance creates an in-memory world.Provider backed by the template.
-// Loads fall through to the template until a column is stored; stores stay in
-// the instance. Close discards the instance; SaveAs persists it as a new
-// world. Options configure the instance (filters, compression for SaveAs).
+// Instance creates an in-memory provider backed by the template. Loads fall
+// through to the template until a column is stored; stores stay in the instance.
+// Close discards it; SaveAs persists it as a new world. Options configure the
+// instance.
 func (t *Template) Instance(opts ...Option) *Provider {
 	p := NewMemory(opts...)
 	p.base = t.p
@@ -54,20 +53,19 @@ func (t *Template) Instance(opts ...Option) *Provider {
 	p.settingsExtra = deepCopyCompound(t.p.settingsExtra)
 	p.userData = cloneBytes(t.p.userData)
 	t.p.mu.Unlock()
-	// Outside the lock: cloning takes the settings' own mutex. See
+	// Without t.p.mu: cloning takes the settings' own mutex. See
 	// lockWithSettings.
 	p.settings = cloneSettings(settings)
 	return p
 }
 
-// Close closes the underlying provider. Close it after its instances: an
-// append-mode template can no longer read the chunks they fall through to, and
-// answers them with ErrClosed.
+// Close closes the underlying provider. Close it after its instances: once an
+// append-mode template is closed, loads that fall through to it return ErrClosed.
 func (t *Template) Close() error { return t.p.Close() }
 
-// cloneSettings copies a world.Settings value field by field (the struct
-// embeds a mutex and must not be copied wholesale). The source is locked
-// against dragonfly's tick loop.
+// cloneSettings copies a world.Settings field by field, since it embeds a mutex.
+// The source is locked against dragonfly's tick loop, so callers must not hold
+// p.mu.
 func cloneSettings(s *world.Settings) *world.Settings {
 	s.Lock()
 	defer s.Unlock()

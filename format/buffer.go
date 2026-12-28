@@ -8,7 +8,6 @@ import (
 )
 
 // writer is an append-only byte buffer with typed little-endian writes.
-// It is a thin wrapper over a byte slice; all methods are inlineable.
 type writer struct {
 	b []byte
 }
@@ -45,16 +44,14 @@ func checkBlob(p []byte, what string) error {
 	return nil
 }
 
-// checkString reports whether a string is within the decoder's limit.
+// checkString reports whether a string is within the decoder's limit and valid
+// UTF-8.
 func checkString(s, what string) error {
 	if len(s) > maxStringLen {
 		return fmt.Errorf("pile: %s is %d bytes, limit %d", what, len(s), maxStringLen)
 	}
-	// The format's string primitive is UTF-8, which is a validity rule and not
-	// a description: block state names, property values and biome names are
-	// ordered bytewise, and a file that smuggles arbitrary bytes through them
-	// would order differently under an implementation that decodes strings
-	// before comparing.
+	// UTF-8 is a validity rule: strings are ordered bytewise, and arbitrary bytes
+	// would order differently under a reader that decodes before comparing (§1).
 	if !utf8.ValidString(s) {
 		return fmt.Errorf("pile: %s is not valid UTF-8", what)
 	}
@@ -108,8 +105,7 @@ func (r *reader) uvarint() (uint64, error) {
 	if n <= 0 {
 		return 0, corruptf("invalid uvarint at offset %d", r.off)
 	}
-	// Reject overlong encodings: canonical form is required so that identical
-	// content has exactly one valid representation.
+	// Overlong encodings would give identical content a second representation.
 	if n != uvarintLen(v) {
 		return 0, corruptf("non-minimal uvarint at offset %d", r.off)
 	}
@@ -151,8 +147,8 @@ func (r *reader) svarint32(what string) (int32, error) {
 	return int32(v), nil
 }
 
-// bitsetTail reports whether the padding bits above n in a bitset are zero,
-// so a bitset has exactly one encoding for a given set of bits.
+// bitsetTail returns an error unless the padding bits above n in a bitset are
+// zero, so a set of bits has exactly one encoding.
 func bitsetTail(b []byte, n int) error {
 	if n%8 == 0 {
 		return nil

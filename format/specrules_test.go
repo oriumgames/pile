@@ -11,26 +11,13 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
-// The specification and the implementation are two descriptions of one format,
-// and every round of review has turned up places where they drifted apart: a
-// rule stated in one and not the other, a comparison that could never be true,
-// a paragraph left behind when the rule it described was replaced. Nothing
-// checked one against the other.
+// These tests tie format.md to the implementation. Every normative sentence is extracted
+// and pinned, and must be claimed by an entry in the invariant table (invariants_test.go)
+// that names the enforcing test.
 //
-// These tests do. Every normative sentence in format.md is extracted and
-// pinned, so changing or deleting one is a visible event rather than a silent
-// edit, and every extracted rule must be claimed by an entry in the invariant
-// table (invariants_test.go) that names the test enforcing it. A rule with no test,
-// or a test naming a rule that no longer exists, fails here.
-//
-// Scope, stated plainly so the coverage is not mistaken for more than it is:
-// extraction keys on MUST, so a rule has to be phrased that way to be pinned.
-// What is deliberately left out is sub-clauses of a sentence that is already
-// pinned (the numbered steps under "writers MUST sort the palette by:" are the
-// parent rule's body), rationale explaining why a rule exists, and the
-// implementation guidance in the last section, which is advice rather than a
-// property of the bytes. Anything that constrains what a conforming file may
-// contain belongs in a MUST sentence, and therefore in the table.
+// Extraction keys on MUST. Deliberately left out are sub-clauses of a pinned sentence
+// (the numbered sort steps), rationale, and the implementation guidance of the last
+// section. Anything constraining a conforming file belongs in a MUST sentence.
 
 const specPath = "format.md"
 const specRulesPath = goldenDir + "/spec_rules.txt"
@@ -48,9 +35,8 @@ var (
 	sentence = regexp.MustCompile(`(?s)(.+?[.:])(\s|$)`)
 )
 
-// extractSpecRules pulls every normative sentence out of the specification.
-// Units are table rows and paragraphs, so a sentence wrapped across source
-// lines is still one sentence and a table row is not glued to its neighbour.
+// extractSpecRules returns every normative sentence. Table cells and paragraphs are the
+// units, so wrapped sentences stay whole.
 func extractSpecRules(t *testing.T) []specRule {
 	t.Helper()
 	raw, err := os.ReadFile(specPath)
@@ -84,9 +70,8 @@ func extractSpecRules(t *testing.T) []specRule {
 	var rules []specRule
 	seen := map[string]bool{}
 	for _, u := range units {
-		// Table cells rarely end in punctuation, so each cell is its own unit
-		// and its trailing fragment counts as a sentence. Without that, a rule
-		// stated only in a table goes unnoticed.
+		// Table cells rarely end in punctuation, so each is its own unit and its trailing
+		// fragment counts as a sentence.
 		for _, part := range splitUnit(u) {
 			end := 0
 			for _, m := range sentence.FindAllStringSubmatchIndex(part+" ", -1) {
@@ -126,16 +111,13 @@ func add(rules *[]specRule, seen map[string]bool, raw string) {
 	*rules = append(*rules, specRule{id: ruleID(s), text: s})
 }
 
-// ruleID is a short stable handle for a normative sentence. It changes when
-// the sentence changes, which is the point: an edited rule has to be looked at
-// again rather than silently inheriting its predecessor's test.
+// ruleID is a stable handle that changes with the sentence, so an edited rule is reviewed.
 func ruleID(s string) string {
 	return fmt.Sprintf("%08x", uint32(xxhash.Sum64String(s)))
 }
 
-// TestSpecRulesPinned fails when a normative sentence is added, changed or
-// removed without the change being blessed. Re-run with -update after
-// deciding what test covers the new rule.
+// TestSpecRulesPinned fails when a normative sentence changes unblessed. Re-run with
+// -update after deciding what test covers it.
 func TestSpecRulesPinned(t *testing.T) {
 	rules := extractSpecRules(t)
 	var sb strings.Builder
@@ -187,9 +169,7 @@ func trunc(s string) string {
 	return s
 }
 
-// TestEveryRuleIsClaimed checks the invariant table against the specification
-// in both directions: no normative rule may go unclaimed, and no table entry
-// may claim a rule that no longer exists.
+// TestEveryRuleIsClaimed: no normative rule unclaimed, and no entry claims a missing rule.
 func TestEveryRuleIsClaimed(t *testing.T) {
 	rules := extractSpecRules(t)
 	claimed := map[string]*Invariant{}
@@ -218,9 +198,8 @@ func TestEveryRuleIsClaimed(t *testing.T) {
 	}
 }
 
-// TestEveryInvariantNamesALiveTest checks that the test each invariant points
-// at exists. A renamed or deleted test otherwise leaves the invariant looking
-// covered while nothing enforces it.
+// TestEveryInvariantNamesALiveTest: a renamed or deleted test must not leave an entry
+// looking covered.
 func TestEveryInvariantNamesALiveTest(t *testing.T) {
 	names := testNames(t)
 	for _, inv := range invariants {
@@ -264,27 +243,8 @@ func testNames(t *testing.T) map[string]bool {
 	return names
 }
 
-// TestNoNormativeTextInFences keeps normative rules where the extractor can
-// see them.
-//
-// extractSpecRules strips fenced blocks before looking for MUST, because a
-// fence holds a layout diagram rather than prose. The consequence is that a
-// rule written inside one is pinned by nothing, claimed by nothing, and
-// invisible to TestEveryRuleIsClaimed — it looks enforced because it is
-// written down, and the harness that exists to catch exactly that cannot see
-// it.
-//
-// That is not hypothetical. §3.1's "the override indices strictly ascend"
-// lived in a fence, so nothing required a test for it, and the index chain
-// turned out to accept a delta that wrapped onto a lower index — a second
-// encoding of one palette, in a format whose whole doctrine is that there is
-// exactly one. It was found by a hostile-input pass days before the freeze,
-// and closing it after would have needed a version bump. Three more rules
-// were fence-only when this test was written: the light entry's reserved
-// bits, an override's version constraints, and the structure origin's range.
-// All three were enforced in code and pinned by nothing.
-//
-// So: state the rule in prose, and let the fence describe the bytes.
+// TestNoNormativeTextInFences: extractSpecRules strips fenced blocks (layout diagrams),
+// so a MUST inside one would be pinned by nothing. State rules in prose.
 func TestNoNormativeTextInFences(t *testing.T) {
 	raw, err := os.ReadFile(specPath)
 	if err != nil {

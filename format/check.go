@@ -8,8 +8,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 )
 
-// chunkCurrentBlockVersion returns the runtime's block version; indexed
-// palette segments are always written at the writer's current version.
+// chunkCurrentBlockVersion returns the block version writers stamp.
 func chunkCurrentBlockVersion() int32 { return writeBlockVersion }
 
 // UnresolvedStates returns the canonical strings of all block states in a
@@ -46,13 +45,9 @@ func UnresolvedStates(file []byte, reg world.BlockRegistry, opts ...ReadOption) 
 // UnresolvedStates re-reads the world's palette segments and reports states
 // that do not resolve against the registry the world was opened with.
 func (w *IndexedWorld) UnresolvedStates() ([]string, error) {
-	// Held for the whole call, not just for the copy of the segment list.
-	// readFrame reads w.f, w.compressed and w.dictCodec, and Compact replaces
-	// all three while it rewrites the file. Taking a snapshot of the offsets
-	// and then reading them without the lock is a race the detector sees, and
-	// worse than a race: readFrame does not re-check the frame hash, so
-	// offsets from the old directory read against the new file decode whatever
-	// happens to be at them. Close has the same shape with the file handle.
+	// Held for the whole call: readFrame reads w.f, w.compressed and w.dictCodec,
+	// which Compact replaces. It also does not re-check the frame hash, so old
+	// offsets read against the new file would decode whatever is there.
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -80,16 +75,11 @@ func (w *IndexedWorld) UnresolvedStates() ([]string, error) {
 }
 
 // BlockStates returns every block state in a solid world or structure file's
-// palette, without resolving any of them against a registry.
+// palette, without resolving any of them against a registry. It therefore works
+// on worlds whose blocks the program does not implement, and says what a registry
+// has to cover before a conversion.
 //
-// It exists because "what blocks does this world use" and "which of them can I
-// load" are different questions, and only the second needs a registry. A world
-// whose blocks come from a behaviour pack cannot be read by a program that does
-// not implement the pack -- but its palette can, because a palette entry is a
-// name, a property map and a version, and none of that requires resolution.
-//
-// That is the question worth asking *before* a conversion: it says what a
-// registry has to cover.
+// A MaxDecodedBytes option bounds the decompressed body and the palette.
 func BlockStates(file []byte, opts ...ReadOption) ([]BlockState, error) {
 	cfg := newReadConfig(opts)
 	h, stored, err := parseFrame(file)
@@ -142,9 +132,8 @@ func (w *IndexedWorld) BlockStates() ([]BlockState, error) {
 	return out, nil
 }
 
-// statesOf converts parsed palette entries to the exported form, resolving the
-// "zero means the palette's own version" convention so a caller never has to
-// know it.
+// statesOf converts parsed palette entries to the exported form, replacing the
+// zero that means "the palette's own version" with that version.
 func statesOf(entries []parsedState, blockVersion int32) []BlockState {
 	out := make([]BlockState, len(entries))
 	for i, e := range entries {
@@ -167,23 +156,14 @@ func unresolvedOf(entries []parsedState, reg world.BlockRegistry, blockVersion i
 	return out
 }
 
-// ContentHash returns a stable identity for a world file's content: the
-// canonical uncompressed body, hashed. Unlike the file's own bytes it does
-// not depend on the compressor's version or settings, so it is the value to
-// use for "is this the same map" comparisons, cache keys and map versioning.
+// ContentHash returns a stable identity for a world or structure file's content:
+// its canonical uncompressed body, hashed. Unlike the file's own bytes it does not
+// depend on the compressor, so it suits "is this the same map" comparisons, cache
+// keys and map versioning (§4.8).
 //
-// It identifies the body, not the file. The dimension is header state that
-// decoding does not resolve into the body, so two files holding the same
-// chunks in different dimensions have the same ContentHash — a real collision
-// for the small, near-empty worlds this format is aimed at. Callers that span
-// dimensions must key on the dimension alongside this value rather than treat
-// it as a whole-file identity. Within one dimension, two files with the same
-// ContentHash hold the same world, and a compressor upgrade changes the file's
-// bytes but not this value.
-//
-// It takes ReadOptions because it decodes internally: without them it would be
-// the one path a caller's ceiling could not reach, and identifying a file would
-// cost more than reading it.
+// It excludes stats, light and the dimension, which is the file's name and not
+// part of its content. Callers that span dimensions must key on the dimension as
+// well. The file is decoded in full, so opts apply as they do to ReadWorld.
 func ContentHash(file []byte, reg world.BlockRegistry, opts ...ReadOption) (uint64, error) {
 	h, _, err := parseFrame(file)
 	if err != nil {
@@ -201,16 +181,10 @@ func ContentHash(file []byte, reg world.BlockRegistry, opts ...ReadOption) (uint
 		out := buf.Bytes()
 		return xxhash.Sum64(out[headerSize : len(out)-footerSize]), nil
 	}
-	// Decode and re-encode into the canonical projection: derived and
-	// advisory content (the stats block, cached light) is excluded, while
-	// header state that decoding resolves into the body (the block version,
-	// and the default-biome interpretation, which becomes the biome sections)
-	// is included by construction. Hashing the stored body directly would do
-	// the opposite on both counts. Header state that decoding does *not*
-	// resolve into the body is excluded by the same construction — the
-	// dimension is the one such field, and the doc comment says so rather
-	// than this being repaired here, because ContentHash is the format's
-	// declared identity and moving it moves every recorded hash.
+	// Re-encode into the canonical projection. Derived content (stats, cached
+	// light) is excluded, while header state that decoding resolves into the body
+	// (block version, default biome) is included. Hashing the stored body would do
+	// the opposite on both counts.
 	d, err := ReadWorld(file, reg, opts...)
 	if err != nil {
 		return 0, err

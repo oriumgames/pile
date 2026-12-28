@@ -216,8 +216,8 @@ func TestSnapshotRollbackAppend(t *testing.T) {
 	}
 }
 
-// TestAppendMetadataWithoutColumns: metadata set before the first column was
-// dropped by a save that returned nil, and stayed lost once a column arrived.
+// TestAppendMetadataWithoutColumns: metadata set before the first column is
+// saved, whether or not a column is stored later.
 func TestAppendMetadataWithoutColumns(t *testing.T) {
 	for _, store := range []bool{false, true} {
 		dir := t.TempDir()

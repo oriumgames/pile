@@ -22,44 +22,23 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// The wire format is a compatibility surface: files written by one build must
-// be readable by another, and a change to the bytes is a change to the format
-// whether or not it was intended. These tests pin it.
-//
-// A deliberate format change means bumping Version and regenerating the
-// golden file with `go test ./format -run TestGolden -update`. A test failure
-// without that intent means the format moved by accident.
-//
-// The golden world is built from fixed inputs only (no registry-dependent
-// state beyond the vanilla blocks it names), so the bytes depend on the
-// format and the Minecraft block version, not on the machine.
+// These tests pin the wire format. A deliberate change means bumping Version and
+// running `go test ./format -run TestGolden -update`.
+// The golden world uses fixed inputs, so bytes depend only on the format and the
+// Minecraft block version.
 
 var (
 	update = flag.Bool("update", false, "rewrite the golden format files")
-	// formatChange acknowledges that rewriting the goldens changes the wire
-	// format on purpose. Without it, -update refuses to bless changed bytes
-	// while format.Version stays the same, so a format change cannot be
-	// committed by accident.
+	// formatChange confirms a wire format change; without it -update refuses changed
+	// bytes while format.Version is unchanged.
 	formatChange = flag.Bool("format-change", false, "confirm an intentional wire format change when updating goldens")
 )
 
-// requireUnfrozen is the freeze lockout. While format.Version is the frozen
-// version, no fixture in the byte-locked suites may be regenerated at all —
-// not with -update, and not with -update -format-change, which before the
-// freeze was the escape hatch for a deliberate change. Incrementing
-// format.Version is the only way to move a byte, which is the whole content of
-// the freeze.
-//
-// It is called first thing in every test that writes a fixture, so a refusal
-// leaves nothing behind: the goldens and vectors are rewritten as they are
-// compared, and a guard that fired at the end would refuse a regeneration that
-// had already happened on disk.
-//
-// TestSpecRulesPinned is deliberately *not* locked. Its -update re-pins the
-// specification's normative sentences, and adding a MUST that states a rule the
-// implementation already enforces moves no byte and stays permitted after the
-// freeze. What is forbidden after the freeze is changing what a reader
-// accepts, and that shows up as a moved fixture here.
+// requireUnfrozen refuses any fixture regeneration while format.Version is the frozen
+// version, -format-change included. Call it first in every test that writes one, as
+// fixtures are rewritten as they are compared.
+// TestSpecRulesPinned is deliberately not locked: re-pinning specification sentences
+// moves no byte.
 func requireUnfrozen(t *testing.T) {
 	t.Helper()
 	if !*update || Version != FrozenVersion {
@@ -117,12 +96,8 @@ func writeManifest(t *testing.T, hashes map[string]uint64) {
 	}
 }
 
-// TestManifestsAgreeWithVersion pins the obvious thing: the version the code
-// writes is the version every byte-locked manifest was
-// generated at. Each manifest is written by its own -update path, so a
-// regeneration that ran at a different version — or a Version bump that
-// regenerated only some of them — shows up here rather than in whichever suite
-// is run next.
+// TestManifestsAgreeWithVersion checks that every byte-locked manifest was generated
+// at the current format.Version.
 func TestManifestsAgreeWithVersion(t *testing.T) {
 	if FrozenVersion > Version {
 		t.Errorf("format.FrozenVersion is %d, which is ahead of format.Version %d: "+
@@ -137,9 +112,7 @@ func TestManifestsAgreeWithVersion(t *testing.T) {
 			t.Errorf("%s declares version %d, format.Version is %d", path, v, Version)
 		}
 	}
-	// The specification's title is the fourth place the version is written and
-	// the one with no code path to catch it: a v3 implementation documented as
-	// v2 misleads the only reader who cannot check it against anything.
+	// The specification title states the version too.
 	spec, err := os.ReadFile("format.md")
 	if err != nil {
 		t.Fatalf("read format.md: %v", err)
@@ -150,17 +123,8 @@ func TestManifestsAgreeWithVersion(t *testing.T) {
 	}
 }
 
-// TestWalkerVersionMatchesFormat couples the independent walker's version to
-// format.Version without letting it derive one from the other.
-//
-// vectorwalk_test.go restates the specification's constants instead of
-// importing them, which is the only reason a vector it accepts is evidence of
-// anything: a reader built from the decoder cannot disagree with the decoder.
-// The cost is a constant that a version bump has to reach by hand, and
-// A version bump therefore has to reach it by hand, and a step written down
-// somewhere is not enforcement — this project has been bitten three times by a
-// rule that was recorded and pinned by nothing. So the coupling is checked here
-// and the walker stays independent.
+// TestWalkerVersionMatchesFormat keeps vectorwalk_test.go's literal version in step
+// with format.Version without deriving it, so the walker stays independent.
 func TestWalkerVersionMatchesFormat(t *testing.T) {
 	if vecSpecVersion != Version {
 		t.Fatalf("the independent vector walker parses version %d and format.Version is %d.\n"+
@@ -173,9 +137,7 @@ func TestWalkerVersionMatchesFormat(t *testing.T) {
 
 const goldenDir = "testdata"
 
-// goldenVariants pins one file per distinct encoding path. Anything not
-// listed here can change its bytes without a test noticing, so a new format
-// option or mode belongs in this table on the day it lands.
+// goldenVariants pins one file per distinct encoding path; add new options here.
 var goldenVariants = []struct {
 	name  string
 	opts  Options
@@ -193,9 +155,7 @@ var goldenVariants = []struct {
 	{name: "world_unknown", opts: Options{Compression: CompressionNone}, world: goldenUnknownWorld},
 	// States carrying two or more properties, which nothing else here has.
 	{name: "world_props", opts: Options{Compression: CompressionNone}, world: goldenPropsWorld},
-	// Wide palettes, deep layer stacks, a full-height range and coordinates at
-	// the int32 extremes: the encoding paths the small reference world is too
-	// small to reach.
+	// Wide palettes, deep layers, full height and int32-extreme coordinates.
 	{name: "world_dense", opts: Options{Compression: CompressionNone}, world: goldenDenseWorld},
 	{name: "world_dense_zstd", opts: Options{Compression: CompressionBest}, world: goldenDenseWorld},
 }
@@ -235,8 +195,7 @@ func goldenWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 				// canonical ordering the encoder imposes.
 				BlockEntities: []chunk.BlockEntity{{
 					Pos: cube.Pos{int(pos[0])*16 + 5, -59, int(pos[1])*16 + 6},
-					// x/y/z are stripped on encode and reinjected on decode,
-					// so the reference carries them to compare directly.
+					// x/y/z are stripped on encode and reinjected on decode.
 					Data: map[string]any{
 						"id": "minecraft:furnace",
 						"x":  int32(pos[0])*16 + 5, "y": int32(-59), "z": int32(pos[1])*16 + 6,
@@ -268,9 +227,8 @@ func goldenWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	return d
 }
 
-// goldenLitWorld is the reference world with light baked in. StoreLight
-// claims the records carry light, so a fixture that set the flag over a world
-// with none was pinning a file the reader now refuses: the flag and the
+// goldenLitWorld is the reference world with light baked in, since StoreLight must
+// agree with the content.
 // content have to agree.
 func goldenLitWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	t.Helper()
@@ -304,24 +262,9 @@ func goldenUnknownWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	return d
 }
 
-// goldenPropsWorld byte-locks §3.1's property block: a state's property keys
-// ascend bytewise, and each key carries its own type byte.
-//
-// Every other golden world holds states with at most one property, so the sort
-// in encodeProps moved no golden byte — reversing it left the whole golden
-// suite green, and the rule was held only by TestWriterSortsStateProperties
-// and the reader's own check. After the freeze the goldens are the arbiter, so
-// a canonical rule they cannot see is a rule the freeze check does not protect.
-// This fixture is that byte lock, and it is additive: it changes no existing
-// golden.
-//
-// Two states, for two different reasons. props_a carries four keys of three
-// property types, so the order is pinned across type boundaries rather than
-// within one. props_b pins the comparison as **bytewise**, which is a real
-// choice and not the only plausible one: its keys are "a", "aa" and "b", and a
-// length-then-bytes order — the shape a fixed-width or length-prefixed
-// comparison falls into — puts "b" before "aa" where a bytewise one does not.
-// Keys of equal length cannot tell the two apart, so nothing else here would.
+// goldenPropsWorld byte-locks §3.1's property order: keys ascend bytewise, each with
+// its type byte. props_a mixes three types; props_b's keys "a", "aa", "b" tell
+// bytewise order apart from length-then-bytes.
 func goldenPropsWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	t.Helper()
 	d := goldenWorld(t, reg)
@@ -329,8 +272,7 @@ func goldenPropsWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	placeholder := placeholderRid(reg)
 	c.Col.Chunk.SetBlock(1, -64, 1, 0, placeholder)
 	c.Col.Chunk.SetBlock(2, -64, 2, 0, placeholder)
-	// Listed out of sorted order on purpose: the map hides it, and the point is
-	// that the writer imposes the order rather than inheriting it.
+	// Listed out of order: the writer must impose it.
 	c.UnknownStates = []BlockState{
 		{Name: "audit:props_a", Properties: map[string]any{
 			"gamma": uint8(3), "alpha": int32(1), "delta": int32(4), "beta": "two",
@@ -346,26 +288,15 @@ func goldenPropsWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	return d
 }
 
-// denseRange is the widest vertical range the dense fixture uses: 128
-// sections, well past the 24 a vanilla overworld has, so section bitsets span
-// several words and the section loop is exercised past one byte.
+// denseRange spans 128 sections, so section bitsets cover several words.
 var denseRange = cube.Range{-1024, 1023}
 
-// denseStates is the number of distinct block states the dense fixture puts in
-// a single section. Past 256 the encoder must widen palette indices from one
-// byte to two, and that switch is otherwise untested by a golden.
+// denseStates exceeds 256, forcing two-byte palette indices.
 const denseStates = 300
 
-// goldenDenseWorld pins the encoding paths goldenWorld is too small to reach:
-// a section palette wider than a byte, more than two storage layers, a
-// full-height vertical range, chunk coordinates at both int32 extremes, and a
-// biome palette whose entry counts tie (so the frequency sort has to fall back
-// to its tiebreak to stay deterministic).
-//
-// The wide palette is built from synthetic preserved states rather than real
-// runtime IDs on purpose: a registry-independent fixture does not churn every
-// time dragonfly renumbers its block table, and the index-width path it
-// exercises is the same either way.
+// goldenDenseWorld pins what goldenWorld cannot reach: wide palettes, deep layers,
+// full height, int32-extreme coordinates and tied biome counts. Preserved states
+// keep it independent of the registry's numbering.
 func goldenDenseWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 	t.Helper()
 	settings, err := marshalNBT(map[string]any{"name": "golden-dense", "time": int64(-1)})
@@ -433,10 +364,7 @@ func goldenDenseWorld(t *testing.T, reg world.BlockRegistry) *WorldData {
 
 		d.Columns = append(d.Columns, Column{
 			X: pos[0], Z: pos[1],
-			// A column tick at the far end of the domain, so the varint that
-			// carries it is pinned at its widest.
-			// No collections: this fixture is about palettes, layers, ranges
-			// and coordinates, all of which goldenWorld is too small to reach.
+			// Widest tick varint. No collections: goldenWorld covers them.
 			Col:           &chunk.Column{Chunk: ch, Tick: math.MaxInt64},
 			UnknownStates: states,
 			Unknown:       unknown,
@@ -519,9 +447,7 @@ func TestGoldenFormatStability(t *testing.T) {
 		compareGolden(t, filepath.Join(goldenDir, "golden_indexed.pile"), b)
 	})
 
-	// Single-threaded zstd is deterministic, so compressed data and directory
-	// frames can be byte-locked as long as compaction (which trains a
-	// dictionary) stays out of it.
+	// Single-threaded zstd is deterministic, so it can be byte-locked without compaction.
 	t.Run("indexed_zstd", func(t *testing.T) {
 		b := buildGoldenIndexedZstd(t, reg)
 		newHashes["indexed_zstd"] = xxhash.Sum64(b)
@@ -534,12 +460,8 @@ func TestGoldenFormatStability(t *testing.T) {
 		compareGolden(t, filepath.Join(goldenDir, "golden_indexed_torn.pile"), b)
 	})
 
-	// A compacted indexed file is deliberately not byte-locked: compaction
-	// trains a shared dictionary, and the trainer is not reproducible, so
-	// these files legitimately differ run to run. Indexed mode is documented
-	// as history-dependent for exactly this reason, and ContentHash is the
-	// identity mechanism there. The fixture is still regenerated under
-	// -update and its structure is locked by TestGoldenFormatReadable.
+	// Compacted files are not byte-locked because dictionary training is not
+	// reproducible; TestGoldenFormatReadable locks their structure.
 	t.Run("indexed_compact", func(t *testing.T) {
 		if !*update {
 			t.Skip("compacted indexed files are not byte-reproducible; structure is checked in TestGoldenFormatReadable")
@@ -577,11 +499,7 @@ func compareGolden(t *testing.T, path string, got []byte) {
 	}
 }
 
-// buildGoldenIndexed writes a fixed indexed world (records, palette segments,
-// metadata, directory, footer chain) and returns its bytes. Compaction runs so
-// the dictionary path is exercised too.
-// buildGoldenIndexedCompact pins the paths the uncompressed fixture cannot
-// reach: compressed frames, dictionary training and compaction.
+// buildGoldenIndexedCompact pins compressed frames, dictionary training and compaction.
 func buildGoldenIndexedCompact(t *testing.T, reg world.BlockRegistry) []byte {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "compact.pile")
@@ -590,19 +508,13 @@ func buildGoldenIndexedCompact(t *testing.T, reg world.BlockRegistry) []byte {
 		t.Fatal(err)
 	}
 	d := goldenWorld(t, reg)
-	// Enough varied records to make compaction meaningful and to give the
-	// dictionary trainer material it can actually work with: identical
-	// samples make training decline (or, upstream, panic).
+	// Varied records: identical samples make dictionary training decline or panic.
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
 	dirt, _ := reg.StateToRuntimeID("minecraft:dirt", map[string]any{})
 	for i := range int32(24) {
 		c := d.Columns[int(i)%len(d.Columns)]
 		c.X, c.Z = i, i%3
-		// Re-anchor the block entities on the column's new position. A
-		// block entity's X and Z are folded into one packed nibble pair, so
-		// one carried over from the column this was cloned from is outside
-		// the span the record declares -- a file the writer refuses and, before
-		// it did, one it wrote and could not read back.
+		// A block entity must lie inside its column, so move it with the column.
 		c.Col.BlockEntities = reanchorBEs(c.Col.BlockEntities, i, i%3)
 		c.Col.ScheduledBlocks = reanchorTicks(c.Col.ScheduledBlocks, i, i%3)
 		ch := c.Col.Chunk.Clone()
@@ -643,6 +555,7 @@ func buildGoldenIndexedCompact(t *testing.T, reg world.BlockRegistry) []byte {
 	return b
 }
 
+// buildGoldenIndexed writes a fixed uncompressed indexed world and returns its bytes.
 func buildGoldenIndexed(t *testing.T, reg world.BlockRegistry) []byte {
 	return buildGoldenIndexedWith(t, reg, Options{Compression: CompressionNone})
 }
@@ -687,17 +600,12 @@ func buildGoldenIndexedWith(t *testing.T, reg world.BlockRegistry, opts Options)
 	return b
 }
 
-// buildGoldenIndexedTorn produces an indexed file whose newest checkpoint is
-// destroyed, so opening it has to walk the previous-footer chain back to an
-// intact generation. Recovery is the whole reason the chain exists, and
-// nothing else in the fixture set exercises it.
+// buildGoldenIndexedTorn destroys the newest checkpoint so opening must walk the
+// previous-footer chain (§5.6).
 func buildGoldenIndexedTorn(t *testing.T, reg world.BlockRegistry) []byte {
 	t.Helper()
 	b := bytes.Clone(buildGoldenIndexed(t, reg))
-	// A torn write leaves a plausible-looking tail behind. Corrupting the
-	// final footer models the crash that pile is meant to survive: the
-	// checkpoint hash no longer matches, so the newest generation is
-	// unusable and the previous one must take over.
+	// Corrupt the final footer, as a torn write would.
 	tail := b[len(b)-footerSize:]
 	for i := range tail {
 		tail[i] ^= 0xff
@@ -737,31 +645,14 @@ func goldenStructure(t *testing.T, reg world.BlockRegistry) *StructureData {
 	return data
 }
 
-// goldenStructureCollections byte-locks §6's collection ordering: a structure's
-// block entities ascend by y, then z, then x, and its entities ascend by their
-// encoded NBT.
-//
-// goldenStructure carries exactly one of each, so neither sort had anything to
-// order and reversing either moved no golden byte. Both rules were held only by
-// the structure_full conformance vector. That is real coverage and it is not
-// the coverage the freeze relies on: the post-freeze check is "run the golden
-// suite, and if it passes the change is permitted", so a canonical-form rule no
-// golden can see is one that check does not protect.
-//
-// The block entities are supplied in exactly the reverse of their canonical
-// order, so the fixture fails if the writer stops imposing one rather than
-// merely if it imposes a different one. The entity order is decided by a
-// bytewise compare of encoded NBT, which is not predictable by eye; three
-// distinct entities are enough, since reversing any three distinct elements
-// changes their order.
+// goldenStructureCollections byte-locks §6's ordering (block entities by y, z, x;
+// entities by encoded NBT). Block entities are supplied reversed, and three distinct
+// entities suffice, so a writer that does not impose the order fails.
 func goldenStructureCollections(t *testing.T, reg world.BlockRegistry) *StructureData {
 	t.Helper()
 	data := goldenStructure(t, reg)
 	data.UserData = []byte("golden-structure-collections")
-	// Pos is [x, y, z] and the order is (y, z, x), so each of the three
-	// comparison rungs decides exactly one adjacent pair here: y separates the
-	// first from the second, z the second from the third, x the third from the
-	// fourth. A sort that dropped any one rung would still reorder the rest.
+	// Order is (y, z, x), and each key decides one adjacent pair.
 	data.BlockEntities = []StructureBlockEntity{
 		{Pos: [3]int32{4, 2, 5}, Data: map[string]any{"id": "minecraft:hopper"}},
 		{Pos: [3]int32{1, 2, 5}, Data: map[string]any{"id": "minecraft:barrel"}},
@@ -826,9 +717,7 @@ func TestGoldenFormatReadable(t *testing.T) {
 		})
 	}
 
-	// The dense fixture only earns its place if it still reaches the paths it
-	// was built for: a fixture that silently degrades to an ordinary world
-	// would keep passing while covering nothing.
+	// The dense fixture must still reach the paths it exists for.
 	t.Run("dense_still_dense", func(t *testing.T) {
 		file, err := os.ReadFile(filepath.Join(goldenDir, "golden_world_dense.pile"))
 		if err != nil {
@@ -864,9 +753,7 @@ func TestGoldenFormatReadable(t *testing.T) {
 		}
 	})
 
-	// Same reasoning for the property fixture: it is the only golden that puts
-	// two properties on one state, so if it ever degrades to one the sort in
-	// encodeProps goes back to moving no golden byte and nobody finds out.
+	// The property fixture is the only golden with two properties on one state.
 	t.Run("props_still_multi", func(t *testing.T) {
 		file, err := os.ReadFile(filepath.Join(goldenDir, "golden_world_props.pile"))
 		if err != nil {
@@ -913,9 +800,7 @@ func TestGoldenFormatReadable(t *testing.T) {
 		}
 	})
 
-	// The collection fixture earns its place only while it still holds enough
-	// of each to have an order at all: at one element per collection it goes
-	// back to locking nothing, which is the state it was added to fix.
+	// The collection fixture needs several of each to have an order.
 	t.Run("structure_collections", func(t *testing.T) {
 		file, err := os.ReadFile(filepath.Join(goldenDir, "golden_structure_collections.pile"))
 		if err != nil {
@@ -1019,9 +904,7 @@ func TestGoldenFormatReadable(t *testing.T) {
 		})
 	}
 
-	// The torn fixture is the only one that must NOT open cleanly: its newest
-	// checkpoint is destroyed, so a correct reader falls back to the previous
-	// generation instead of refusing the file or serving damaged data.
+	// The torn fixture must fall back to the previous generation on open.
 	t.Run("indexed_torn", func(t *testing.T) {
 		file, err := os.ReadFile(filepath.Join(goldenDir, "golden_indexed_torn.pile"))
 		if err != nil {
@@ -1073,10 +956,8 @@ func canonicaliseColumns(d *WorldData) {
 	}
 }
 
-// TestUncoveredOptionPaths locks the two option paths that cannot be golden
-// files. Worker count must not move a byte (determinism is a format
-// guarantee), and multi-threaded zstd is allowed to move bytes but must not
-// move content.
+// TestUncoveredOptionPaths locks what cannot be golden: worker count must not move a
+// byte, and multi-threaded zstd may move bytes but not content.
 func TestUncoveredOptionPaths(t *testing.T) {
 	reg := testRegistry(t)
 	write := func(o Options) []byte {
@@ -1127,10 +1008,8 @@ func TestUncoveredOptionPaths(t *testing.T) {
 	}
 }
 
-// reanchorBEs moves block entities onto the column at (cx, cz), keeping their
-// position within the chunk. Cloning a column to a new key and leaving its
-// block entities behind produces a record whose declared span does not contain
-// them, which the writer refuses.
+// reanchorBEs moves block entities into the column at (cx, cz), which the writer
+// requires.
 func reanchorBEs(bes []chunk.BlockEntity, cx, cz int32) []chunk.BlockEntity {
 	if len(bes) == 0 {
 		return bes

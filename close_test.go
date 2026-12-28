@@ -9,8 +9,7 @@ import (
 )
 
 // TestCloseKeepsConcurrentStores: a store during Close is either in the file or
-// refused. It used to be accepted and dropped when it landed while the save was
-// encoding.
+// refused.
 func TestCloseKeepsConcurrentStores(t *testing.T) {
 	for name, opts := range map[string][]Option{"solid": nil, "append": {AppendMode()}} {
 		t.Run(name, func(t *testing.T) {
@@ -23,8 +22,8 @@ func TestCloseKeepsConcurrentStores(t *testing.T) {
 			var accepted atomic.Int32
 			started, stopped := make(chan struct{}), make(chan error, 1)
 			go func() {
-				// Without end, so Close also has to cope with stores that never
-				// let it finish cleanly.
+				// Without end, so Close must also cope with stores that never
+				// stop.
 				for x := int32(0); ; x++ {
 					pos := world.ChunkPos{x, 1}
 					if err := p.StoreColumn(pos, world.Overworld, testColumn(t, reg, pos)); err != nil {
@@ -64,7 +63,7 @@ func TestClosedProvider(t *testing.T) {
 			if err := p.Close(); err != nil {
 				t.Fatal(err)
 			}
-			// The End has no file yet, which append mode used to create.
+			// The End has no file yet, and a store must not create one.
 			for _, dim := range []world.Dimension{world.Overworld, world.End} {
 				if err := p.StoreColumn(pos, dim, testColumn(t, reg, pos)); !errors.Is(err, ErrClosed) {
 					t.Errorf("StoreColumn in %v: %v", dim, err)
@@ -132,8 +131,9 @@ func TestClosedProvider(t *testing.T) {
 	})
 }
 
-// TestCloseAfterARecoveredBackgroundSave: an old failure whose state has since
-// been saved must not keep the provider open, because dragonfly closes once.
+// TestCloseAfterARecoveredBackgroundSave: an old save failure whose state has
+// since been saved must not make Close fail, because dragonfly closes only
+// once.
 func TestCloseAfterARecoveredBackgroundSave(t *testing.T) {
 	p := mustOpen(t, t.TempDir(), AppendMode())
 	mustStore(t, p, world.Overworld, world.ChunkPos{0, 0})

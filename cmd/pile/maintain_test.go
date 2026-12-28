@@ -79,7 +79,7 @@ func TestModeConversionRoundTrip(t *testing.T) {
 }
 
 // TestCommandsRefuseADamagedWorld: a damaged file opens as an older world, so
-// every command that rewrites or vouches for it has to say so instead.
+// every command that rewrites or vouches for it must refuse.
 func TestCommandsRefuseADamagedWorld(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()

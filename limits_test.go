@@ -8,10 +8,8 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Tests that writers refuse content the readers would reject: producing a
-// file that cannot be reopened is data loss, so every limit the decoder
-// enforces must also be enforced when writing.
-
+// TestWriterRejectsOversizedBlob: the writer refuses user data the reader would
+// reject, because a file that cannot be reopened is data loss.
 func TestWriterRejectsOversizedBlob(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -29,9 +27,8 @@ func TestWriterRejectsOversizedBlob(t *testing.T) {
 	_ = p.Close()
 }
 
-// TestRollbackStagesFiles: rollback must not leave the world half-restored
-// when a snapshot is incomplete, and must restore what it has.
-
+// TestStructureWriterRejectsOversized: the structure writer refuses oversized
+// user data, as the world writer does.
 func TestStructureWriterRejectsOversized(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := format.NewStructureData([3]int32{1, 1, 1})
@@ -46,17 +43,14 @@ func TestStructureWriterRejectsOversized(t *testing.T) {
 }
 
 // TestNewStructureDataOverflow: extreme dimensions must error, not panic.
-
 func TestNewStructureDataOverflow(t *testing.T) {
 	if _, err := format.NewStructureData([3]int32{1<<31 - 1, 1, 1}); err == nil {
 		t.Fatal("MaxInt32 structure dimension accepted")
 	}
 }
 
-// TestPastePreservesUpperLayers covers layers beyond 1 through a paste.
-// Dragonfly keeps sub chunk layers dense (compaction drops air-only layers
-// and shifts the rest down), so the structure carries a full stack.
-
+// TestStructureRejectsOutOfBoundsBlockEntity: the structure writer refuses a
+// block entity outside the structure.
 func TestStructureRejectsOutOfBoundsBlockEntity(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := format.NewStructureData([3]int32{1, 1, 1})

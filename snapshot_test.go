@@ -10,8 +10,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 )
 
-// TestSnapshotFailureKeepsThePrevious: the old snapshot used to be deleted
-// before the first byte of the new one was copied.
+// TestSnapshotFailureKeepsThePrevious: a failed snapshot leaves the old one of
+// that name.
 func TestSnapshotFailureKeepsThePrevious(t *testing.T) {
 	dir := t.TempDir()
 	p := mustOpen(t, dir)
@@ -64,9 +64,9 @@ func TestInterruptedSnapshotReplaceIsHealed(t *testing.T) {
 	}
 }
 
-// TestRollbackFailureChangesNothing covers a snapshot with nothing in it, which
-// used to delete the world and return nil, and a copy that fails, which used to
-// leave an append-mode provider answering "not found" for every column.
+// TestRollbackFailureChangesNothing covers an empty snapshot and a copy that
+// fails. Neither may change the world or leave the provider without its
+// columns.
 func TestRollbackFailureChangesNothing(t *testing.T) {
 	for _, mode := range []struct {
 		name string

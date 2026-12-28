@@ -16,12 +16,12 @@ import (
 	"github.com/oriumgames/pile/internal/staging"
 )
 
-// canonicalColumnBytes encodes a single column as a canonical solid world,
-// giving byte-comparable content identity.
 // dimensions is the set the commands that walk a whole world iterate. It
 // matches pile's own list; a custom dimension has no file of its own.
 var dimensions = []world.Dimension{world.Overworld, world.Nether, world.End}
 
+// canonicalColumnBytes encodes a single column as a canonical solid world, so
+// that equal content gives equal bytes.
 func canonicalColumnBytes(c format.Column, reg world.BlockRegistry) ([]byte, error) {
 	var buf bytes.Buffer
 	err := format.WriteWorld(&buf, &format.WorldData{Columns: []format.Column{c}}, reg, format.Options{})
@@ -157,11 +157,9 @@ func cmdPrune(args []string) error {
 	if fs.NArg() != 1 || (*boundsFlag == "" && !*emptyFlag) {
 		return errors.New("usage: pile prune (--bounds x1,z1,x2,z2 | --empty) [--dry-run] [--no-backup] <world>")
 	}
-	// The whole world when no box is given. In block coordinates, not
-	// chunk ones: a column at chunk X math.MinInt32 starts at block
-	// -34 359 738 368, so an int32-shaped default would place it outside
-	// the box that is supposed to mean everything -- silently dropping it
-	// here, and in prune silently deleting it.
+	// Without --bounds the box covers the whole world. It is in block
+	// coordinates, which do not fit an int32: chunk X math.MinInt32 starts at
+	// block -34 359 738 368, and an int32 default would delete that column.
 	x1, z1, x2, z2 := math.MinInt, math.MinInt, math.MaxInt, math.MaxInt
 	if *boundsFlag != "" {
 		if _, err := fmt.Sscanf(*boundsFlag, "%d,%d,%d,%d", &x1, &z1, &x2, &z2); err != nil {
@@ -317,12 +315,8 @@ func cmdUpgrade(args []string) error {
 func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	limit := addDecodeLimit(fs)
-	// A world whose blocks come from a behaviour pack has states this binary
-	// can never resolve, because it links the vanilla registry and nothing
-	// else. Reporting those every time makes the command useless for exactly
-	// the worlds that most need checking, and the useful question there is
-	// narrower: do the *vanilla* blocks still resolve, or did a dragonfly
-	// upgrade take one away?
+	// This binary links only the vanilla registry, so a behaviour pack's states
+	// never resolve. --allow leaves only the states that should.
 	allow := fs.String("allow", "", "comma-separated namespaces to treat as expected, e.g. --allow customnamespace")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -382,9 +376,7 @@ func cmdCheck(args []string) error {
 		if len(unresolved) == 0 {
 			fmt.Printf("%s: all block states resolve", f)
 			if expected > 0 {
-				// Say what was set aside rather than reporting a clean bill:
-				// "all resolve" would be untrue, and the count is the thing a
-				// reader wants to sanity-check the --allow against.
+				// Report what was set aside: "all resolve" would be untrue.
 				fmt.Printf(" (%d states in allowed namespaces not checked)", expected)
 			}
 			fmt.Println()
@@ -406,19 +398,14 @@ func cmdCheck(args []string) error {
 	return nil
 }
 
-// columnIsAir reports whether a column holds no block at all.
+// columnIsAir reports whether a column holds no blocks, entities, scheduled
+// updates or user data. Dropping such a column is opt-in: a stored empty chunk
+// means "this is void", while an absent one sends the server to its generator
+// (§4.3).
 //
-// A stored-but-empty chunk is not the same thing as one that was never
-// stored -- it is an authoritative "this is void", where an absent chunk sends
-// the server to its generator -- so dropping these is opt-in. It is worth
-// offering because Bedrock writes one for every chunk that has ever entered
-// simulation, and a converted minigame map arrives with thousands: they cost
-// almost nothing on disk, where they are identical and compress away, and
-// several kilobytes each in memory once a server loads them.
-//
-// Emptiness is dragonfly's own definition (no storages, or one storage that is
-// all air), so a waterlogged section with a uniform-air layer 0 has two
-// storages and is not empty -- which is the case pile spends a spec rule on.
+// Emptiness of a section is dragonfly's definition: no storages, or one that is
+// all air. A waterlogged section with a uniform-air layer 0 has two storages
+// and is not empty.
 func columnIsAir(c format.Column, _ uint32) bool {
 	col := c.Col
 	for _, sub := range col.Chunk.Sub() {
@@ -426,8 +413,7 @@ func columnIsAir(c format.Column, _ uint32) bool {
 			return false
 		}
 	}
-	// A block entity or entity with no block around it would be dropped
-	// silently otherwise, and neither is recoverable from the rest of the file.
+	// These cannot be recovered from the rest of the file.
 	return len(col.BlockEntities) == 0 && len(col.Entities) == 0 &&
 		len(col.ScheduledBlocks) == 0 && len(c.UserData) == 0
 }

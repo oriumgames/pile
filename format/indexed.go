@@ -11,11 +11,8 @@ import (
 )
 
 // indexedFile is the whole filesystem surface an indexed world uses. It is an
-// interface rather than *os.File for one reason: the durability claim of §5.6
-// — a torn write leaves either the old checkpoint or the new one — is only
-// worth as much as the adversarial filesystem it has been run against, and
-// there is no way to fail or truncate a chosen write of a real file. *os.File
-// is the only implementation outside tests.
+// interface so tests can fail or tear a chosen write and check the durability
+// claim of §5.6. *os.File is the only implementation outside tests.
 type indexedFile interface {
 	io.ReaderAt
 	io.WriterAt
@@ -32,17 +29,12 @@ const (
 	dictMinSamples = 16
 	dictMinBytes   = 64 << 10
 	// dictMaxSamples and dictMaxSampleBytes bound what training holds at once.
-	// Training used to read every live record's decompressed body and keep them
-	// all until the trainer returned, which is around 0.19 GiB for a thousand
-	// chunks and 192 GiB for a million; Provider.Close compacts automatically
-	// once garbage passes half the file, so shutting a large world down was an
-	// out-of-memory event. The dictionary itself can never exceed 16 KiB, so
-	// nothing about the result justified the corpus.
+	// Close can trigger compaction, so a corpus that grew with the world could
+	// exhaust memory at shutdown, and the dictionary is capped at 16 KiB anyway.
 	dictMaxSamples     = 256
 	dictMaxSampleBytes = 8 << 20
-	// dictSampleBytes caps a single record's contribution. Spending the budget
-	// on whole records would exhaust it on whichever ones the sample visits
-	// first; capping each one keeps the corpus spread across the world.
+	// dictSampleBytes caps one record's contribution, which keeps the corpus
+	// spread across the world.
 	dictSampleBytes = dictMaxSampleBytes / dictMaxSamples
 )
 
@@ -51,23 +43,18 @@ const (
 var ErrNoColumn = errors.New("pile: no column at position")
 
 // IndexedWorld is an append-only, random-access pile world file for large
-// worlds. Records are self-contained per-chunk zstd frames referencing global
-// palette segments; a checkpoint appends pending palette segments, updated
-// metadata, a directory and a footer. Until a checkpoint's footer is fully
-// written, the previous checkpoint remains authoritative, so torn writes lose
-// at most the work since the last checkpoint.
+// worlds, holding only the directory and palettes in memory (§5). A torn write
+// loses at most the work since the last checkpoint. Unlike solid files, indexed
+// files are not deterministic and do not deduplicate sections across chunks.
+// Compact rewrites the live set into a fresh, garbage-free file.
 //
-// Unlike solid mode, indexed files are not deterministic (they are
-// history-dependent) and do not deduplicate sections across chunks: the
-// trade for O(1) column access with directory-plus-palette memory. Compact
-// rewrites the live set into a fresh, garbage-free file.
+// Its methods are safe for concurrent use.
 type IndexedWorld struct {
 	mu   sync.Mutex
 	f    indexedFile
 	path string
 	// reopen replaces the file handle after Compact has renamed a fresh file
-	// over this one. nil means os.OpenFile; only tests set it, so a compaction
-	// can be crashed the same way a checkpoint can.
+	// over this one. nil means os.OpenFile; only tests set it.
 	reopen func(path string) (indexedFile, error)
 	reg    world.BlockRegistry
 	opts   Options
@@ -84,9 +71,8 @@ type IndexedWorld struct {
 	// headerDamaged records that the physical header disagreed with the
 	// directory prologue, so the file was opened from the directory's copy.
 	headerDamaged bool
-	// headerFlags and headerBlockVersion mirror the file header. Each
-	// checkpoint records them, so recovery can validate (and report) a
-	// header that no longer matches the checkpoints it belongs to.
+	// headerFlags and headerBlockVersion are the header's semantic fields,
+	// which every checkpoint repeats in its directory (§5.5).
 	headerFlags        uint32
 	headerBlockVersion int32
 	// prevFooterOff is the offset of the newest durable footer, chained into
@@ -94,8 +80,7 @@ type IndexedWorld struct {
 	prevFooterOff int64
 
 	// Shared-dictionary state (built at Compact; nil = no dictionary). The
-	// codecs are process-wide and keyed by the dictionary, so this handle
-	// borrows them rather than owning them and must not close them.
+	// codecs are process-wide, so this handle must not close them.
 	dict      []byte
 	dictRef   frameRef
 	dictCodec *dictCodec
@@ -139,17 +124,14 @@ type IndexedWorld struct {
 	pendingBioN  int
 
 	// Journal of the palette map keys the Store in progress inserted, so a
-	// failed one can delete exactly those. The slices are reset at the start of
-	// every Store and are therefore as long as the column's contribution, not
-	// as long as the palette.
+	// failed one can delete exactly those. Reset at the start of every Store.
 	newBlockKeys []uint32
 	newStateKeys []string
 	newBiomeKeys []string
 
 	recordsDirty bool
 	// recovered records that the newest checkpoint did not validate and an
-	// older one was adopted: content stored since then is gone, which a
-	// caller should be able to see rather than infer.
+	// older one was adopted, so content stored since then is gone.
 	recovered bool
 	// footerPending marks a footer that was written but whose durability
 	// sync has not succeeded yet, so a retried checkpoint re-syncs instead of
@@ -157,36 +139,24 @@ type IndexedWorld struct {
 	footerPending    bool
 	pendingFooterOff int64
 	// checkpointPending marks a checkpoint that began writing and did not
-	// reach a durable footer. The dirty flags cannot carry that on their own:
-	// each is cleared as its frame is appended, so a checkpoint that failed
-	// after the last of them would look like a world with nothing to save.
+	// reach a durable footer. The dirty flags cannot carry that: each is
+	// cleared as its frame is appended, before the footer is durable.
 	checkpointPending bool
 
 	// recoveryCharged records that one directory has already been parsed, so
-	// the budget below applies from the second candidate onward. See
-	// maxRecoveryEntries.
+	// the budget applies from the second candidate on. See maxRecoveryEntries.
 	recoveryCharged bool
 	// recoveryLeft is how many more directory entries this open may parse,
-	// summed over every checkpoint candidate it tries. adoptCheckpoint sets it
-	// and finishDirectory spends it; see maxRecoveryEntries.
+	// summed over every checkpoint candidate it tries.
 	recoveryLeft int
-	// recoveryBudget overrides maxRecoveryEntries. Zero means the format's
-	// value; only tests set it, so the bound can be reached without building a
-	// file that takes a quarter of a minute to parse.
+	// recoveryBudget overrides maxRecoveryEntries when non-zero. Only tests set
+	// it.
 	recoveryBudget int
 
-	// decodedByteCeiling is the caller's MaxDecodedBytes ceiling, resolved once
-	// at open and clamped to §8's.
-	//
-	// It is per handle rather than per call, and that is the whole point:
-	// indexed mode decodes one record at a time, so a per-call ceiling would let
-	// a file with four million directory entries spend the caller's whole budget
-	// four million times over and the number would bound nothing. What the
-	// handle's ceiling covers is the state the handle actually holds at once —
-	// the directory, charged as it loads and retained for the handle's life —
-	// plus whatever one record decode costs on top of it, which is released when
-	// the Column is dropped. That is exactly indexed mode's memory contract:
-	// directory, palettes, and one record at a time.
+	// decodedByteCeiling is the caller's MaxDecodedBytes ceiling, resolved at
+	// open and clamped to §8's. It is per handle: records decode one at a time,
+	// so a per-call ceiling would never charge the retained directory. It covers
+	// the directory, plus what one record decode costs on top of it.
 	decodedByteCeiling int64
 	// measured mirrors storageBudget.measured: the caller set the ceiling, so
 	// the palettes this handle retains count against it as well.
@@ -198,19 +168,12 @@ type IndexedWorld struct {
 }
 
 // recordBudget is the budget for decoding one record: §8's storage ceiling, and
-// whatever the caller's ceiling has left once the live directory is paid for.
-//
-// The directory's share is recomputed from the live map rather than remembered
-// from load time, so a handle that has since stored columns charges for the
-// ones it now holds. That is why this reads w.dir and why **the caller must
-// hold w.mu**: a concurrent Store grows the map, and Column decodes outside the
-// lock, so the budget is snapshotted alongside the palettes rather than taken
-// off the struct once the lock is gone.
+// whatever the caller's ceiling leaves after the live directory and palettes.
+// The caller must hold w.mu, because a concurrent Store grows the directory.
 func (w *IndexedWorld) recordBudget() *storageBudget {
 	left := max(w.decodedByteCeiling-int64(len(w.dir))*columnBytes-w.paletteBytes,
-		// The directory alone has reached the ceiling. One column is charged
-		// before a record is parsed, so any value below columnBytes refuses at
-		// the first charge; zero would be read as "no ceiling resolved".
+		// Zero would be read as "no ceiling resolved". Any value below
+		// columnBytes refuses at the first charge.
 		1)
 	return &storageBudget{
 		limit: maxDecodedStorages, byteLimit: left, measured: w.measured,
@@ -221,9 +184,6 @@ func (w *IndexedWorld) recordBudget() *storageBudget {
 // CreateIndexed creates a new indexed world file at path. The file is valid
 // (empty, checkpointed) when CreateIndexed returns.
 func CreateIndexed(path string, reg world.BlockRegistry, opts Options) (*IndexedWorld, error) {
-	// Validate before touching the filesystem: a rejected option must not
-	// leave a file behind, least of all an empty one that the next call
-	// cannot create over.
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("pile: create indexed world: %w", err)
@@ -250,11 +210,9 @@ func createIndexedOn(f indexedFile, path string, reg world.BlockRegistry, opts O
 	if !w.compressed {
 		flags |= FlagUncompressed
 	}
-	// Unlike a solid write, this is a layout decision rather than a statement
-	// about content: it is fixed here and every record obeys it, because
-	// changing it later would mean rewriting every record's light bitset.
-	// §2.3 scopes the "clear when nothing carries light" rule to mode 0 for
-	// exactly this reason.
+	// This is a layout decision fixed for the file's life, not a statement about
+	// content, so §2.3 scopes the "clear when nothing carries light" rule to
+	// mode 0.
 	if opts.StoreLight {
 		flags |= FlagStoreLight
 	}
@@ -278,10 +236,9 @@ func createIndexedOn(f indexedFile, path string, reg world.BlockRegistry, opts O
 // OpenIndexed opens an existing indexed world file, recovering to the last
 // valid checkpoint if the file ends in a torn write.
 //
-// A MaxDecodedBytes option is **per handle**, not per call: it covers the
-// directory this open loads and retains, plus whatever one record decode costs
-// on top of it. See IndexedWorld.decodedByteCeiling for why per call would
-// bound nothing.
+// A MaxDecodedBytes option is per handle, not per call: it covers the directory
+// and palettes the handle retains, plus what one record decode costs on top.
+// Exceeding it at open returns ErrDecodeBudget.
 func OpenIndexed(path string, reg world.BlockRegistry, readOnly bool, opts ...ReadOption) (*IndexedWorld, error) {
 	mode := os.O_RDWR
 	if readOnly {
@@ -319,13 +276,9 @@ func newIndexedWorld(f indexedFile, path string, reg world.BlockRegistry, opts O
 		blockIdx: map[uint32]uint32{},
 		stateIdx: map[string]uint32{},
 		biomeIdx: map[string]uint32{},
-		// A full budget from the start, so a directory loaded outside
-		// adoptCheckpoint is not charged against a budget nobody set.
+		// A full budget, for a directory loaded outside adoptCheckpoint.
 		recoveryLeft: maxRecoveryEntries,
-		// Likewise §8's own decode ceiling, so a handle built by a path that
-		// takes no ReadOptions (CreateIndexed, the durability suite's
-		// openIndexedOn callers) is held to exactly what §8 permits rather than
-		// to zero.
+		// §8's own ceiling, for paths that take no ReadOptions.
 		decodedByteCeiling: decodedBytesCeiling,
 	}, nil
 }
@@ -414,15 +367,11 @@ func (w *IndexedWorld) Meta() (settings, userData []byte) {
 }
 
 // Damage reports why opening the file passed over a newer, completely written
-// checkpoint, or nil if it did not.
-//
-// It separates the two things Recovered covers. A torn write leaves an
-// incomplete checkpoint at the end of the file, and stepping back past it loses
-// only work that was never durable. Damage means a checkpoint that was durable
-// names a frame that no longer matches its hash. The adopted state may then be
-// far older than the file, or empty, while the columns it no longer names are
-// mostly still intact in the file, counted as garbage. Compacting a world in
-// this state destroys them.
+// checkpoint, or nil if it did not. A torn write loses only work that was never
+// durable. Damage means a durable checkpoint names a frame that no longer matches
+// its hash, so the adopted state may be far older than the file, or empty. The
+// columns it no longer names are mostly still intact but counted as garbage:
+// compacting a world in this state destroys them.
 func (w *IndexedWorld) Damage() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -495,8 +444,7 @@ func (w *IndexedWorld) closeFile() error {
 }
 
 func (w *IndexedWorld) closeFileLocked() error {
-	// Nothing to release: the dictionary codecs belong to the process, not to
-	// this handle.
+	// The dictionary codecs belong to the process, not to this handle.
 	return w.f.Close()
 }
 

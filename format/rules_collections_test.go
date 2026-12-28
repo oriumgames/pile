@@ -20,11 +20,9 @@ func TestCollectionTiesUseWrittenBytes(t *testing.T) {
 		ch.SetBlock(0, -64, 0, 0, stone)
 		d := &WorldData{Columns: []Column{{X: 0, Z: 0, Col: &chunk.Column{
 			Chunk: ch,
-			// Same position, same effective content: only the stripped
-			// coordinates differ.
-			// Distinct positions, since two at one position are now invalid;
-			// the stripped coordinates are still what must not decide the
-			// order.
+			// Same position and content: only the stripped coordinates differ.
+			// Positions are distinct (duplicates are invalid), and the stripped
+			// coordinates must not decide the order.
 			BlockEntities: []chunk.BlockEntity{
 				{Pos: cube.Pos{2, -60, 1}, Data: map[string]any{"id": "minecraft:chest", "x": x1}},
 				{Pos: cube.Pos{1, -60, 1}, Data: map[string]any{"id": "minecraft:chest", "x": x2}},
@@ -37,11 +35,8 @@ func TestCollectionTiesUseWrittenBytes(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
-	// One ID, two different bodies. Entity IDs are not required to be unique --
-	// only block entities and scheduled updates are -- so this is the
-	// collection whose NBT tie-break has legal input to decide. Two entries
-	// carrying identical NBT was the old shape here, and it left the tie-break
-	// with nothing to order: the test passed with the comparison deleted.
+	// One ID, two bodies. Entity IDs need not be unique, so this is the collection
+	// whose NBT tie-break has legal input to decide.
 	cow := func(u int64) chunk.Entity {
 		return chunk.Entity{ID: 5, Data: map[string]any{"identifier": "minecraft:cow", "UniqueID": u}}
 	}
@@ -52,8 +47,7 @@ func TestCollectionTiesUseWrittenBytes(t *testing.T) {
 	if b := build(2, 1, []chunk.Entity{cow(22), pig(11)}); !bytes.Equal(a, b) {
 		t.Fatalf("discarded NBT fields decided the record order: %d vs %d bytes", len(a), len(b))
 	}
-	// And the caller's slice order must not decide it, which the pair above
-	// cannot show: both hand over the entities in the same order.
+	// The caller's slice order must not decide it either.
 	if b := build(1, 2, []chunk.Entity{pig(22), cow(11)}); !bytes.Equal(a, b) {
 		t.Fatalf("two entities sharing an ID kept the caller's order: %d vs %d bytes", len(a), len(b))
 	}
@@ -115,10 +109,8 @@ func TestTiedTicksAndStructureCollections(t *testing.T) {
 		sub := chunk.NewSubChunk(reg.AirRuntimeID())
 		sub.SetBlock(0, 0, 0, 0, stone)
 		data.Cells[0] = sub
-		// Two positions, not one. §4.8 allows at most one block entity per
-		// position, so the NBT tie-break it names for this collection has no
-		// legal input that reaches it: what the caller's order must not decide
-		// here is which of two distinct positions is written first.
+		// §4.8 allows one block entity per position, so no legal input reaches the NBT
+		// tie-break. What is checked is that caller order does not decide which position is first.
 		a := StructureBlockEntity{Pos: [3]int32{1, 2, 3}, Data: map[string]any{"id": "minecraft:chest", "n": int32(1)}}
 		b := StructureBlockEntity{Pos: [3]int32{4, 2, 3}, Data: map[string]any{"id": "minecraft:chest", "n": int32(2)}}
 		e1 := map[string]any{"identifier": "minecraft:cow", "UniqueID": int64(1)}
@@ -140,9 +132,8 @@ func TestTiedTicksAndStructureCollections(t *testing.T) {
 	}
 }
 
-// TestRejectsDuplicateCollectionEntries: the collection orders are total only
-// because their keys are unique, so uniqueness is a rule. The writer and the
-// reader both enforce it, or one produces files the other refuses.
+// TestRejectsDuplicateCollectionEntries: the collection orders are total only because
+// keys are unique, so writer and reader both enforce uniqueness.
 func TestRejectsDuplicateCollectionEntries(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -172,9 +163,7 @@ func TestRejectsDuplicateCollectionEntries(t *testing.T) {
 		t.Error("a duplicate scheduled update was written")
 	}
 
-	// The reader half. A writer that refuses to emit a duplicate says nothing
-	// about the files a reader accepts, and the rule is about files: two
-	// entries a reader cannot tell apart leave their order decided by nothing.
+	// The reader half: two entries with one key leave their order undecided.
 	read := func(bes, ticks []func(*writer)) error {
 		_, err := ReadWorld(solidFile(collectionBody(bes, ticks)), reg)
 		return err
@@ -197,27 +186,21 @@ func TestRejectsDuplicateCollectionEntries(t *testing.T) {
 	if err := read([]func(*writer){be, other}, nil); err == nil {
 		t.Error("two block entities at one position with different NBT were read")
 	}
-	// A scheduled update's key is its position, firing tick and block
-	// reference together: identical in all three is a duplicate, and the
-	// single-entry palette means the reference cannot differ here.
+	// A scheduled update's key is position, firing tick and block reference. The palette
+	// has one entry, so the references cannot differ here.
 	tick := scheduledAt(0x11, 5, 0, 7)
 	if err := read(nil, []func(*writer){tick, tick}); err == nil {
 		t.Error("a duplicate scheduled update was read")
 	}
-	// Two updates at one position that differ in their firing tick are
-	// distinct keys and must be accepted, or the rejections above would say
-	// nothing more than "one update per position".
+	// A differing firing tick makes a distinct key, which must be accepted.
 	if err := read(nil, []func(*writer){tick, scheduledAt(0x11, 5, 0, 9)}); err != nil {
 		t.Errorf("two updates at one position firing at different ticks were refused: %v", err)
 	}
 }
 
-// TestReaderEnforcesCollectionOrder: the order is on the wire, so a reader can
-// check it, and a file whose collections are reordered is a second encoding of
-// the same chunk. The writer-side test cannot see this half go. Block entities
-// and scheduled updates sort on different keys through different comparisons,
-// so each needs its own pair: an earlier version of this test drove only the
-// block-entity half and left the tick comparison free to be deleted.
+// TestReaderEnforcesCollectionOrder: a reordered collection is a second encoding of the
+// chunk. Block entities and scheduled updates sort through different comparisons, so
+// each needs its own pair.
 func TestReaderEnforcesCollectionOrder(t *testing.T) {
 	reg := testRegistry(t)
 	read := func(bes, ticks []func(*writer)) error {
@@ -249,13 +232,10 @@ func TestReaderEnforcesCollectionOrder(t *testing.T) {
 	}
 }
 
-// Security bounds. Each of these caps something the byte ceilings do not: the
-// input is bounded, the result was not.
+// Security bounds: the byte ceilings limit the input, these limit the result.
 
-// TestRejectsOutOfSpanPositions: a record's span is validated, its contents
-// were not. Block-entity Y is an unbounded svarint, and dragonfly indexes its
-// sub chunk array with int16(y) and no bounds check, so an out-of-range value
-// panics the server at world load rather than failing the decode.
+// TestRejectsOutOfSpanPositions: block entity Y is an unbounded svarint, and dragonfly
+// indexes sub chunks with int16(y) unchecked, so it would panic at world load.
 func TestRejectsOutOfSpanPositions(t *testing.T) {
 	rec := func(beY int64) []byte {
 		w := &writer{}
@@ -290,9 +270,7 @@ func TestRejectsOutOfSpanPositions(t *testing.T) {
 		}
 	}
 
-	// Scheduled updates carry an unbounded Y of their own and are checked in a
-	// separate loop, so a block-entity fixture says nothing about them. This
-	// half was missing and the tick check could be deleted unnoticed.
+	// Scheduled updates carry their own unbounded Y, checked in a separate loop.
 	tickRec := func(y int64) []byte {
 		w := &writer{}
 		w.svarint(0) // minSection: span is 0..15
@@ -335,9 +313,8 @@ func TestRejectsOutOfSpanPositions(t *testing.T) {
 	}
 }
 
-// TestTickReferencePastInt64: the reference was compared as an int, so one past
-// 2^63 passed the bound and indexed with a negative number, on a worker
-// goroutine where no caller could recover.
+// TestTickReferencePastInt64: a reference past 2^63 must not pass the bound as a
+// negative int and panic on a worker goroutine, where no caller could recover.
 func TestTickReferencePastInt64(t *testing.T) {
 	w := &writer{}
 	hostileMetaPrefix(w)

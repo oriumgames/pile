@@ -8,12 +8,9 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// TestPaletteOrderFollowsEncodedBytes: the palette's canonical order is
-// defined on the bytes an entry encodes to, so an implementation in any
-// language reproduces it without first agreeing on a host-language string
-// form. Preserved states carry a version and registry states do not, so any
-// order defined on a per-kind key would compare two different key spaces
-// against each other.
+// TestPaletteOrderFollowsEncodedBytes: canonical palette order is defined on an entry's
+// encoded bytes, so any language reproduces it and preserved and registry states share
+// one key space.
 func TestPaletteOrderFollowsEncodedBytes(t *testing.T) {
 	b := newBlockPaletteBuilder(testRegistry(t))
 	b.addState(BlockState{Name: "audit:zzz", Version: 1})
@@ -48,9 +45,8 @@ func TestPaletteOrderFollowsEncodedBytes(t *testing.T) {
 	}
 }
 
-// TestPaletteMergesIdenticalEntries: two entries that encode identically at
-// the same version are the same state. Keeping both would put two
-// indistinguishable entries in the palette with nothing to order them by.
+// TestPaletteMergesIdenticalEntries: entries that encode identically at one version are
+// one state, with nothing to order two copies by.
 func TestPaletteMergesIdenticalEntries(t *testing.T) {
 	b := newBlockPaletteBuilder(testRegistry(t))
 	i1 := b.addState(BlockState{Name: "audit:same", Properties: map[string]any{"k": int32(1)}})
@@ -67,11 +63,9 @@ func TestPaletteMergesIdenticalEntries(t *testing.T) {
 	}
 }
 
-// TestAliasedRuntimeIDsCollapse: two runtime IDs describing one state must
-// produce one palette entry and, where a section holds only those two, a
-// uniform section. Emitting the reference twice would break the strictly
-// ascending rule the reader enforces, and would hold the section at a wider
-// index than its true entry count needs.
+// TestAliasedRuntimeIDsCollapse: two runtime IDs for one state give one palette entry,
+// and a section holding only those is uniform. The reader requires strictly ascending
+// references.
 func TestAliasedRuntimeIDsCollapse(t *testing.T) {
 	reg := newAliasRegistry(testRegistry(t))
 	twin := reg.alias - 1
@@ -125,10 +119,8 @@ func TestAliasedRuntimeIDsCollapse(t *testing.T) {
 	}
 }
 
-// TestAliasCountsOneAppearance: the reference count is the number of local
-// palettes a state appears in. A local palette holding two runtime IDs for one
-// state contains it once, so counting slots would let the choice of alias
-// reorder the global palette.
+// TestAliasCountsOneAppearance: the reference count is the number of local palettes
+// holding a state, so two aliases in one palette count once.
 func TestAliasCountsOneAppearance(t *testing.T) {
 	reg := newAliasRegistry(testRegistry(t))
 	twin := reg.alias - 1
@@ -152,19 +144,15 @@ func TestAliasCountsOneAppearance(t *testing.T) {
 	}
 }
 
-// TestPaletteCountsOccurrencesNotBlobs: the palette's reference count is taken
-// before the blob table deduplicates, so a section blob shared by many
-// sections counts once per section. Counting distinct blobs instead would
-// reorder the palette as soon as deduplication succeeded, which is exactly when
-// two writers are most likely to disagree.
+// TestPaletteCountsOccurrencesNotBlobs: references are counted before blob
+// deduplication, so a blob shared by many sections counts once per section.
 func TestPaletteCountsOccurrencesNotBlobs(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
 	dirt, _ := reg.StateToRuntimeID("minecraft:dirt", map[string]any{})
 
-	// Dirt appears in one section, in two distinct blobs. Stone appears in
-	// four sections that all share one blob. Counting blobs would put dirt
-	// first; counting occurrences puts stone first.
+	// Dirt is in one section and two distinct blobs, stone in four sections sharing one
+	// blob. Counting blobs would put dirt first, counting occurrences puts stone first.
 	ch := chunk.New(reg, cube.Range{-64, 319})
 	for sec := range int16(4) {
 		y := -64 + sec*16
@@ -189,13 +177,10 @@ func TestPaletteCountsOccurrencesNotBlobs(t *testing.T) {
 	}
 }
 
-// Paired-path sweep. Each of these is a rule the writer already followed and
-// the reader did not, or a rule one member of a pair had and its twin lacked.
+// Rules the writer and the reader must both enforce.
 
-// TestRejectsUnorderedStateProperties: writers sort property keys, so a reader
-// that takes any order accepts many encodings of one state. A repeated key is
-// worse: the later value silently wins, so two different files decode to the
-// same state.
+// TestRejectsUnorderedStateProperties: writers sort property keys, so the reader must
+// too. A repeated key would silently let the later value win.
 func TestRejectsUnorderedStateProperties(t *testing.T) {
 	reg := testRegistry(t)
 	// A palette with one entry carrying two properties, written by hand so
@@ -224,8 +209,7 @@ func TestRejectsUnorderedStateProperties(t *testing.T) {
 	}
 }
 
-// TestWriterSortsStateProperties is the writer half of the property ordering
-// rule: the reader half stays green if the writer stops sorting.
+// TestWriterSortsStateProperties is the writer half of the property ordering rule.
 func TestWriterSortsStateProperties(t *testing.T) {
 	b := newBlockPaletteBuilder(testRegistry(t))
 	b.addState(BlockState{Name: "audit:p", Properties: map[string]any{
@@ -235,8 +219,7 @@ func TestWriterSortsStateProperties(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Parsing enforces ascending keys, so a writer that stopped sorting would
-	// produce a palette its own reader refuses.
+	// Parsing enforces ascending keys, so an unsorted palette fails here.
 	if _, _, _, err := decodeBlockPalette(&reader{b: enc}, testRegistry(t), writeBlockVersion); err != nil {
 		t.Fatalf("the writer emitted properties its own reader rejects: %v", err)
 	}
@@ -246,9 +229,8 @@ func TestWriterSortsStateProperties(t *testing.T) {
 	}
 }
 
-// TestRejectsDuplicatePaletteEntries: the writer merges entries that encode
-// identically at one version, so a file carrying both is a second encoding of
-// one palette and a section could reference either.
+// TestRejectsDuplicatePaletteEntries: the writer merges identical entries, so a file
+// carrying both is a second encoding.
 func TestRejectsDuplicatePaletteEntries(t *testing.T) {
 	reg := testRegistry(t)
 	blocks := func(n int) []byte {
@@ -304,9 +286,7 @@ func TestRejectsRedundantVersionOverride(t *testing.T) {
 	if _, _, _, err := decodeBlockPalette(&reader{b: build(0)}, reg, writeBlockVersion); err == nil {
 		t.Fatal("a zero override was accepted")
 	}
-	// An override repeating the palette's own version says nothing, so it is a
-	// second encoding of an entry with none. Without this case the test stayed
-	// green with that rejection deleted.
+	// An override repeating the palette's own version is a second encoding of no override.
 	if _, _, _, err := decodeBlockPalette(&reader{b: build(writeBlockVersion)}, reg, writeBlockVersion); err == nil {
 		t.Fatal("an override equal to the palette's own version was accepted")
 	}

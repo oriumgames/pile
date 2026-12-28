@@ -69,13 +69,9 @@ func cmdMove(args []string) error {
 			return errors.New("world has no blocks to center")
 		}
 		exact := cube.Pos{-(min.X() + max.X()) / 2, 0, -(min.Z() + max.Z()) / 2}
-		// Snapped to the chunk grid. Centring to the block put a map at an
-		// offset like (0,0,-19999), which forces the block-level rewrite: every
-		// chunk is cut across a boundary, so a 66-column arena came out as 80
-		// and any build laid out on chunk boundaries stopped being. Rounding
-		// costs at most eight blocks of centring, which nobody centring a map
-		// can see, and buys the re-key fast path and the column count intact.
-		// Anybody who wants the exact offset can pass it with --by.
+		// An offset that is not a multiple of 16 rewrites every block and
+		// splits columns; rounding costs at most eight blocks. --by takes an
+		// exact offset.
 		offset = cube.Pos{snapToChunk(exact.X()), 0, snapToChunk(exact.Z())}
 		if offset != exact {
 			fmt.Printf("centring at (%d,%d,%d), rounded to the chunk grid from (%d,%d,%d)\n",
@@ -163,10 +159,8 @@ func cmdOrigin(args []string) error {
 		if err != nil {
 			return err
 		}
-		// The anchor is three int32s on the wire. A value that does not fit was
-		// narrowed silently, so `--set 4294967296,0,0` rewrote the file, set the
-		// anchor to 0 and printed that it had set it to 0 — a wrong answer
-		// reported as success, over the file it had just replaced.
+		// The anchor is three int32s on the wire, and a narrowed value would be
+		// written silently.
 		for i, v := range [3]int{p.X(), p.Y(), p.Z()} {
 			if v < math.MinInt32 || v > math.MaxInt32 {
 				return fmt.Errorf("origin axis %d is %d, which does not fit the format's 32-bit field", i, v)
@@ -205,10 +199,8 @@ func cmdOrigin(args []string) error {
 	return nil
 }
 
-// snapToChunk rounds a block offset to the nearest multiple of 16, so a move
-// keeps the chunk grid where it was and takes the re-key fast path. Ties round
-// away from zero, which only decides which of two equally centred results is
-// chosen.
+// snapToChunk rounds a block offset to the nearest multiple of 16, which keeps
+// the chunk grid and allows the re-key fast path. Ties round away from zero.
 func snapToChunk(v int) int {
 	if v < 0 {
 		return -((-v + 8) / 16 * 16)

@@ -169,6 +169,8 @@ func TestStructureRotate(t *testing.T) {
 	}
 }
 
+// TestBuilderEntityIDsUnique: an automatic ID never repeats one the caller
+// supplied.
 func TestBuilderEntityIDsUnique(t *testing.T) {
 	reg := testRegistry(t)
 	b := NewBuilder(reg, cube.Range{-64, 319})
@@ -196,18 +198,9 @@ func TestBuilderEntityIDsUnique(t *testing.T) {
 	}
 }
 
-// TestExtractCarriesEntityID: an entity whose NBT has no UniqueID yet must
-// keep its stable ID through extraction and paste.
-
-// TestNoWriterSetsTheReservedFlagBits: bits 5-7 of the header flags carried a
-// dimension field until it was removed before the freeze, and they are now
-// reserved and must be zero. A reader refuses any file that sets them, via the
-// knownFlags mask, so a writer that kept setting one would emit a file it
-// cannot read back -- the failure this project has now found four times.
-//
-// This walks every writer, because the removed field had to be set by each of
-// them separately and a leftover in any one of them is invisible until that
-// path is the one that wrote your world.
+// TestNoWriterSetsTheReservedFlagBits: header flag bits 5-7 are reserved and
+// must be zero (§2.3), and a reader refuses a file that sets one. Every writer
+// is covered, because each sets the flags itself.
 func TestNoWriterSetsTheReservedFlagBits(t *testing.T) {
 	reg := testRegistry(t)
 	dims := []struct {
@@ -219,8 +212,7 @@ func TestNoWriterSetsTheReservedFlagBits(t *testing.T) {
 		{world.End, "end.pile"},
 	}
 
-	// Read the 16-byte header directly: solid and indexed files share it, and
-	// the point is what the bytes say rather than what a decoder makes of them.
+	// Read the 16-byte header directly: solid and indexed files share it.
 	reservedBits := func(t *testing.T, path string) uint32 {
 		t.Helper()
 		b, err := os.ReadFile(path)
@@ -233,8 +225,7 @@ func TestNoWriterSetsTheReservedFlagBits(t *testing.T) {
 		return (binary.LittleEndian.Uint32(b[8:12]) >> 5) & 0b111
 	}
 
-	// Every writer must also produce a file that opens, which is what makes
-	// the assertion above more than a claim about three bits.
+	// Every writer must also produce a file that opens.
 	opens := func(t *testing.T, dir string, opts ...Option) {
 		t.Helper()
 		p, err := Open(dir, append(opts, ReadOnly())...)
@@ -318,12 +309,9 @@ func TestNoWriterSetsTheReservedFlagBits(t *testing.T) {
 	})
 }
 
-// TestRejectedAppendStoreLeavesNoState: the indexed writer winds its palettes
-// back when a store fails, and the provider has to match. A rejected call that
-// published its sidecar into the cache would hand it to the next ordinary
-// store, whose nil sidecar should have inherited what is on disk, so two
-// providers with identical files and identical successful calls would write
-// different bytes because one saw a rejected call in between.
+// TestRejectedAppendStoreLeavesNoState: a rejected store must not leave its
+// sidecar in the cache. The next store without a sidecar would inherit it
+// instead of the one on disk, and the file would depend on rejected calls.
 func TestRejectedAppendStoreLeavesNoState(t *testing.T) {
 	reg := testRegistry(t)
 	run := func(offerRejected bool) []byte {
@@ -338,7 +326,7 @@ func TestRejectedAppendStoreLeavesNoState(t *testing.T) {
 		}
 		if offerRejected {
 			// A column the indexed writer refuses, carrying an explicit
-			// sidecar the provider would otherwise remember.
+			// sidecar.
 			c := testColumn(t, reg)
 			for i := range 6 {
 				c.Entities = append(c.Entities, chunk.Entity{
@@ -346,9 +334,8 @@ func TestRejectedAppendStoreLeavesNoState(t *testing.T) {
 					Data: map[string]any{"identifier": "minecraft:cow", "pad": make([]byte, 12<<20)},
 				})
 			}
-			// The sidecar has to be observable: a preserved state only
-			// reaches the palette when an entry references it, so the entry
-			// comes too, aimed at a position holding the placeholder.
+			// A preserved state reaches the palette only if an entry references
+			// it, so add an entry at the position holding the placeholder.
 			side := &sidecar{
 				states: []format.BlockState{{Name: "audit:poison", Version: 1}},
 				unknown: []format.UnknownBlock{{
@@ -359,8 +346,8 @@ func TestRejectedAppendStoreLeavesNoState(t *testing.T) {
 				t.Fatal("the oversized column was accepted")
 			}
 		}
-		// The placeholder is what a preserved state attaches to, so the final
-		// column carries one at the position the sidecar names.
+		// A preserved state attaches to a placeholder, so the final column has
+		// one at the position the sidecar names.
 		final := testColumn(t, reg)
 		info, ok := reg.StateToRuntimeID("minecraft:info_update", map[string]any{})
 		if !ok {
@@ -386,12 +373,10 @@ func TestRejectedAppendStoreLeavesNoState(t *testing.T) {
 	}
 }
 
-// TestSidecarPublishRechecksRecord: a sidecar is decoded outside the lock, so
-// a store can replace the record before it is published. Publishing anyway
-// puts a stale sidecar where the newer one belongs, and the next store with no
-// explicit sidecar inherits it. The interleaving that produces this cannot be
-// staged deterministically through the public API, so the recheck itself is
-// driven with an identity that is deliberately out of date.
+// TestSidecarPublishRechecksRecord: a sidecar is decoded outside the lock, so a
+// store can replace the record before the sidecar is published. The recheck is
+// driven directly with an outdated identity, because the public API cannot
+// stage that interleaving.
 func TestSidecarPublishRechecksRecord(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -425,8 +410,7 @@ func TestSidecarPublishRechecksRecord(t *testing.T) {
 		t.Fatal("a sidecar from a superseded record was published")
 	}
 
-	// The current identity does publish, so the recheck is not simply
-	// refusing everything.
+	// The current identity does publish.
 	p.publishMeta(ds, ds.iw, key, id, stale)
 	p.mu.Lock()
 	got, published := ds.meta.Get(key)
@@ -436,11 +420,9 @@ func TestSidecarPublishRechecksRecord(t *testing.T) {
 	}
 }
 
-// TestChunkMetaCacheBounded: the per-chunk user data and preserved-state
-// sidecars a provider remembers between stores used to live in two maps with
-// no delete anywhere in the package, so a position touched once was held for
-// the life of the provider. Append mode exists to keep memory at
-// directory-plus-palette level, which that quietly broke.
+// TestChunkMetaCacheBounded: the number of positions whose user data and
+// sidecar a provider remembers is bounded, which append mode needs to keep
+// memory low.
 func TestChunkMetaCacheBounded(t *testing.T) {
 	reg := testRegistry(t)
 	p, err := Open(t.TempDir(), AppendMode())
@@ -450,8 +432,8 @@ func TestChunkMetaCacheBounded(t *testing.T) {
 	defer p.Close()
 	const n = 400
 	for i := range int32(n) {
-		// Built per position: a block entity's position is absolute, so one
-		// column cannot be stored at four hundred of them.
+		// A block entity's position is absolute, so each position needs its own
+		// column.
 		pos := world.ChunkPos{i, i}
 		if err := p.StoreColumn(pos, world.Overworld, testColumn(t, reg, pos)); err != nil {
 			t.Fatal(err)
@@ -464,9 +446,8 @@ func TestChunkMetaCacheBounded(t *testing.T) {
 		t.Fatalf("%d positions of metadata retained after %d stores, bound is %d", held, n, metaCacheColumns)
 	}
 
-	// Eviction must cost correctness nothing: a column whose metadata was
-	// dropped still keeps its user data across an overwrite, because the
-	// previous record is re-read.
+	// A column whose metadata was evicted still keeps its user data across an
+	// overwrite, because the previous record is re-read.
 	pos := world.ChunkPos{0, 0}
 	if err := p.SetChunkUserData(pos, world.Overworld, []byte("keep-me")); err != nil {
 		t.Fatal(err)
@@ -485,9 +466,8 @@ func TestChunkMetaCacheBounded(t *testing.T) {
 	}
 }
 
-// TestChunkMetaCacheWeighed: one enormous entry must not keep the count bound
-// meaningful while the memory bound is not. A chunk's user data blob can be
-// megabytes, so the cache is weighed as well as counted.
+// TestChunkMetaCacheWeighed: the cache is bounded by weight as well as by
+// count, because one chunk's user data can be megabytes.
 func TestChunkMetaCacheWeighed(t *testing.T) {
 	c := newMetaCache(0)
 	big := make([]byte, metaCacheBytes/4)
@@ -500,17 +480,14 @@ func TestChunkMetaCacheWeighed(t *testing.T) {
 	if c.Len() >= 8 {
 		t.Fatalf("byte budget evicted nothing: %d entries", c.Len())
 	}
-	// The most recent entry survives: a caller gets back what it just put in.
+	// The most recent entry survives.
 	if _, ok := c.Get([2]int32{7, 0}); !ok {
 		t.Fatal("the entry just stored was evicted")
 	}
 }
 
-// TestColumnsAppendLazy: an append-mode iteration must decode one record at a
-// time. It used to decode and retain every column in the dimension before
-// yielding the first, which is what WorldBounds pays to compute a bounding box
-// it consumes one column at a time, and what any caller that stops early pays
-// for columns it never looks at.
+// TestColumnsAppendLazy: an append-mode iteration decodes one record at a time,
+// so a caller that stops early does not pay for the rest.
 func TestColumnsAppendLazy(t *testing.T) {
 	reg := testRegistry(t)
 	p, err := Open(t.TempDir(), AppendMode())
@@ -546,8 +523,7 @@ func TestColumnsAppendLazy(t *testing.T) {
 		for range p.Columns(world.Overworld) {
 		}
 	})
-	// Stopping after one column must not cost anything like the whole
-	// dimension. The eager version made these two identical.
+	// Decoding everything up front would make the two equal.
 	if first > full/8 {
 		t.Fatalf("stopping after one column allocated %.0f, a full iteration %.0f", first, full)
 	}

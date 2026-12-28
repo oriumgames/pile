@@ -14,8 +14,7 @@ import (
 )
 
 // TestSizeComparison converts a synthetic 256-chunk lobby-like world and
-// reports mcdb vs pile sizes. It guards the proposal's headline claim with a
-// loose bound: pile must be at least 3x smaller than mcdb.
+// requires pile to be at least 3x smaller than mcdb.
 func TestSizeComparison(t *testing.T) {
 	reg := testRegistry(t)
 	stone := reg.BlockRuntimeID(block.Stone{})

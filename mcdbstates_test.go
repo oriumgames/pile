@@ -8,11 +8,10 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/nbt"
 )
 
-// mcdbStorage builds one stored paletted storage the way Bedrock writes it:
-// a header byte of (bits << 1) | 1, the packed index words, and the palette.
-//
-// The palette count is written only when bits is non-zero. A uniform storage
-// implies a count of one, which is the case this file exists to pin.
+// mcdbStorage builds one paletted storage as Bedrock writes it: a header byte
+// of (bits << 1) | 1, the packed index words, and the palette. The palette
+// count is written only when bits is non-zero; a uniform storage implies a
+// count of one.
 func mcdbStorage(t testing.TB, bits int, names ...string) []byte {
 	t.Helper()
 	var b bytes.Buffer
@@ -41,20 +40,10 @@ func mcdbSubChunk(storages ...[]byte) []byte {
 	return out
 }
 
-// TestSubChunkPaletteReadsUniformStorages.
-//
-// A storage of zero bits per index is Bedrock's uniform section: no index words
-// at all, and no palette count, because one entry is implied by the width. The
-// scanner treated zero bits as malformed and, when that was fixed, still read
-// four bytes for the absent count -- which ate the first tag of the NBT that
-// followed.
-//
-// Between them the two bugs made the scan miss 3 258 of a real world's 21 512
-// sub-chunks and report 207 block states where there were 1 241. The states it
-// lost were the ones that appear only in uniform storages, which for a map
-// built from large single-block volumes is most of what a behaviour pack
-// contributes: pile convert --permissive then registered the states the scan
-// had found and failed anyway, on a block the report had never mentioned.
+// TestSubChunkPaletteReadsUniformStorages: a storage of zero bits per index has
+// no index words and no palette count. A scan that misreads it misses the
+// states that appear only in uniform sections, and a permissive conversion then
+// fails on them.
 func TestSubChunkPaletteReadsUniformStorages(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -75,9 +64,8 @@ func TestSubChunkPaletteReadsUniformStorages(t *testing.T) {
 			[]string{"minecraft:stone", "minecraft:air", "minecraft:water"},
 		},
 		{
-			// The wide storage comes first, so a parser that mis-sizes the
-			// uniform one after it corrupts nothing until the very end -- which
-			// is how this survived: the failure surfaced far from its cause.
+			// The wide storage comes first, so mis-sizing the uniform one shows
+			// only at the end.
 			"a wide storage before a uniform one",
 			mcdbSubChunk(
 				mcdbStorage(t, 2, "minecraft:dirt", "minecraft:grass"),
@@ -121,10 +109,9 @@ func TestSubChunkPaletteSkipsAbsentStorages(t *testing.T) {
 	}
 }
 
-// TestSubChunkPaletteRefusesWhatItCannotWalk: the scan feeds block-state
-// registration, so a sub-chunk it cannot read has to be an error. Carrying on
-// is what turned a parser bug into a conversion that failed thousands of chunks
-// later naming a block instead.
+// TestSubChunkPaletteRefusesWhatItCannotWalk: a sub-chunk the scan cannot read
+// is an error. Skipping it would leave its states unregistered and fail the
+// conversion much later.
 func TestSubChunkPaletteRefusesWhatItCannotWalk(t *testing.T) {
 	for _, c := range []struct {
 		name string

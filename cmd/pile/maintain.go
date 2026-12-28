@@ -33,10 +33,8 @@ func cmdCompact(args []string) error {
 			return err
 		}
 		if mode != format.ModeIndexed {
-			// "already canonical" is a claim about the file, so the file has to
-			// be read before it is made. pile.FileMode checks the magic and
-			// nothing else, so twelve bytes of "PILE" followed by zeroes used to
-			// be reported as a canonical solid world.
+			// Read the file before calling it canonical: pile.FileMode checks
+			// only the magic.
 			data, err := os.ReadFile(f)
 			if err != nil {
 				return err
@@ -53,8 +51,8 @@ func cmdCompact(args []string) error {
 			return fmt.Errorf("%s: %w", f, err)
 		}
 		if damage := w.Damage(); damage != nil {
-			// Compaction keeps what the adopted checkpoint names and drops the
-			// rest, and the rest is everything the damage hid.
+			// Compaction keeps only what the adopted checkpoint names, so it
+			// would erase everything the damage hid.
 			if !*recoverDamaged {
 				n := w.ChunkCount()
 				_ = w.Close()
@@ -139,9 +137,8 @@ func solidToIndexed(src, dst string, reg world.BlockRegistry, limit decodeLimit)
 	if err != nil {
 		return err
 	}
-	// Mode conversion preserves everything the header says. Which dimension
-	// the file is is not among that: it is the file's name, and mode
-	// conversion writes to the name it was given.
+	// The dimension is not carried over because it is not in the header: it is
+	// the file name.
 	w, err := format.CreateIndexed(dst, reg, format.Options{
 		Compression: format.CompressionDefault,
 	})

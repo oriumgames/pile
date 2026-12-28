@@ -8,15 +8,9 @@ import (
 	"github.com/klauspost/compress/dict"
 )
 
-// frameRef locates a stored frame and authenticates it: every frame the
-// directory references carries its own hash, so corruption in a palette
-// segment, the metadata or the dictionary is detected rather than silently
-// changing world content.
-// buildDictionary trains a shared compression dictionary. The upstream
-// builder panics rather than erroring on some sample sets (highly repetitive
-// input, for instance), and compaction must never take a server down, so the
-// panic is contained and treated as "no dictionary": the file is simply
-// compacted without one.
+// buildDictionary trains a shared compression dictionary. The upstream builder
+// panics on some sample sets, such as highly repetitive input. The panic is
+// returned as an error so compaction can go on without a dictionary.
 func buildDictionary(samples [][]byte, level CompressionLevel) (d []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -31,11 +25,9 @@ func buildDictionary(samples [][]byte, level CompressionLevel) (d []byte, err er
 	})
 }
 
-// dictSampleStride returns the step between the live records that train a
-// shared dictionary. Compaction visits records in Morton order, so the first
-// dictMaxSamples of them are one corner of the world; a stride spreads the
-// sample over the whole of it instead, which is what makes the trained
-// dictionary describe the records it will actually be used to compress.
+// dictSampleStride returns the step between the live records that train a shared
+// dictionary. Records are visited in Morton order, so the first dictMaxSamples
+// would be one corner of the world; a stride covers all of it.
 func dictSampleStride(n int) int {
 	if n <= dictMaxSamples {
 		return 1
@@ -49,14 +41,11 @@ func (w *IndexedWorld) appendFrame(body []byte) (frameRef, []byte, error) {
 	return w.appendFrameWith(body, false, maxDecodedFrame)
 }
 
-// appendFrameWith appends a frame; plain forces compression without the
-// shared dictionary (required for the directory frame, which is read before
-// the dictionary it references can be loaded, and for the dictionary itself).
+// appendFrameWith appends a frame; plain forces compression without the shared
+// dictionary, which the directory and dictionary frames require (§5.1).
 func (w *IndexedWorld) appendFrameWith(body []byte, plain bool, limit int) (frameRef, []byte, error) {
-	// Every frame the reader decompresses is capped, and the stored length is
-	// carried in a uint32. A writer that passes either ceiling produces a file
-	// it cannot reopen, which in indexed mode means silently rolling back to
-	// an older checkpoint.
+	// A writer that passes either ceiling produces a frame it cannot reopen, which
+	// silently rolls the world back to an older checkpoint.
 	if len(body) > limit {
 		return frameRef{}, nil, fmt.Errorf("pile: frame is %d bytes, limit %d", len(body), limit)
 	}
@@ -73,11 +62,9 @@ func (w *IndexedWorld) appendFrameWith(body []byte, plain bool, limit int) (fram
 	}
 	ref := frameRef{off: w.end, length: uint32(len(stored)), hash: xxhash.Sum64(stored)}
 	if _, err := w.f.WriteAt(stored, w.end); err != nil {
-		// A partial write leaves the file longer than the logical end while
-		// w.end stays put, so a later, shorter frame plus its footer would sit
-		// inside the abandoned prefix and leave stale bytes past the footer.
-		// A completed save must end at its own ELIP, or reopening it reports
-		// recovery from an EOF nothing damaged.
+		// w.end stays put after a partial write, so a later, shorter frame and its
+		// footer would leave stale bytes past the footer. The file must end at its
+		// footer, or reopening it reports a recovery nothing caused.
 		w.truncateToEnd()
 		return frameRef{}, nil, fmt.Errorf("pile: append frame: %w", err)
 	}
@@ -85,10 +72,9 @@ func (w *IndexedWorld) appendFrameWith(body []byte, plain bool, limit int) (fram
 	return ref, stored, nil
 }
 
-// truncateToEnd discards anything written past the logical end of the file.
-// It is best effort: if the truncation itself fails there is nothing further
-// to be done here, and the recovery scan still bounds what a reader will
-// believe.
+// truncateToEnd discards anything written past the logical end of the file. It is
+// best effort: if truncation fails, the recovery scan still bounds what a reader
+// will believe.
 func (w *IndexedWorld) truncateToEnd() {
 	if st, err := w.f.Stat(); err == nil && st.Size() > w.end {
 		_ = w.f.Truncate(w.end)
@@ -108,31 +94,22 @@ func (w *IndexedWorld) Checkpoint() error {
 
 func (w *IndexedWorld) checkpointLocked() error {
 	if w.footerPending {
-		// A previous checkpoint wrote its footer but failed to sync it.
-		// Retry the sync, then fall through: the dirty flags stay set, so if
-		// anything was stored after that footer a fresh checkpoint covering
-		// it is written now (a redundant checkpoint when nothing changed is
-		// harmless; silently dropping a later store would not be).
+		// A previous checkpoint wrote its footer but failed to sync it. Retry the
+		// sync, then fall through: something may have been stored after that footer.
+		// A redundant checkpoint is harmless; dropping a later store is not.
 		if err := w.f.Sync(); err != nil {
 			return fmt.Errorf("pile: sync footer: %w", err)
 		}
 		w.footerPending = false
 		w.prevFooterOff = w.pendingFooterOff
 	}
-	// A checkpoint that fails part way through has already cleared the dirty
-	// flag of whatever it did manage to write: metaDirty goes as the meta frame
-	// is appended, which is several writes and an fsync before the footer that
-	// would make it durable. Nothing else records that a checkpoint is owed, so
-	// a metadata-only change whose sync failed found nothing to do on the next
-	// call and returned success over a footer that was never written — the
-	// change was reported saved and was gone at the next open. Records escaped
-	// only because recordsDirty happens to be cleared last, which is not a
-	// property to rest on.
+	// metaDirty and the pending counts are cleared as their frames are appended,
+	// before the footer that makes them durable. checkpointPending is what still
+	// says a checkpoint is owed after a failure in between; without it the retry
+	// would report success with nothing saved.
 	if !w.recordsDirty && !w.metaDirty && w.pendingBlkN == 0 && w.pendingBioN == 0 && !w.checkpointPending {
 		return nil
 	}
-	// From here to the footer's sync a checkpoint is owed whatever the dirty
-	// flags say.
 	w.checkpointPending = true
 	// Flush pending palette segments.
 	if w.pendingBlkN > 0 {
@@ -180,9 +157,8 @@ func (w *IndexedWorld) checkpointLocked() error {
 		w.metaDirty = false
 	}
 
-	// Directory: a self-describing prologue (the semantic header fields, so a
-	// checkpoint does not depend on the physical header surviving), then
-	// entries sorted by Morton key with positions and offsets delta-coded.
+	// Directory: the prologue, then entries in Morton order with positions and
+	// offsets delta-coded (§5.5).
 	d := &writer{}
 	d.u8(KindWorld)
 	d.u8(ModeIndexed)
@@ -240,9 +216,8 @@ func (w *IndexedWorld) checkpointLocked() error {
 	}
 	w.dirRef = dirRef
 
-	// Durability ordering: everything the footer references must be on disk
-	// before the footer itself, or a crash could persist a footer whose
-	// records are torn.
+	// Everything the footer references must be on disk before the footer itself,
+	// or a crash could persist a footer whose records are torn (§5.6).
 	if err := w.f.Sync(); err != nil {
 		return fmt.Errorf("pile: sync frames: %w", err)
 	}
@@ -262,9 +237,8 @@ func (w *IndexedWorld) checkpointLocked() error {
 		return fmt.Errorf("pile: write footer: %w", err)
 	}
 	w.end += footerSize
-	// The checkpoint only counts as taken once its footer is durable: keep
-	// the dirty state until then so a failed sync is retried rather than
-	// reported as a successful save.
+	// The checkpoint only counts once its footer is durable: keep the dirty state
+	// until then, so a failed sync is retried rather than reported as saved.
 	w.footerPending, w.pendingFooterOff = true, footerPos
 	if err := w.f.Sync(); err != nil {
 		return fmt.Errorf("pile: sync footer: %w", err)

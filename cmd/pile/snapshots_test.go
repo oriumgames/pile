@@ -7,8 +7,8 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// TestRollbackCanBeUndone: restoring pre-rollback used to overwrite it with the
-// current state first, and a mistyped name replaced it before failing.
+// TestRollbackCanBeUndone: rolling back to pre-rollback restores it rather than
+// overwriting it first, and a mistyped name leaves it alone.
 func TestRollbackCanBeUndone(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "overworld.pile")

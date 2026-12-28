@@ -55,16 +55,15 @@ func CellIndex(size [3]int32, cx, cy, cz int32) int {
 	return int((cx*nz+cz)*ny + cy)
 }
 
-// structureCellCount returns the number of 16-cube cells a structure of the
-// given size needs, or an error if the size is unrepresentable or past the
-// cell ceiling. It is separate from NewStructureData so a decoder can learn
-// the count before committing to the allocation.
+// structureCellCount returns the number of 16³ cells a structure needs, or an
+// error if the size is invalid or past the cell ceiling. A decoder uses it to
+// check the count before allocating.
 func structureCellCount(size [3]int32) (int64, error) {
 	if size[0] <= 0 || size[1] <= 0 || size[2] <= 0 {
 		return 0, fmt.Errorf("pile: invalid structure size %v", size)
 	}
-	// Round in 64-bit: (size+15) overflows int32 near its maximum, which
-	// would otherwise yield a negative cell count and panic in make.
+	// Round in 64 bits: size+15 overflows int32 near its maximum, and a
+	// negative count would panic in make.
 	nx := (int64(size[0]) + 15) >> 4
 	ny := (int64(size[1]) + 15) >> 4
 	nz := (int64(size[2]) + 15) >> 4
@@ -86,8 +85,8 @@ func NewStructureData(size [3]int32) (*StructureData, error) {
 	return &StructureData{Size: size, Cells: make([]*chunk.SubChunk, cells)}, nil
 }
 
-// clearPadding zeroes every position in an edge cell that lies outside the
-// structure's declared size.
+// clearPadding sets every position of an edge cell outside the structure's
+// declared size to air.
 func clearPadding(s *StructureData, air uint32) {
 	nx, ny, nz := CellDims(s.Size)
 	for cx := range nx {
@@ -97,16 +96,14 @@ func clearPadding(s *StructureData, air uint32) {
 				if cell == nil {
 					continue
 				}
-				// A cell wholly inside the box has no padding at all, which
-				// is every cell but the ones on three faces. Walking its 4096
-				// positions to discover that dominated the whole pass.
+				// Only cells on three faces have padding, so skip the walk for
+				// the rest.
 				lim := cellExtent(s.Size, cx, cy, cz)
 				if lim == [3]int32{16, 16, 16} {
 					continue
 				}
 				for layer, st := range cell.Layers() {
-					// A layer that is already uniform air has nothing to
-					// clear, and spare layers usually are.
+					// A layer that is already uniform air has nothing to clear.
 					if st.Palette().Len() == 1 && st.At(0, 0, 0) == air {
 						continue
 					}
@@ -116,9 +113,6 @@ func clearPadding(s *StructureData, air uint32) {
 								if int32(lx) < lim[0] && int32(ly) < lim[1] && int32(lz) < lim[2] {
 									continue
 								}
-								// The layer count reaches 255, which does not
-								// fit the uint8 SetBlock takes if it is
-								// counted in one.
 								cell.SetBlock(lx, ly, lz, uint8(layer), air)
 							}
 						}
@@ -169,23 +163,16 @@ func validateStructureData(s *StructureData) error {
 	}
 	for i := range 3 {
 		if s.Size[i] <= 0 || int64(s.Size[i]) > maxStructureSize {
-			// The decoder rejects any component above this ceiling, so the
-			// writer must too.
+			// The decoder applies the same ceiling.
 			return fmt.Errorf("pile: invalid structure size %v", s.Size)
 		}
 	}
-	// §8 bounds the cell grid as well as each axis, and only the axes were
-	// checked here. The two are not the same bound: [1048576, 272, 16] is legal
-	// on every axis and needs 1,114,112 cells, one row past the ceiling, which
-	// is only 8.9 MB of pointers — a caller can hold it, so WriteStructure
-	// produced a 143 KB file that ReadStructure refuses outright.
+	// §8 bounds the cell grid as well as each axis: [1048576, 272, 16] is legal
+	// on every axis and still past the cell ceiling.
 	if _, err := structureCellCount(s.Size); err != nil {
 		return err
 	}
-	// §4.8: at most one block entity per position. Two at one position have
-	// nothing to order them by beyond their bytes, and the reader rejects the
-	// file either way, so a writer that emitted them would be producing a file
-	// it cannot read back.
+	// §4.8: at most one block entity per position. The reader rejects repeats.
 	seen := make(map[[3]int32]struct{}, len(s.BlockEntities))
 	for _, be := range s.BlockEntities {
 		for i := range 3 {
@@ -201,10 +188,9 @@ func validateStructureData(s *StructureData) error {
 	return nil
 }
 
-// clipToStructure narrows a preserved-state entry to the part of it that lies
-// inside the declared box: nothing for an entry wholly in the padding, the
-// entry itself when it is wholly inside, and one positional entry per
-// in-bounds cell position when a whole-storage entry covers both.
+// clipToStructure narrows a preserved-state entry to the part inside the
+// declared box. An entry in the padding yields nothing, and a whole-storage
+// entry on an edge cell yields one entry per in-bounds position.
 func clipToStructure(s *StructureData, u UnknownBlock) []UnknownBlock {
 	if insideStructure(s, u) {
 		return []UnknownBlock{u}
@@ -212,10 +198,8 @@ func clipToStructure(s *StructureData, u UnknownBlock) []UnknownBlock {
 	if u.Index != WholeStorage || !cellExists(s, u.Section) {
 		return nil
 	}
-	// Expand over the positions the box actually reaches into this cell, not
-	// over all 4096 and a test each: an edge cell of a long thin structure
-	// contains a handful of real positions, and the difference between the two
-	// is the difference between a fast pass and one that never returns.
+	// Walk only the positions inside the box: an edge cell of a long thin
+	// structure holds few of the 4096.
 	nx, ny, nz := CellDims(s.Size)
 	cy := u.Section % int32(ny)
 	t := u.Section / int32(ny)
@@ -243,9 +227,8 @@ func cellExists(s *StructureData, sec int32) bool {
 	return sec >= 0 && int64(sec) < int64(nx)*int64(ny)*int64(nz)
 }
 
-// insideStructure reports whether a preserved-state entry names a position
-// within the declared box. Whole-storage entries cover the cell, so they are
-// inside only when the cell holds no padding at all.
+// insideStructure reports whether a preserved-state entry lies within the
+// declared box. A whole-storage entry does only when its cell has no padding.
 func insideStructure(s *StructureData, u UnknownBlock) bool {
 	nx, ny, nz := CellDims(s.Size)
 	if u.Section < 0 || int64(u.Section) >= int64(nx)*int64(ny)*int64(nz) {
@@ -258,8 +241,6 @@ func insideStructure(s *StructureData, u UnknownBlock) bool {
 	cx := t / int32(nz)
 	base := [3]int32{cx * 16, cy * 16, cz * 16}
 	if u.Index == WholeStorage {
-		// The entry stands for every position in the cell, so it is only
-		// representable when the whole cell is inside the box.
 		for i := range 3 {
 			if base[i]+16 > s.Size[i] {
 				return false
@@ -280,11 +261,9 @@ func insideStructure(s *StructureData, u UnknownBlock) bool {
 
 // WriteStructure encodes a structure file. Output is deterministic.
 //
-// Unlike WriteWorld, whose chunks are read-only inputs, this **mutates s**: the
-// positions of an edge cell that lie outside the declared box are cleared to
-// air in place, because two structures with the same content must encode
-// identically and padding is not content. A caller that shares a StructureData
-// with another goroutine must not write it concurrently.
+// Unlike WriteWorld it mutates s: positions of an edge cell outside the
+// declared box are cleared to air in place, because padding is not content
+// (§6). Do not write a StructureData that another goroutine is using.
 func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, opts Options) error {
 	if err := validateStructureData(s); err != nil {
 		return err
@@ -293,10 +272,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 	if int64(len(s.Cells)) != int64(nx)*int64(ny)*int64(nz) {
 		return fmt.Errorf("pile: cell count %d does not match size %v", len(s.Cells), s.Size)
 	}
-	// The same ceiling the reader applies. Writing is bounded too, or a
-	// structure this process cannot read back is one it will happily spend
-	// hours producing: the padding pass alone is proportional to cells times
-	// layers.
+	// The reader applies the same ceiling. It also bounds the padding pass,
+	// whose cost is cells times layers.
 	storages := 0
 	for _, c := range s.Cells {
 		if c != nil {
@@ -307,9 +284,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 		return fmt.Errorf("pile: structure holds %d section storages, limit %d", storages, maxDecodedStorages)
 	}
 
-	// Positions outside the declared box live in edge cells but are not part
-	// of the structure: clear them so identical structures encode identically
-	// and hidden data cannot ride along.
+	// Padding is not content (§6): clear it so equal structures encode
+	// identically and hidden data cannot ride along.
 	clearPadding(s, reg.AirRuntimeID())
 
 	blockPal := newBlockPaletteBuilder(reg)
@@ -317,15 +293,10 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 	air := reg.AirRuntimeID()
 	unknownBySec := make(map[secLayer][]UnknownBlock, len(s.Unknown))
 	for _, u := range s.Unknown {
-		// Padding is cleared to air above, but a sidecar entry describing a
-		// padding position would be reinjected below and put a state back
-		// there. Clearing cannot prevent that on a registry whose placeholder
-		// resolves to air, which is exactly the registry where the two are
-		// indistinguishable, so the entries are dropped by position instead.
-		//
-		// A whole-storage entry on an edge cell straddles the line: it covers
-		// real content and padding at once. Dropping it would lose the
-		// content, so it is expanded into the positions that are inside.
+		// A sidecar entry in the padding would put a state back into what was
+		// just cleared, so entries are clipped by position. A whole-storage
+		// entry on an edge cell also covers real content, so it is expanded
+		// into the positions inside the box.
 		for _, e := range clipToStructure(s, u) {
 			k := secLayer{sec: e.Section, layer: e.Layer}
 			unknownBySec[k] = append(unknownBySec[k], e)
@@ -342,12 +313,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 		if sub != nil {
 			layers = sub.Layers()
 		}
-		// A preserved state can name a layer the runtime never allocated, and
-		// a cell holding only unresolved blocks has no storages at all when
-		// the placeholder resolves to air. Walking only what was allocated
-		// would drop exactly those entries, so the walk covers whatever the
-		// sidecar reaches. Whether the caller left the cell nil or handed over
-		// an empty sub chunk must not decide that either.
+		// A preserved state can name a layer or cell with no storage when the
+		// placeholder resolves to air, so walk every layer the sidecar reaches.
 		n := max(len(layers), sidecarN[int32(i)])
 		if n == 0 {
 			continue
@@ -355,16 +322,13 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 		if n > maxLayers {
 			return fmt.Errorf("pile: cell %d has %d layers (limit %d)", i, n, maxLayers)
 		}
-		// Canonicalise like world sections: trailing all-air storages carry no
-		// information and are dropped, and a cell left with none is absent.
-		// Without this, a cell that merely had extra air layers allocated
-		// would encode differently from an identical one that did not.
-		// Internal all-air layers stay: layer numbers are semantic, so an
-		// empty layer 0 under a populated layer 1 is real state.
+		// Canonicalise like world sections (§6): trailing all-air layers are
+		// dropped and a cell left with none is absent. Internal ones stay,
+		// because layer numbers are semantic.
 		raws := make([]rawBlockSec, 0, n)
 		for l := range n {
-			// Extract into raw form first so preserved unknown states can be
-			// re-injected before the palette is resolved.
+			// Extract into raw form so preserved states can be injected before
+			// the palette is resolved.
 			raw := rawBlockSec{rids: []uint32{air}}
 			if l < len(layers) {
 				raw = rawBlockSec{}
@@ -395,9 +359,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 				} else {
 					pal[j] = addBlock(rid)
 				}
-				// As in a world record: the reference count is appearances in
-				// local palettes, so a palette holding two aliases of one
-				// state contains it once.
+				// §3.1 counts local palettes, so two aliases of one state in
+				// one palette are one appearance.
 				if _, dup := seen[pal[j]]; dup {
 					blockPal.uncount(pal[j])
 				}
@@ -437,9 +400,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 			rec.uvarint(uint64(table.add(canonicalBlob(sd, blockRemap))))
 		}
 	}
-	// Canonical order: the caller's slice order must not reach the file. Each
-	// entry is marshalled before the sort so ties break on the bytes that get
-	// written, not on the x/y/z keys that are stripped on the way out.
+	// Canonical order (§4.8). Marshal before the sort so ties break on the
+	// written bytes, not on the stripped x/y/z keys.
 	type structBE struct {
 		pos [3]int32
 		nbt []byte
@@ -496,8 +458,7 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 		rec.blob(blob)
 	}
 
-	// Assemble body: meta (user data only), block palette, empty biome
-	// palette, blob table, record.
+	// Body layout of §6.
 	body := &writer{}
 	body.blob(nil) // settings
 	body.blob(s.UserData)
@@ -514,10 +475,8 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 	if opts.Compression == CompressionNone {
 		flags |= FlagUncompressed
 	} else {
-		// The process-wide encoder, as the world path uses. Building one per
-		// call allocates its whole compression state each time: at the level
-		// Structure.Save hardcodes that is tens of megabytes to write a file
-		// of a few hundred bytes.
+		// Shared process-wide: an encoder's compression state is tens of
+		// megabytes, far more than a small structure is worth.
 		stored = compressBody(stored, opts.Compression, false)
 	}
 
@@ -547,11 +506,9 @@ func WriteStructure(out io.Writer, s *StructureData, reg world.BlockRegistry, op
 	return nil
 }
 
-// ReadStructure decodes a structure file.
-//
-// A MaxDecodedBytes option bounds this one call. A structure has no columns, so
-// what the ceiling covers here is its decoded section storages, which are its
-// bulk: an absent cell is a nil pointer and costs nothing.
+// ReadStructure decodes a structure file. MaxDecodedBytes bounds this one call.
+// A structure has no columns, so the ceiling mainly covers its decoded section
+// storages.
 func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*StructureData, error) {
 	cfg := newReadConfig(opts)
 	h, stored, err := parseFrame(file)
@@ -561,12 +518,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 	if h.kind != KindStructure {
 		return nil, corruptf("file kind %d is not a structure", h.kind)
 	}
-	// A structure carries no light, stats, biomes or world metadata, so the
-	// corresponding flags would be meaningless: reject them rather than
-	// ignore them, or the same structure would have several valid encodings.
+	// A structure header may set no other flag (§6); ignoring one would allow
+	// several encodings.
 	if h.flags&^FlagUncompressed != 0 {
-		// A structure is not a dimension, so the dimension bits are part of
-		// what must be clear here.
 		return nil, corruptf("flags 0x%08X are not valid for a structure", h.flags)
 	}
 	body, err := decompressBody(h, stored, cfg)
@@ -590,8 +544,7 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		return nil, err
 	}
 	budget.unknownBlocks = unknown
-	// Structures carry no biomes (section 6): the palette must be empty, or
-	// the same structure would have two valid encodings.
+	// Structures store no biomes, so the palette must be empty (§6).
 	biomeIDs, _, _, err := decodeBiomePalette(r)
 	if err != nil {
 		return nil, err
@@ -615,13 +568,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		}
 		size[i] = int32(v)
 	}
-	// The cell grid is eight bytes per cell and the three sizes that decide it
-	// are nine bytes of input, so a ninety-byte file reserved eight megabytes
-	// before anything else was read. The presence bitset that follows is one
-	// bit per cell and is not optional, so a file too short to hold it can
-	// never describe that many cells: checking that first bounds the grid by
-	// the input without changing which files are accepted, since the take
-	// below would refuse the same ones a few instructions later.
+	// The cell grid takes eight bytes per cell and a few input bytes decide its
+	// size. The presence bitset that follows is mandatory, so checking that it
+	// fits bounds the grid by the input without rejecting any valid file.
 	cellsWanted, err := structureCellCount(size)
 	if err != nil {
 		return nil, corruptf("%v", err)
@@ -643,9 +592,7 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		if err != nil {
 			return nil, err
 		}
-		// The paste anchor is an int32. Narrowing silently would make two
-		// different byte sequences decode to the same structure, so an
-		// out-of-range origin is a corrupt file rather than a wrapped one.
+		// Narrowing silently would give one structure two encodings (§6).
 		if v < math.MinInt32 || v > math.MaxInt32 {
 			return nil, corruptf("structure origin %d is outside int32", v)
 		}
@@ -653,15 +600,8 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 	}
 
 	air := reg.AirRuntimeID()
-	// The same blob source a world record reads through, and for the same two
-	// reasons. §3.4 assigns ids in first-use order over the stream of stored
-	// units, which for a structure is its ascending cells and their ascending
-	// layers, and that sequence is visible on the wire: the first reference
-	// must be 0 and each later one either repeats a seen id or is the next
-	// unseen one. §3.4 also refuses a table carrying a blob no record names.
-	// Resolving cells with a bare index checked neither, so a structure could
-	// number its table any way it liked and carry any amount of content nothing
-	// reads -- both second encodings of a structure that already had one.
+	// §3.4 applies to cells as it does to world records: blob ids are assigned
+	// in first-use order, and every blob must be referenced.
 	used := make([]bool, len(blobs))
 	nextID := uint64(0)
 	src := tableBlobSource(blobs, used, &nextID)
@@ -683,17 +623,15 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		if layerN == 0 {
 			return nil, corruptf("cell %d is present but declares no layers", i)
 		}
-		// The same budget a world record is held to: a layer is one reference
-		// on the wire and a live storage in memory.
+		// A layer is one reference on the wire and a live storage in memory.
 		if err := budget.charge(layerN); err != nil {
 			return nil, err
 		}
 		if err := budget.chargeMeasured(sectionBytes); err != nil {
 			return nil, err
 		}
-		// Resolve the cell's layers first, so the canonical rules a world
-		// section obeys can be applied to the cell that is a structure's
-		// equivalent of one.
+		// Resolve all layers first: the canonical check below needs the last
+		// one.
 		cellBlobs := make([]decBlob, 0, layerN)
 		for range layerN {
 			cb, err := src(r)
@@ -721,8 +659,7 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		}
 		s.Cells[i] = sub
 	}
-	// A blob no cell references is content the file carries and nothing reads,
-	// exactly as in a world file.
+	// §3.4: a blob no cell references is content nothing reads.
 	for i, u := range used {
 		if !u {
 			return nil, corruptf("blob %d is never referenced", i)
@@ -746,22 +683,15 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 			if err != nil {
 				return nil, err
 			}
-			// Positions are structure-local: reject anything outside the
-			// declared box (which also rules out the int32 conversion
-			// wrapping).
+			// Positions are structure-local. This check also keeps the int32
+			// conversion from wrapping.
 			if v >= uint64(size[i]) {
 				return nil, corruptf("block entity coordinate %d outside structure size %v", v, size)
 			}
 			pos[i] = int32(v)
 		}
-		// §4.8 orders structure block entities by (y, z, x) and requires at
-		// most one per position, and both halves are on the wire, so a reader
-		// checks them the way a world record's are checked: by strict ascent.
-		// A sequence whose consecutive keys all ascend repeats nothing, so the
-		// one comparison carries the uniqueness rule too and a separate
-		// seen-set would have no input that could fail it. The NBT tie-break
-		// §4.8 names is unreachable for the same reason -- two entries can only
-		// tie on position, which is already refused.
+		// §4.8 orders by (y, z, x) with at most one entry per position. Strict
+		// ascent enforces both.
 		if prevBE != nil && !structBEAscends(*prevBE, pos) {
 			return nil, corruptf("structure block entities are out of order or repeat position %v", pos)
 		}

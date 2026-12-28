@@ -22,9 +22,8 @@ func TestRejectsNonMinimalVarints(t *testing.T) {
 	}
 }
 
-// TestRejectsNonUTF8Strings: the string primitive is UTF-8 by rule, not by
-// description. Palettes are ordered bytewise, so arbitrary bytes would order
-// differently under an implementation that decodes before comparing.
+// TestRejectsNonUTF8Strings: strings are UTF-8 by rule, or bytewise palette order would
+// differ for an implementation that decodes first.
 func TestRejectsNonUTF8Strings(t *testing.T) {
 	reg := testRegistry(t)
 	d := testWorld(t, reg)
@@ -37,8 +36,7 @@ func TestRejectsNonUTF8Strings(t *testing.T) {
 	}
 }
 
-// TestReaderRejectsBadStrings: the writer's UTF-8 and length rules have a
-// reader half, and a test that only drives the writer cannot see it go.
+// TestReaderRejectsBadStrings is the reader half of the UTF-8 and length rules.
 func TestReaderRejectsBadStrings(t *testing.T) {
 	w := &writer{}
 	w.uvarint(1)
@@ -62,17 +60,11 @@ func TestReaderRejectsBadStrings(t *testing.T) {
 	}
 }
 
-// Tests replacing invariant claims that a round-21 review found vacuous: each
-// named a test that stayed green with its rule removed.
-
-// TestRejectsOversizedBlob exercises the format's blob primitive, which the
-// NBT validator's own length tests never touch: they bound lengths inside an
-// NBT payload, not the length prefix the container uses.
+// TestRejectsOversizedBlob: the container's blob length prefix is bounded separately
+// from the lengths inside NBT payloads.
 func TestRejectsOversizedBlob(t *testing.T) {
-	// Reader side: a length past the ceiling is refused by the ceiling, not by
-	// running out of input. Both produce an error, so the message is what
-	// distinguishes them: asserting only that an error happened would leave
-	// this test green with the bound removed.
+	// Reader side: the ceiling must refuse it, not truncation. Only the message tells those
+	// errors apart.
 	w := &writer{}
 	w.uvarint(maxBlobLen + 1)
 	_, err := (&reader{b: w.bytes()}).blob()
@@ -102,10 +94,8 @@ func TestRejectsOversizedBlob(t *testing.T) {
 	}
 }
 
-// TestRejectsBitsetPadding: a presence bitset's bits above the count carry no
-// meaning, so a set one is a second encoding. The rule has to be checked
-// through the parsers that read them, not through the helper they call: a
-// parser that stopped calling it would leave the helper's own test green.
+// TestRejectsBitsetPadding: set bits above a presence bitset's count are a second
+// encoding. Checked through the parsers, which could stop calling the shared helper.
 func TestRejectsBitsetPadding(t *testing.T) {
 	// A one-section record: bits 1-7 of each presence byte are padding.
 	record := func(blockPresence, biomePresence byte) []byte {
@@ -143,10 +133,9 @@ func TestRejectsBitsetPadding(t *testing.T) {
 	}
 	file := buf.Bytes()
 	body := file[headerSize : len(file)-footerSize]
-	// The empty structure's body is short and fixed: four empty metadata
-	// blobs, an empty block palette with no overrides, an empty biome
-	// palette, an empty blob table, the three sizes, the three origins, then
-	// the cell presence byte.
+	// The empty structure's body is fixed: four empty metadata blobs, empty block palette
+	// with no overrides, empty biome palette, empty blob table, three sizes, three origins,
+	// then the cell presence byte.
 	const cellPresenceAt = 4 + 2 + 1 + 1 + 3 + 3
 	if body[cellPresenceAt] != 0 {
 		t.Fatalf("cell presence is not where this test expects it (found 0x%02X)", body[cellPresenceAt])
@@ -159,9 +148,8 @@ func TestRejectsBitsetPadding(t *testing.T) {
 	}
 }
 
-// TestRejectsNonCanonicalNBT: compound keys are unique and ascending and the
-// root is unnamed. The empty-list test named for this rule covers none of
-// those three.
+// TestRejectsNonCanonicalNBT: compound keys are unique and ascending, and the root is
+// unnamed.
 func TestRejectsNonCanonicalNBT(t *testing.T) {
 	compound := func(root string, keys ...string) []byte {
 		w := &writer{}
@@ -191,9 +179,8 @@ func TestRejectsNonCanonicalNBT(t *testing.T) {
 	}
 }
 
-// TestOpaqueNBTArraysSurvive: array tags round trip. Normalising them to lists
-// would be lossy in a way vanilla content notices, since Bedrock stores UUIDs
-// and similar fields as int arrays.
+// TestOpaqueNBTArraysSurvive: array tags round trip rather than becoming lists, which
+// matters for Bedrock fields stored as int arrays.
 func TestOpaqueNBTArraysSurvive(t *testing.T) {
 	in := map[string]any{
 		"ba": [2]byte{1, 2}, "ia": [2]int32{3, 4}, "la": [2]int64{5, 6},
@@ -221,9 +208,8 @@ func TestOpaqueNBTArraysSurvive(t *testing.T) {
 	}
 }
 
-// TestWriterRejectsDeepNBTLists: the depth limit was checked only when the
-// encoder reached a compound, so a chain of nested lists slipped past it and
-// produced a file this same release refuses to read.
+// TestWriterRejectsDeepNBTLists: the writer applies the depth limit to nested lists, not
+// only to compounds.
 func TestWriterRejectsDeepNBTLists(t *testing.T) {
 	var deep any = byte(1)
 	for range maxNBTDepth + 2 {
@@ -247,13 +233,10 @@ func TestWriterRejectsDeepNBTLists(t *testing.T) {
 	}
 }
 
-// TestBoundsDecodedNBTContainers: the structural walk bounds declared lengths
-// against the bytes that remain, which covers a list of scalars sharing one
-// slice but not a list of compounds, where an empty element costs one byte and
-// allocates a whole map.
+// TestBoundsDecodedNBTContainers: bounding declared lengths by remaining bytes is not
+// enough for a list of compounds, where a one-byte element allocates a map.
 func TestBoundsDecodedNBTContainers(t *testing.T) {
-	// A list of empty compounds: one byte each on the wire, one map each once
-	// decoded.
+	// A list of empty compounds: one byte each on the wire, one map each decoded.
 	blob := func(n int32) []byte {
 		w := &writer{}
 		w.u8(tagCompound)
@@ -290,19 +273,11 @@ func TestBoundsDecodedNBTContainers(t *testing.T) {
 	}
 }
 
-// TestRejectsOversizedNBTString drives §1's NBT string ceiling.
-//
-// The length field is a u16 and would express 65,535, but the Bedrock NBT
-// readers in practical use take it as a signed int16, so 32,768 and up arrive
-// negative and the blob fails to parse several layers from the cause. The
-// ceiling is therefore written at the reachable value, and refused here so the
-// error names the rule.
-//
-// Both halves: a value and a compound key, because they are read by different
-// functions and a fixture for one says nothing about the other.
+// TestRejectsOversizedNBTString drives §1's NBT string ceiling of 32,767, above which
+// Bedrock NBT readers see a negative int16. Values and compound keys are read by
+// different functions, so both are tested.
 func TestRejectsOversizedNBTString(t *testing.T) {
-	// Build the blob by hand: marshalNBT refuses these lengths on the writer
-	// side, which is the point, so a round trip cannot produce the fixture.
+	// Built by hand because marshalNBT refuses these lengths.
 	blob := func(key string, valueLen int) []byte {
 		w := &writer{}
 		w.raw([]byte{tagCompound})

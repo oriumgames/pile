@@ -228,12 +228,11 @@ func subSetLight(sub *chunk.SubChunk, blockLight, skyLight []uint8) {
 	}
 }
 
-// AdaptRange returns a chunk equivalent to ch re-based onto rng: overlapping
-// sections (blocks, biomes, light) are carried over by reference and sections
-// outside the new range are dropped. Returns ch unchanged when the range
-// already matches. Needed because dragonfly indexes sub chunks by the
-// dimension's range without bounds checks: a chunk decoded with a mismatched
-// range would panic the server on first block access outside it.
+// AdaptRange returns a chunk equivalent to ch re-based onto rng. Overlapping
+// sections (blocks, biomes, light) are shared by reference and sections outside
+// the new range are dropped. It returns ch unchanged when the range already
+// matches. Dragonfly indexes sub chunks by the dimension's range without bounds
+// checks, so a mismatched chunk would panic the server.
 func AdaptRange(ch *chunk.Chunk, reg world.BlockRegistry, rng cube.Range) *chunk.Chunk {
 	if ch.Range() == rng {
 		return ch

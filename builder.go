@@ -23,8 +23,8 @@ type Builder struct {
 	settings *world.Settings
 	userData []byte
 	nextID   int64
-	// usedIDs tracks every entity ID handed out or supplied explicitly, so
-	// an automatic ID never collides with one the caller chose.
+	// usedIDs holds every assigned or supplied entity ID, so an automatic ID
+	// never collides with one the caller chose.
 	usedIDs map[int64]bool
 }
 
@@ -78,7 +78,6 @@ func (b *Builder) SetBlock(pos cube.Pos, bl world.Block) {
 }
 
 // Fill places a block in every position of the box [lo, hi] (inclusive).
-// The chunk lookup is hoisted per column, so large fills stay cheap.
 func (b *Builder) Fill(lo, hi cube.Pos, bl world.Block) {
 	rid := b.reg.BlockRuntimeID(bl)
 	y0, y1 := max(lo.Y(), b.rng[0]), min(hi.Y(), b.rng[1])

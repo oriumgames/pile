@@ -8,6 +8,8 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
+// frameRef locates a stored frame and carries the hash that authenticates it
+// (§5.5).
 type frameRef struct {
 	off    int64
 	length uint32
@@ -52,23 +54,19 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 	if dirFlags&(FlagDefaultBiome|FlagStats) != 0 || dirFlags>>defaultBiomeShift != 0 {
 		return corruptf("directory flags 0x%08X are not valid for an indexed file", dirFlags)
 	}
-	// The prologue repeats the header's semantic fields and is the authority
-	// over them, so every constraint the header is held to applies here and to
-	// this copy in particular. Zero is what a palette override uses to mean
-	// "the palette's own version" and cannot also be a version.
+	// The prologue is held to the header's constraints (§5.5). Zero is what a
+	// palette override uses to mean "the palette's own version".
 	if int32(dirVersion) == 0 {
 		return corruptf("directory blockVersion is zero, which means \"the palette's own version\" and is not a version")
 	}
-	// The directory is authoritative: it is covered by the checkpoint hash,
-	// so it survives damage to the 16 physical header bytes.
+	// The directory is the authority over the physical header (§5.5).
 	w.headerFlags, w.headerBlockVersion = dirFlags, int32(dirVersion)
 	w.compressed = dirFlags&FlagUncompressed == 0
 	w.opts.StoreLight = dirFlags&FlagStoreLight != 0
 
 	validRef := func(ref frameRef, what string) error {
 		if ref.length == 0 {
-			// Absent references are canonical: all three fields zero, so
-			// equivalent directories cannot differ in bytes or hash.
+			// An absent reference has one encoding (§5.7).
 			if ref.off != 0 || ref.hash != 0 {
 				return corruptf("absent %s reference must be all-zero, got off=%d hash=%d", what, ref.off, ref.hash)
 			}
@@ -100,9 +98,7 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 	if err := validRef(w.dictRef, "dictionary"); err != nil {
 		return err
 	}
-	// A dictionary only means anything to a compressed file, so an
-	// uncompressed one carrying a reference has two ways to say the same
-	// thing, and the second one is unreadable.
+	// A dictionary means nothing to a file whose frames are stored raw (§5.1).
 	if !w.compressed && w.dictRef.length != 0 {
 		return corruptf("uncompressed indexed file references a dictionary")
 	}
@@ -112,13 +108,13 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 		if err != nil {
 			return fmt.Errorf("pile: read dictionary frame: %w", err)
 		}
-		// A dictionary is retained whole and outside the window ceiling, so it
-		// needs one of its own rather than inheriting the frame limit.
+		// A dictionary is retained whole, outside the window ceiling, so it has a
+		// ceiling of its own.
 		if len(dict) > maxDictLen {
 			return corruptf("dictionary is %d bytes, limit %d", len(dict), maxDictLen)
 		}
-		// Hand the decoder a slice of its own: it pins the backing array of
-		// whatever it is given, and this one is a window into the frame buffer.
+		// Copied because the decoder pins the backing array of whatever it is
+		// given, and this one is a window into the frame buffer.
 		dict = cloneBytes(dict)
 		if err := w.setDict(dict); err != nil {
 			return err
@@ -139,10 +135,7 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 		if err != nil {
 			return err
 		}
-		// §5.1: a frame ends where its structure ends. The record and directory
-		// frames were the only two that checked; a meta frame padded with
-		// anything at all decoded to the same blobs and was a second encoding
-		// of them, with its own length and hash in the directory.
+		// Trailing bytes would be a second encoding of the same blobs (§5.1).
 		if mr.remaining() != 0 {
 			return corruptf("%d trailing bytes in the meta frame", mr.remaining())
 		}
@@ -161,10 +154,8 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 	return w.finishDirectory(r)
 }
 
-// parseSegRefs reads a palette segment reference list. It is a method rather
-// than a closure so the rules it enforces can be exercised directly: repeating
-// a reference multiplies its entries into the cumulative palette from a tiny
-// file, and the frames have to plausibly fit.
+// parseSegRefs reads a palette segment reference list, checking every reference
+// with validRef. It is a method so tests can exercise its rules directly.
 func (w *IndexedWorld) parseSegRefs(r *reader, what string, validRef func(frameRef, string) error) ([]frameRef, error) {
 	{
 		n, err := r.count(1<<20, "segment")
@@ -174,10 +165,8 @@ func (w *IndexedWorld) parseSegRefs(r *reader, what string, validRef func(frameR
 		if n > r.remaining()/2+1 {
 			return nil, corruptf("segment count %d exceeds input", n)
 		}
-		// Two bytes of input buy a 24-byte frameRef, so sizing the slice from
-		// the count let a 165-byte file ask for 27 MiB before the first
-		// reference had been read, let alone found in the file. The count
-		// still bounds what the directory may declare.
+		// Two bytes of input would buy a 24-byte frameRef, so the capacity hint is
+		// capped separately from the count.
 		segs := make([]frameRef, 0, min(n, maxPrealloc))
 		var total uint64
 		for range n {
@@ -203,18 +192,10 @@ func (w *IndexedWorld) parseSegRefs(r *reader, what string, validRef func(frameR
 			if err := validRef(ref, what); err != nil {
 				return nil, err
 			}
-			// §5.3: the directory lists segments in the order they were
-			// written, because entry indices are cumulative across segments and
-			// reordering the list renumbers every palette reference in the
-			// file. Frames are only ever appended, so write order is ascending
-			// offset and the rule is visible on the wire rather than a claim
-			// about the writer's history.
-			//
-			// The ascent is strict, which is how the sentence's other half --
-			// no duplicate references, which would multiply a segment's entries
-			// into the cumulative palette from a tiny file -- is enforced too:
-			// a sequence whose offsets all ascend cannot repeat one. A seen-set
-			// beside this could not fail, so there is not one.
+			// Entry indices are cumulative, so the list must be in write order (§5.3).
+			// Frames are only appended, so write order is ascending offset. The strict
+			// ascent also rejects duplicate references, which would multiply a
+			// segment's entries into the palette from a tiny file.
 			if len(segs) > 0 && ref.off <= segs[len(segs)-1].off {
 				return nil, corruptf("%s reference at offset %d is out of order or repeats an earlier one", what, ref.off)
 			}
@@ -236,29 +217,17 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 	if err != nil {
 		return err
 	}
-	// Charge the whole table against the recovery budget before parsing any of
-	// it, so a candidate that cannot be afforded costs nothing rather than the
-	// remainder of the budget.
-	//
-	// The first candidate is exempt. A healthy open parses exactly one
-	// directory, and that one must succeed at any legal world size or this
-	// bound becomes a second, lower ceiling on how large a world may be --
-	// which is the thing maxChunks moving to 2^26 was meant to remove. What
-	// the budget is for is the fallback walk, where a forged chain makes
-	// candidate after candidate cost a full parse. The first candidate's own
-	// cost is bounded instead by the caller's decode budget, charged just
-	// below.
+	// Charge the whole table before parsing any of it, so a candidate that
+	// cannot be afforded costs nothing. The first candidate is exempt; see
+	// maxRecoveryEntries.
 	if w.recoveryCharged {
 		if w.recoveryLeft -= chunkN; w.recoveryLeft < 0 {
 			return fmt.Errorf("%w: directory of %d entries", errRecoveryBudget, chunkN)
 		}
 	}
 	w.recoveryCharged = true
-	// And against the caller's ceiling, for the same reason and in the same
-	// place: a directory this handle cannot afford should cost nothing to
-	// refuse. This is what makes the ceiling bite at open rather than at the
-	// first Column read, which is the only point at which a caller can still
-	// decline the file.
+	// Charge the caller's ceiling here too, so an unaffordable file is refused at
+	// open rather than at the first Column read.
 	if n := int64(chunkN) * columnBytes; n > w.decodedByteCeiling {
 		return fmt.Errorf("%w: directory of %d entries needs %d bytes, the caller's limit is %d",
 			ErrDecodeBudget, chunkN, n, w.decodedByteCeiling)
@@ -287,27 +256,21 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 			return err
 		}
 		px, pz, poff = px+dx, pz+dz, poff+doff
-		// Accumulate in 64 bits and range-check: narrowing a wrapped sum would
-		// let two different byte sequences denote the same chunk position.
+		// Range-check the 64-bit sum: narrowing a wrapped one would let two byte
+		// sequences denote the same position.
 		if px < math.MinInt32 || px > math.MaxInt32 || pz < math.MinInt32 || pz > math.MaxInt32 {
 			return corruptf("directory entry position (%d,%d) out of int32 range", px, pz)
 		}
-		// The offset chain gets the same treatment, which it did not have. Two
-		// things came of that. A running sum was only bounded once, at the end,
-		// so a chain that ran the long way round int64 and landed back on a
-		// legal offset was a second encoding of the same directory; and the
-		// bounds test below adds the entry's length to the offset before
-		// comparing, which a wrapped offset could have slipped past. Bounding
-		// each step to the file settles both. It also makes a separate overflow
-		// test pointless: with the previous value inside the file the only
-		// possible wrap is a positive one, and it lands next to the bottom of
-		// int64, nowhere near a legal offset.
+		// Bound every step of the offset chain, not just the end: a chain that
+		// wrapped int64 and landed back on a legal offset would be a second
+		// encoding, and a wrapped offset could slip past the off+length test below.
+		// With the previous offset inside the file, a wrap lands far outside it, so
+		// no separate overflow test is needed.
 		if poff < headerSize || poff > w.end {
 			return corruptf("directory entry (%d,%d) offset %d is outside the file", px, pz, poff)
 		}
-		// Entries are Morton-ordered and positions are unique, so keys
-		// strictly ascend. Anything else is either a duplicate (no defined
-		// meaning) or a reordering (a second encoding of one directory).
+		// Entries are Morton-ordered with unique positions, so keys strictly ascend
+		// (§5.5).
 		if key := mortonKey(int32(px), int32(pz)); i > 0 && key <= prevKey {
 			return corruptf("directory entry (%d,%d) is out of order or duplicated", px, pz)
 		} else {
@@ -327,9 +290,8 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 		return corruptf("%d trailing bytes in directory", r.remaining())
 	}
 
-	// Load palette segments. Each segment records the Minecraft block version
-	// its states were written at, so states written before a game upgrade are
-	// still upgraded correctly after one.
+	// Each segment records the block version its states were written at, so older
+	// states are still upgraded correctly after a game upgrade (§5.3).
 	for _, seg := range w.blockSegs {
 		body, err := w.readFrame(seg)
 		if err != nil {
@@ -347,13 +309,8 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 		if err != nil {
 			return err
 		}
-		// §5.3: a segment holds the entries new since the last checkpoint, and
-		// one with none is pure garbage -- a frame, a hash and a directory
-		// entry that change no palette. Two writers could differ on whether to
-		// emit it while storing the same world, and the checkpoint hash covers
-		// the difference, so it is a second encoding rather than a harmless
-		// one. A directory naming no segments at all is another matter and
-		// stays legal: that is what a fresh file has.
+		// §5.3: an empty segment is never written and must be rejected. A directory
+		// naming no segments at all is legal.
 		if len(segRids) == 0 {
 			return corruptf("block palette segment at %d has no entries", seg.off)
 		}
@@ -374,20 +331,18 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 				}
 				w.unknown = append(w.unknown, int32(len(w.unkStates)))
 				w.unkStates = append(w.unkStates, st)
-				// The same key builder the writer uses: a state stored at the
-				// writer's own version and one stored at no version in
-				// particular are one entry, and keying them apart here would
-				// duplicate it on the next store after a reopen.
+				// Use the writer's key builder: it treats the writer's own version and
+				// no version as one entry, which other keys would duplicate on the next
+				// store after a reopen.
 				w.stateIdx[preservedStateKey(st.Name, st.Properties, st.Version)] = idx
 			} else {
 				w.unknown = append(w.unknown, -1)
 				if _, ok := w.blockIdx[rid]; !ok {
 					w.blockIdx[rid] = idx
 				}
-				// Index the entry by its state as well as by the runtime ID
-				// that produced it. A registry may number one state twice, and
-				// after a reopen the other alias would otherwise look new and
-				// be appended a second time.
+				// Index the entry by its state as well. A registry may number one state
+				// twice, and the other alias would otherwise be appended again after a
+				// reopen.
 				if name, props, ok := w.reg.RuntimeIDToState(rid); ok {
 					key := preservedStateKey(name, props, 0)
 					if _, seen := w.stateIdx[key]; !seen {
@@ -410,8 +365,7 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 		if err != nil {
 			return err
 		}
-		// The biome list has its own decoder and its own loop, so the empty
-		// segment §5.3 forbids has to be refused here as well.
+		// §5.3 forbids an empty biome segment as well.
 		if len(segIDs) == 0 {
 			return corruptf("biome palette segment at %d has no entries", seg.off)
 		}
@@ -450,8 +404,8 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 }
 
 // chargePalette holds a palette segment to the caller's ceiling before it is
-// built. The handle keeps every segment for as long as it is open, so they are
-// paid for next to the directory and come out of what a record may use.
+// built. The handle keeps every segment while it is open, so palettes are paid
+// for next to the directory and come out of what a record may use.
 func (w *IndexedWorld) chargePalette(r *reader) error {
 	if !w.measured {
 		return nil
@@ -464,12 +418,9 @@ func (w *IndexedWorld) chargePalette(r *reader) error {
 	return nil
 }
 
-// parseFrameRef reads one frame reference from a directory.
-//
-// The length is checked before it is narrowed to the 32-bit field that carries
-// it. A value past that field would otherwise wrap into a small one and be
-// accepted, so a file a conforming reader rejects would read here as a
-// different file, which is the one failure a bounds check exists to prevent.
+// parseFrameRef reads one frame reference from a directory. The length is checked
+// before it is narrowed to 32 bits: a wrapped value would be accepted as a
+// different, smaller frame.
 func parseFrameRef(r *reader) (frameRef, error) {
 	off, err := r.uvarint()
 	if err != nil {
@@ -499,9 +450,7 @@ func (w *IndexedWorld) readDirFrame(ref frameRef) ([]byte, error) {
 	if _, err := w.f.ReadAt(buf, ref.off); err != nil {
 		return nil, err
 	}
-	// The compression bit lives in the physical header, which may itself be
-	// damaged; the directory carries the authoritative header fields, so it
-	// has to be readable without trusting that bit. Try the form the header
+	// The header's compression bit may itself be damaged, so try the form it
 	// claims, then the other.
 	first, second := true, false
 	if w.compressed {
@@ -512,10 +461,8 @@ func (w *IndexedWorld) readDirFrame(ref frameRef) ([]byte, error) {
 		if !ok {
 			continue
 		}
-		// The prologue inside the frame says how the frame is stored, and it
-		// is the authority. Accepting a form it contradicts would let one
-		// directory be written two ways, and a reader that trusted the flag
-		// instead of guessing would reject what this one accepted.
+		// The prologue is the authority on how the frame is stored. Accepting a
+		// form it contradicts would let one directory be written two ways.
 		flags, ok := prologueFlags(body)
 		if !ok {
 			continue
@@ -548,8 +495,7 @@ func prologueFlags(body []byte) (uint32, bool) {
 // compressed data, reporting whether that interpretation is plausible.
 func decodeDirBody(buf []byte, compressed bool) ([]byte, bool) {
 	if !compressed {
-		// A raw directory starts with the prologue's kind byte, which is the
-		// only value a valid uncompressed directory can begin with.
+		// A raw directory starts with the prologue's kind byte.
 		if len(buf) == 0 || (buf[0] != KindWorld && buf[0] != KindStructure) {
 			return nil, false
 		}
@@ -572,9 +518,8 @@ func (w *IndexedWorld) readFrame(ref frameRef) ([]byte, error) {
 		return nil, err
 	}
 	if !w.compressed {
-		// Same ceiling as the compressed path: the limit is a validity rule
-		// about the frame, so one encoding of it cannot be legal while the
-		// other is not.
+		// Same ceiling as the compressed path: it is a validity rule about the
+		// frame, whichever way it is stored.
 		if len(buf) > maxDecodedFrame {
 			return nil, corruptf("frame is %d bytes, limit %d", len(buf), maxDecodedFrame)
 		}

@@ -17,19 +17,13 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Hostile input driven through the provider surface: pile.Open and the
-// world.Provider methods, against files on disk.
-//
-// format/hostile_test.go drives the four decoders. Nothing drove the layer a
-// caller actually calls, and the provider adds column caching, the
-// preserved-state sidecar, snapshots, a mover and template handling on top of
-// an audited decoder. Every file built here is a file a conforming reader must
-// accept unless it says otherwise: "hostile" means the content is absurd, not
-// that the bytes are broken, because a broken file is the case the codec's
-// matrix already covers and an absurd one is what actually arrives.
+// Hostile input driven through pile.Open and the world.Provider methods. Files
+// built here are ones a conforming reader must accept unless a test says
+// otherwise: the content is absurd, not malformed. format/hostile_test.go
+// covers the decoders.
 
-// writeHostileWorld writes a solid world file for a dimension. The columns are
-// whatever the caller built, so the file is legal by construction.
+// writeHostileWorld writes the columns as a solid world file, which is valid by
+// construction.
 func writeHostileWorld(t testing.TB, path string, cols []format.Column) {
 	t.Helper()
 	reg := testRegistry(t)
@@ -50,8 +44,7 @@ func writeHostileWorld(t testing.TB, path string, cols []format.Column) {
 	}
 }
 
-// emptyColumns builds n columns that hold nothing: the shape the
-// 1,161-byte file is made of.
+// emptyColumns builds n columns that hold nothing.
 func emptyColumns(t testing.TB, n int32) []format.Column {
 	t.Helper()
 	reg := testRegistry(t)
@@ -62,9 +55,8 @@ func emptyColumns(t testing.TB, n int32) []format.Column {
 	return cols
 }
 
-// entityColumns builds cols columns of per entities each. Every entity is
-// identical, so the file compresses to almost nothing while the decode is
-// forced to build one live map per entity.
+// entityColumns builds cols columns of per identical entities each. The file
+// compresses to almost nothing, while decoding builds one map per entity.
 func entityColumns(t testing.TB, cols, per int) []format.Column {
 	t.Helper()
 	reg := testRegistry(t)
@@ -80,14 +72,10 @@ func entityColumns(t testing.TB, cols, per int) []format.Column {
 	return out
 }
 
-// TestOpenHoldsTheCeilingOnAHostileColumnFlood: the shape the caller's ceiling
-// exists for, driven through Open rather than through ReadWorld.
-//
-// A file of empty columns is the cheapest way to buy live objects: eleven bytes
-// on the wire become a recRaw, a chunk.Chunk and a Column. The provider must
-// refuse it under a ceiling, and must refuse it as policy — ErrDecodeBudget and
-// not ErrCorrupt — because a caller that quarantines corrupt files must not
-// quarantine this one.
+// TestOpenHoldsTheCeilingOnAHostileColumnFlood: empty columns are the cheapest
+// way to buy live objects, at eleven bytes each on the wire. Over the ceiling,
+// Open must fail with ErrDecodeBudget and not ErrCorrupt, so callers do not
+// quarantine a valid file.
 func TestOpenHoldsTheCeilingOnAHostileColumnFlood(t *testing.T) {
 	dir := t.TempDir()
 	const n = 4096
@@ -116,24 +104,10 @@ func TestOpenHoldsTheCeilingOnAHostileColumnFlood(t *testing.T) {
 	}
 }
 
-// TestEntityFloodIsCharged holds the ceiling over per-chunk collections.
-//
-// This was a characterisation test named TestEntityFloodEscapesTheDecodeCeiling
-// and it recorded a gap: MaxDecodedBytes charged decoded columns and section
-// storages and charged *nothing* for entities, block entities or scheduled
-// updates. §8 bounds those per chunk and the column ceiling multiplies rather
-// than bounds them, so a 4,764-byte file of two columns holding a million
-// entities each was charged 2,048 bytes against a 64 KiB ceiling and retained
-// 774 MB -- eleven thousand times what the caller asked for. No setting refused
-// it; the only ceiling that did was one below 4 KiB, a three-column world.
-//
-// The old test asserted the file was accepted and told whoever closed the gap
-// to come here. This is that inversion: the same fixture, the same ceiling, and
-// now a refusal.
-//
-// Both halves are checked. A refusal is easy to get by making the ceiling bind
-// on everything, which would be a worse bug than the one it fixes, so the
-// second half requires the same file to open when the caller asks for enough.
+// TestEntityFloodIsCharged: the ceiling also charges per-chunk collections,
+// whose limit is per chunk and so does not bound a file (§8). The same file
+// must open under a larger ceiling, so the charge does not simply refuse
+// everything.
 func TestEntityFloodIsCharged(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a multi-million entity world")
@@ -147,8 +121,7 @@ func TestEntityFloodIsCharged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A ceiling that admits a 64-column world. Before the collections were
-	// charged, this file was charged 2,048 bytes of it and accepted.
+	// A ceiling that admits a 64-column world.
 	const ceiling = 64 << 10
 	_, err = Open(dir, ReadOnly(), MaxDecodedBytes(ceiling))
 	if err == nil {
@@ -157,14 +130,13 @@ func TestEntityFloodIsCharged(t *testing.T) {
 	if !errors.Is(err, format.ErrDecodeBudget) {
 		t.Fatalf("refused, but not for the budget: %v", err)
 	}
-	// A budget refusal is not a claim the file is invalid, and a caller that
-	// quarantines on ErrCorrupt must not quarantine on this.
+	// A caller that quarantines on ErrCorrupt must not quarantine a valid file.
 	if errors.Is(err, format.ErrCorrupt) {
 		t.Error("a budget refusal reported the file as corrupt")
 	}
 	t.Logf("%d bytes on disk refused at a %d-byte ceiling: %v", fi.Size(), int64(ceiling), err)
 
-	// The other half: the same file, a caller willing to pay for it.
+	// The same file opens for a caller willing to pay for it.
 	p, err := Open(dir, ReadOnly(), MaxDecodedBytes(4<<30))
 	if err != nil {
 		t.Fatalf("the same file was refused at a 4 GiB ceiling: %v", err)
@@ -179,11 +151,9 @@ func TestEntityFloodIsCharged(t *testing.T) {
 	_ = p.Close()
 }
 
-// TestOpenRefusesAHostileDimensionAndNamesIt: a world directory whose
-// overworld is hostile and whose nether is fine must fail as a whole, name the
-// file that failed, and hand back no provider. A partial open would serve a
-// world with a dimension silently missing, and the next save would write that
-// truncated world back over the file that failed to load.
+// TestOpenRefusesAHostileDimensionAndNamesIt: one bad dimension file fails the
+// whole open, with an error naming it. A partial open would serve a world with
+// a dimension missing.
 func TestOpenRefusesAHostileDimensionAndNamesIt(t *testing.T) {
 	for _, which := range []string{"overworld.pile", "nether.pile"} {
 		t.Run(which, func(t *testing.T) {
@@ -191,7 +161,7 @@ func TestOpenRefusesAHostileDimensionAndNamesIt(t *testing.T) {
 			good := emptyColumns(t, 1)
 			writeHostileWorld(t, filepath.Join(dir, "overworld.pile"), good)
 			writeHostileWorld(t, filepath.Join(dir, "nether.pile"), good)
-			// Truncate one of them: a torn transfer of a world somebody sent.
+			// Truncate one of them, as a torn transfer would.
 			raw, err := os.ReadFile(filepath.Join(dir, which))
 			if err != nil {
 				t.Fatal(err)
@@ -214,10 +184,9 @@ func TestOpenRefusesAHostileDimensionAndNamesIt(t *testing.T) {
 	}
 }
 
-// TestOpenRefusesAnUnreadableDimensionFile: a file the process cannot read is
-// an error naming it, not an empty world. Serving an empty world here would
-// mean the first save wrote an empty file over content that was merely
-// unreadable.
+// TestOpenRefusesAnUnreadableDimensionFile: an unreadable file is an error
+// naming it. Opened as an empty world, it would be overwritten by the first
+// save.
 func TestOpenRefusesAnUnreadableDimensionFile(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root reads everything")
@@ -239,11 +208,10 @@ func TestOpenRefusesAnUnreadableDimensionFile(t *testing.T) {
 	}
 }
 
-// TestProviderAdaptsAColumnWithAForeignVerticalRange: a file may declare any
-// 16-aligned span its record layout can express, which need not be the span the
-// dimension has. dragonfly indexes its sub chunk array from the dimension's
-// range with no bounds check, so a column handed over unadapted panics the
-// server on the first block access.
+// TestProviderAdaptsAColumnWithAForeignVerticalRange: a file may declare a
+// vertical range other than its dimension's. dragonfly indexes sub chunks from
+// the dimension's range with no bounds check, so an unadapted column would
+// panic the server.
 func TestProviderAdaptsAColumnWithAForeignVerticalRange(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -269,15 +237,9 @@ func TestProviderAdaptsAColumnWithAForeignVerticalRange(t *testing.T) {
 	}
 }
 
-// TestProviderSurvivesAbsurdMetadataBlobs: settings are NBT written by whoever
-// made the file, and the provider decodes them into Go values it then hands to
-// a server.
-//
-// §7.1 fixes the tag of every settings key, so a wrongly typed one is an
-// invalid file the decoder already refuses. What it does not fix is the
-// values: a game mode id no build knows, a spawn at the far corner of the
-// world, a key from a later version. None of it may panic or stop the world
-// from being saved back.
+// TestProviderSurvivesAbsurdMetadataBlobs: §7.1 fixes the tag of every settings
+// key but not its value. An unknown game mode, an extreme spawn or a key from a
+// later version must not panic or stop the world from being saved.
 func TestProviderSurvivesAbsurdMetadataBlobs(t *testing.T) {
 	reg := testRegistry(t)
 	settings, err := format.MarshalNBT(map[string]any{
@@ -293,9 +255,7 @@ func TestProviderSurvivesAbsurdMetadataBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// User data is opaque, so the hostile version of it is simply a large one
-	// carrying bytes no decoder will look at: it must survive untouched, and
-	// it must not stop the world being written back.
+	// User data is opaque, so the hostile version is simply large.
 	userData := make([]byte, 1<<20)
 	for i := range userData {
 		userData[i] = byte(i)
@@ -322,16 +282,14 @@ func TestProviderSurvivesAbsurdMetadataBlobs(t *testing.T) {
 	if s.Spawn.X() != -1<<31 || s.Spawn.Z() != 1<<31-1 {
 		t.Fatalf("spawn came back as %v", s.Spawn)
 	}
-	// An unknown game mode or difficulty id keeps the default rather than
-	// producing a nil interface the server would dereference.
+	// Unknown ids keep the default; the server would dereference a nil
+	// interface.
 	if s.DefaultGameMode == nil || s.Difficulty == nil {
 		t.Fatalf("an out-of-range game mode or difficulty produced a nil value: %v, %v",
 			s.DefaultGameMode, s.Difficulty)
 	}
-	// It must save and reopen: absurd metadata must not become an unwritable
-	// world. SaveSettings is what makes the save a real one — a provider whose
-	// metadata nobody touched skips every clean dimension, so a bare Save here
-	// rewrote nothing and the reopen below was reading the fixture back.
+	// SaveSettings marks the metadata changed; without it Save would skip the
+	// clean dimension and prove nothing.
 	p.SaveSettings(s)
 	if err := p.Save(); err != nil {
 		t.Fatalf("save: %v", err)
@@ -344,8 +302,7 @@ func TestProviderSurvivesAbsurdMetadataBlobs(t *testing.T) {
 		t.Fatalf("the saved world does not reopen: %v", err)
 	}
 	defer q.Close()
-	// The key this build does not know must have survived, or an older server
-	// opening a newer world erases its settings.
+	// The spawn and the user data must come back as they were.
 	if got := q.Settings().Spawn; got != s.Spawn {
 		t.Fatalf("spawn changed across the round trip: %v, was %v", got, s.Spawn)
 	}
@@ -355,10 +312,9 @@ func TestProviderSurvivesAbsurdMetadataBlobs(t *testing.T) {
 }
 
 // TestIndexedProviderSurvivesTheFileChangingUnderneath: an append-mode provider
-// holds the dimension file open for its lifetime and reads records out of it on
-// demand. A file replaced or truncated by another process (or by the person who
-// sent it, over a network filesystem) must produce errors from the methods that
-// touch it, and no panic and no silent wrong answer.
+// reads records from its open file on demand. If another process rewrites or
+// truncates the file, those reads must return errors, not a panic or a wrong
+// answer.
 func TestIndexedProviderSurvivesTheFileChangingUnderneath(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -385,8 +341,8 @@ func TestIndexedProviderSurvivesTheFileChangingUnderneath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Rewrite the body under the open handle: same length, different bytes, so
-	// every offset the directory holds still lands inside the file.
+	// Same length, different bytes, so every directory offset still lands
+	// inside the file.
 	scrambled := make([]byte, len(raw))
 	copy(scrambled, raw)
 	for i := 64; i < len(scrambled)-64; i++ {
@@ -414,8 +370,7 @@ func TestIndexedProviderSurvivesTheFileChangingUnderneath(t *testing.T) {
 	if errs == 0 {
 		t.Fatal("every record still read cleanly after the file was rewritten: the per-record hash is not being checked")
 	}
-	// The iterator has to report it too, or a backup of this world would be
-	// short and nothing would say so.
+	// The iterator has to report it too, or a backup would be silently short.
 	for range q.Columns(world.Overworld) {
 	}
 	if err := q.IterError(); err == nil {
@@ -424,12 +379,8 @@ func TestIndexedProviderSurvivesTheFileChangingUnderneath(t *testing.T) {
 	t.Logf("%d records refused, %d still readable", errs, ok)
 }
 
-// TestRollbackFromAJunkSnapshotLeavesTheWorldIntact: `snapshots/` travels
-// inside a world directory somebody hands you, and Rollback is the
-// operator-facing recovery command. It used to delete the world's dimension
-// files, rename the snapshot's over them, and only then try to read the result:
-// a snapshot holding 22 bytes of text destroyed the world, permanently, and the
-// directory would not open again.
+// TestRollbackFromAJunkSnapshotLeavesTheWorldIntact: a snapshot that does not
+// load must fail the rollback before any of the world's files are replaced.
 func TestRollbackFromAJunkSnapshotLeavesTheWorldIntact(t *testing.T) {
 	reg := testRegistry(t)
 	for _, junk := range []struct {
@@ -476,7 +427,7 @@ func TestRollbackFromAJunkSnapshotLeavesTheWorldIntact(t *testing.T) {
 			}
 			_ = p.Close()
 
-			// And so must the directory.
+			// The world file must be unchanged.
 			got, err := os.ReadFile(filepath.Join(dir, "overworld.pile"))
 			if err != nil {
 				t.Fatalf("the world file is gone: %v", err)
@@ -489,7 +440,6 @@ func TestRollbackFromAJunkSnapshotLeavesTheWorldIntact(t *testing.T) {
 				t.Fatalf("the world no longer opens: %v", err)
 			}
 			_ = q.Close()
-			// No staging litter left behind.
 			for _, suffix := range []string{".rollback", ".rollbackold"} {
 				m, _ := filepath.Glob(filepath.Join(dir, "*"+suffix))
 				if len(m) != 0 {
@@ -500,9 +450,8 @@ func TestRollbackFromAJunkSnapshotLeavesTheWorldIntact(t *testing.T) {
 	}
 }
 
-// TestRollbackSkipsANonRegularSnapshotEntry: copyFile opens the source, and
-// os.Open on a FIFO blocks until somebody writes to it. A snapshot directory is
-// not necessarily something this process produced.
+// TestRollbackSkipsANonRegularSnapshotEntry: os.Open on a FIFO blocks until
+// somebody writes to it, so a rollback must skip one.
 func TestRollbackSkipsANonRegularSnapshotEntry(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no mkfifo")
@@ -536,9 +485,8 @@ func TestRollbackSkipsANonRegularSnapshotEntry(t *testing.T) {
 	_ = p.Close()
 }
 
-// TestSnapshotsIgnoresJunkEntries: the snapshots directory is listed, not
-// trusted. Files, dangling symlinks and unreadable directories must not turn a
-// listing into an error or a panic.
+// TestSnapshotsIgnoresJunkEntries: files, dangling symlinks and unreadable
+// directories in snapshots/ must not turn a listing into an error or a panic.
 func TestSnapshotsIgnoresJunkEntries(t *testing.T) {
 	dir := t.TempDir()
 	p, err := Open(dir)
@@ -563,10 +511,9 @@ func TestSnapshotsIgnoresJunkEntries(t *testing.T) {
 	}
 }
 
-// TestColumnCacheIsBoundedByWeight: the decoded-column cache used to be bounded
-// by entry count alone, on the reasoning that columns are all of a size. One
-// legal column may carry 1,048,576 entities, so CacheColumns(n) over a hostile
-// world pinned whatever n of those weighed.
+// TestColumnCacheIsBoundedByWeight: one valid column may carry 1,048,576
+// entities, so the decoded-column cache is bounded by weight as well as by
+// count.
 func TestColumnCacheIsBoundedByWeight(t *testing.T) {
 	reg := testRegistry(t)
 	c := newColumnCache(64)
@@ -583,12 +530,12 @@ func TestColumnCacheIsBoundedByWeight(t *testing.T) {
 	if c.Len() >= 64 {
 		t.Fatalf("all %d oversized entries were kept; the weight budget is not binding", c.Len())
 	}
-	// The bound is the constant, not whatever the constant happens to be: a
-	// budget asserted against itself catches nothing.
+	// Pin the constant, because a budget compared only with itself catches
+	// nothing.
 	if columnCacheBytes != 256<<20 {
 		t.Fatalf("columnCacheBytes is %d, this test was written for %d", columnCacheBytes, 256<<20)
 	}
-	// And an ordinary working set is untouched by it.
+	// An ordinary working set is not affected.
 	d := newColumnCache(64)
 	light := &chunk.Column{Chunk: chunk.New(reg, cube.Range{0, 15})}
 	for i := range int32(64) {
@@ -599,11 +546,9 @@ func TestColumnCacheIsBoundedByWeight(t *testing.T) {
 	}
 }
 
-// TestExtractStructureRefusesAnUnrepresentableRegion: the region size was
-// int32(hi - lo + 1), computed in int and truncated, so a span of 2^32+1 became
-// a size of 1 and the chunk loop that follows then walked the real span —
-// 268,435,457 positions on one axis. `pile extract --min 0,0,0 --max
-// 4294967296,0,0` never returned.
+// TestExtractStructureRefusesAnUnrepresentableRegion: a region whose size does
+// not fit an int32 is refused. Narrowed, a span of 2^32+1 would pass as size 1
+// while the chunk loop walked all of it.
 func TestExtractStructureRefusesAnUnrepresentableRegion(t *testing.T) {
 	reg := testRegistry(t)
 	p := NewMemory(Registry(reg))
@@ -646,10 +591,8 @@ func TestExtractStructureRefusesAnUnrepresentableRegion(t *testing.T) {
 }
 
 // TestConcurrentAccessToAHostileWorld drives LoadColumn, StoreColumn, Columns,
-// ChunkUserData and Save at once over a world whose content is absurd, in both
-// modes. The point is not throughput: it is that the cache-publish rechecks and
-// the sidecar carry-over are exercised against columns that are large and
-// numerous rather than against the tidy ones every other test uses.
+// ChunkUserData and Save at once in both modes. Its large, numerous columns
+// exercise the cache-publish rechecks and the sidecar carry-over.
 func TestConcurrentAccessToAHostileWorld(t *testing.T) {
 	reg := testRegistry(t)
 	for _, mode := range []struct {
@@ -665,8 +608,8 @@ func TestConcurrentAccessToAHostileWorld(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Seed with columns carrying enough per-chunk content that the
-			// caches have something worth holding.
+			// Enough per-chunk content that the caches have something worth
+			// holding.
 			seed := func(x int32) *chunk.Column {
 				col := &chunk.Column{Chunk: chunk.New(reg, cube.Range{-64, 319})}
 				col.Entities = make([]chunk.Entity, 64)
@@ -750,23 +693,9 @@ func TestConcurrentAccessToAHostileWorld(t *testing.T) {
 	}
 }
 
-// TestLongNBTStringsRoundTrip pins the largest string a world can actually
-// carry through a save and a reload.
-//
-// It is 32,767 bytes, and the reason is a defect rather than a rule: §8 puts
-// maxStringLen at 65,535 and format.MarshalNBT accepts up to that, but the
-// Bedrock NBT encoding under it writes a string's length as a signed 16-bit
-// value, so at 32,768 the length wraps negative and format.UnmarshalNBT refuses
-// the blob the marshaller just produced.
-//
-// The block entity is the case that loses data: settings are re-decoded by the
-// writer's own §7.1 schema check, so that fails at Close, while a block
-// entity's NBT goes to the wire straight from the marshaller — StoreColumn and
-// Close both report success and the world never opens again.
-//
-// This test holds the boundary that works. The half above it is recorded in
-// The fix belongs in
-// format/nbt.go's marshaller, which must refuse what its own reader will.
+// TestLongNBTStringsRoundTrip: an NBT string at the format's limit of 32,767
+// bytes (§1) survives a save and a reload, in the settings and in a block
+// entity.
 func TestLongNBTStringsRoundTrip(t *testing.T) {
 	reg := testRegistry(t)
 	long := strings.Repeat("m", 1<<15-1)
@@ -801,10 +730,8 @@ func TestLongNBTStringsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestIteratorsHandOutCopies: every column crossing the provider boundary is
-// copied, in both directions. dragonfly mutates the columns it is given, and a
-// yielded column that aliased the provider's own state would let a consumer —
-// a converter, a renderer, a backup — edit the world it is reading.
+// TestIteratorsHandOutCopies: every column the provider hands out is a copy, so
+// a consumer that mutates one cannot edit the world it is reading.
 func TestIteratorsHandOutCopies(t *testing.T) {
 	reg := testRegistry(t)
 	stone := reg.BlockRuntimeID(nil) + 1
@@ -814,8 +741,8 @@ func TestIteratorsHandOutCopies(t *testing.T) {
 	}{
 		{"solid", nil},
 		{"append", []Option{AppendMode()}},
-		// The cached path is a different one: it hands out a copy of what the
-		// cache owns rather than the decode's own result.
+		// The cached path copies what the cache owns, not the decode's own
+		// result.
 		{"append cached", []Option{AppendMode(), CacheColumns(8)}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {

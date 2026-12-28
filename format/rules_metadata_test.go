@@ -34,9 +34,8 @@ func TestSettingsExtraKeysPreserved(t *testing.T) {
 	_ = world.Overworld
 }
 
-// TestRejectsMetaSchemaViolations: §7 fixes the tag of every field it names,
-// and a dynamically typed decoder cannot tell afterwards which tag a value came
-// from, so the blobs have to be right on the way in.
+// TestRejectsMetaSchemaViolations: §7 fixes the tag of every field it names, and a
+// dynamically typed decoder cannot check the tag afterwards.
 func TestRejectsMetaSchemaViolations(t *testing.T) {
 	reg := testRegistry(t)
 	write := func(d *WorldData) error {
@@ -56,9 +55,8 @@ func TestRejectsMetaSchemaViolations(t *testing.T) {
 	}
 }
 
-// TestMetadataFieldsAreOptional: §7 makes presence a convention and spelling a
-// rule. A writer that demanded a field made the two halves contradict each
-// other, and rejected a compound the specification calls valid.
+// TestMetadataFieldsAreOptional: §7 makes presence a convention and only spelling a
+// rule, so the writer must not demand a field.
 func TestMetadataFieldsAreOptional(t *testing.T) {
 	reg := testRegistry(t)
 	empty := []byte{0x0a, 0, 0, 0x00} // an empty canonical compound
@@ -76,31 +74,25 @@ func TestMetadataFieldsAreOptional(t *testing.T) {
 		}
 	}
 
-	// Spelling is still a rule: a present field with the wrong tag is invalid.
-	// TestRejectsMetaSchemaViolations covers that for the blobs that remain.
+	// Spelling is still a rule; see TestRejectsMetaSchemaViolations.
 }
 
-// TestReaderEnforcesMetadataSchemas: the schema was checked when a file was
-// written and not when one was read, so the two halves of this package
-// disagreed about what a valid file is.
+// TestReaderEnforcesMetadataSchemas: the schema is enforced on read as well as write.
 func TestReaderEnforcesMetadataSchemas(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
 
-	// Splice a mis-tagged settings blob into the meta block by rewriting the
-	// whole body: the blob lengths change, so patching in place will not do.
+	// Splice a mis-tagged settings blob in by rewriting the whole body, as its length changes.
 	d, err := ReadWorld(file, reg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// time is a long (§7.1). An int is a second encoding of the same setting,
-	// and no decoder into a dynamically typed map can tell afterwards.
+	// time is a long (§7.1); an int is a second encoding of it.
 	bad, err := marshalNBT(map[string]any{"time": int32(6000)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The writer refuses it, which is why the file has to be assembled by
-	// hand to test the reader at all.
+	// The writer refuses it, so the reader's input is assembled by hand.
 	d.Settings = bad
 	var buf bytes.Buffer
 	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionNone}); err == nil {
@@ -125,8 +117,7 @@ func TestStatsPreservesUnknownKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = m
-	// Assemble a body whose stats compound carries a key this version has
-	// never heard of.
+	// Assemble a body whose stats compound carries an unknown key.
 	stats, err := marshalNBT(map[string]any{
 		"biomes": int64(1), "blockStates": int64(1), "chunks": int64(1),
 		"filledSections": int64(1), "future": int32(7), "uniqueBlobs": int64(1),
@@ -212,9 +203,8 @@ func TestStatsMissingKeyAccepted(t *testing.T) {
 	}
 }
 
-// TestRejectsStatsSchemaViolations: §4.2 fixes the tag of every counter, on
-// the same split §7 uses. A counter absent is valid; one carried as an int is
-// a second encoding of the same number.
+// TestRejectsStatsSchemaViolations: §4.2 fixes the tag of every counter. An absent
+// counter is valid; an int one is a second encoding.
 func TestRejectsStatsSchemaViolations(t *testing.T) {
 	ok, err := marshalNBT(map[string]any{"chunks": int64(1), "biomes": int64(2)})
 	if err != nil {

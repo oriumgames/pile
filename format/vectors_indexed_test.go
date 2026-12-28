@@ -1,38 +1,12 @@
 package format
 
-// The positive indexed-mode conformance vector.
+// The positive indexed-mode conformance vector. §5 makes indexed bytes
+// history-dependent, so they are never compared: the vector is a checked-in file
+// plus order-free claims about content and shape that any reader must reach (a
+// dictionary frame, several palette segments, dead frames).
 //
-// format/vectors.md records that indexed mode had negative vectors and torn
-// write coverage only, on the grounds that a byte-pinned positive vector
-// "would assert facts about the order this implementation happens to append in
-// rather than about the format". That reasoning is sound and it is kept: this
-// file's bytes are never compared against anything, and no test here regenerates
-// it. What it does instead is make the weaker claim that is still worth making.
-//
-// A conformance vector is a file plus a statement of what a conforming reader
-// must conclude from it. For every other vector the statement includes "and the
-// writer produces exactly these bytes"; for an indexed file it cannot, because
-// §5 makes the bytes history-dependent. Dropping that one clause leaves a claim
-// that is still a real arbiter for a second implementation's *reader*: here is
-// an indexed file this implementation wrote, with a history it did not choose,
-// and here is what it means. A reader that disagrees is wrong about the format,
-// not merely about an append order.
-//
-// The claims below are therefore all order-free. Each is a fact about the
-// content the file holds or about the shape a reader must handle to reach it —
-// a dictionary frame it must load before any record decodes, more than one
-// block palette segment it must concatenate, dead frames it must not reach by
-// scanning. None of them names an offset, a length, a frame's position in the
-// file, or the order records were stored in. If a future writer appends in a
-// different order, or batches segments differently, or trains a different
-// dictionary, this file keeps passing, because none of that is being claimed.
-//
-// The artefact is written once and checked in. There is deliberately no
-// regeneration path in the ordinary run: regenerating it would move bytes that
-// nothing asserts, which is a change with no meaning, and the -mkindexedvector
-// flag exists only so that a v3 can produce a v3 file. It is not the freeze
-// lock's `-update` and does not lift it: no byte comparison anywhere depends on
-// this file, so nothing it writes could bless a wire format change.
+// Only -mkindexedvector regenerates it. That is not -update and is not gated by the
+// freeze lock, since nothing byte-compares the file.
 
 import (
 	"bytes"
@@ -47,35 +21,25 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// mkIndexedVector regenerates indexed_full.pile. See the file comment: this is
-// not -update and is not gated by the freeze lock, because the file it writes
-// is never byte-compared.
+// mkIndexedVector regenerates indexed_full.pile; see the file comment.
 var mkIndexedVector = flag.Bool("mkindexedvector", false,
 	"rewrite testdata/vectors/indexed_full.pile (for a format revision only)")
 
 const indexedFullVector = vectorDir + "/indexed_full.pile"
 
-// vecIndexedRange is one section at the bottom of the nether's vertical range.
-// Every column in the vector uses it, so a record costs one presence bit and
-// the file stays small enough to read.
+// vecIndexedRange is one section, to keep the file small.
 var vecIndexedRange = cube.Range{0, 15}
 
-// indexedFullFacts is what a conforming reader must conclude from
-// indexed_full.pile. Everything here is either content or a shape a reader has
-// to handle; nothing here is a byte offset or an append order.
+// indexedFullFacts is what a reader must conclude from indexed_full.pile: content
+// and shapes only, no offsets or append order.
 var indexedFullFacts = struct {
 	generation uint64
-	// content is format.ContentHash of the world the file recovers to,
-	// re-encoded as an uncompressed solid file. This is the load-bearing
-	// claim: two implementations that agree on it agree on what the file
-	// means, whatever their readers did to get there.
+	// content is ContentHash of the recovered world re-encoded uncompressed. It is the
+	// main claim.
 	content uint64
-	// positions is the exact set of columns the directory names, sorted. The
-	// order the reader hands them back in is not claimed; the set is.
+	// positions is the set of columns the directory names, sorted; order is not claimed.
 	positions [][2]int32
-	// probe is a block coordinate inside column (0,0) and the state a reader
-	// must find there, so an implementer has one concrete fact to check by
-	// hand before trusting a hash.
+	// probe is one block to check by hand before trusting a hash.
 	probeX, probeY, probeZ int
 	probeBlock             string
 }{
@@ -96,9 +60,8 @@ var indexedFullFacts = struct {
 // The check
 // ---------------------------------------------------------------------------
 
-// TestConformanceVectorIndexed verifies the positive indexed vector. It reads
-// the checked-in bytes through an in-memory indexedFile rather than from the
-// path, so the artefact cannot be modified by running the suite.
+// TestConformanceVectorIndexed reads the vector through an in-memory indexedFile, so
+// the suite cannot modify the artefact.
 func TestConformanceVectorIndexed(t *testing.T) {
 	reg := testRegistry(t)
 	file, err := os.ReadFile(indexedFullVector)
@@ -111,9 +74,7 @@ func TestConformanceVectorIndexed(t *testing.T) {
 	}
 	defer w.Close()
 
-	// The newest checkpoint is adoptable: unlike indexed_torn, nothing here
-	// forces §5.6 recovery, so a reader that fell back would be reporting an
-	// older generation's content and this must not be mistaken for success.
+	// The newest checkpoint must be adopted, not recovered around.
 	if w.Recovered() {
 		t.Error("the file opened by falling back to an older checkpoint; its newest one is intact")
 	}
@@ -121,8 +82,7 @@ func TestConformanceVectorIndexed(t *testing.T) {
 		t.Errorf("Generation = %d, want %d", got, indexedFullFacts.generation)
 	}
 
-	// The directory names exactly these columns. Compared as a set: which
-	// order Positions returns is not a claim this vector makes.
+	// Compared as a set.
 	got := slices.Clone(w.Positions())
 	slices.SortFunc(got, func(a, b [2]int32) int {
 		if a[0] != b[0] {
@@ -137,32 +97,23 @@ func TestConformanceVectorIndexed(t *testing.T) {
 		t.Errorf("ChunkCount = %d, want %d", n, len(indexedFullFacts.positions))
 	}
 
-	// A dictionary frame. The records were written against it and do not
-	// decode without it, so a reader that ignores the directory's dictionary
-	// reference reads nothing at all: this is the one §5 frame kind no other
+	// A dictionary frame must be loaded or no record decodes.
 	// vector reaches.
 	if !w.HasDict() {
 		t.Error("the vector carries a shared dictionary and the reader did not find one")
 	}
 
-	// More than one block palette segment. Segment frames are cumulative and a
-	// reader has to concatenate them in directory order; a file with one
-	// segment cannot tell a reader that got that wrong from one that got it
-	// right. The count itself is not claimed, only that it is plural.
+	// Palette segments are cumulative; more than one checks concatenation order.
 	if n := len(w.blockSegs); n < 2 {
 		t.Errorf("the vector holds %d block palette segment(s); it is built to hold more than one", n)
 	}
 
-	// Dead frames the directory does not name. A reader that located content
-	// by scanning frames rather than by reading the directory would find
-	// superseded records here and could not tell which one wins. The ratio is
-	// history, so only its sign is claimed.
+	// Dead frames: a reader must follow the directory, not scan frames.
 	if r := w.GarbageRatio(); r <= 0 {
 		t.Errorf("GarbageRatio = %v; the vector is built with superseded records in it", r)
 	}
 
-	// Every palette entry resolves, so a reader reporting unresolved states is
-	// failing to apply the §3.1 version overrides the segments carry.
+	// Failure means the §3.1 version overrides were not applied.
 	unresolved, err := w.UnresolvedStates()
 	if err != nil {
 		t.Fatalf("UnresolvedStates: %v", err)
@@ -171,9 +122,7 @@ func TestConformanceVectorIndexed(t *testing.T) {
 		t.Errorf("unresolved states in a vector whose palette is all vanilla: %v", unresolved)
 	}
 
-	// The meta frame. Indexed mode carries the §7 blobs in a frame rather than
-	// in the header's meta block, which is why ReadMeta on an indexed file
-	// tells a caller nothing about them.
+	// §7 blobs live in a meta frame here, so ReadMeta does not report them.
 	settings, userData := w.Meta()
 	wantSettings, wantUserData := vecIndexedMeta(t)
 	for _, c := range []struct {
@@ -210,9 +159,7 @@ func TestConformanceVectorIndexed(t *testing.T) {
 	}
 }
 
-// vecIndexedContentHash re-encodes everything an opened indexed world yields as
-// an uncompressed solid file and hashes it, which is how §5 files are given an
-// identity at all. It is vectorIndexedIdentity over an already-open handle.
+// vecIndexedContentHash hashes an open world's content as an uncompressed solid file.
 func vecIndexedContentHash(t *testing.T, w *IndexedWorld, reg world.BlockRegistry) uint64 {
 	t.Helper()
 	settings, userData := w.Meta()
@@ -253,13 +200,8 @@ func vecIndexedMeta(t *testing.T) (settings, userData []byte) {
 	return settings, []byte("indexed-world-user-data")
 }
 
-// vecIndexedColumn builds column i. Every column shares one pseudo-random
-// 16-cube of stone and dirt, with a bedrock stamp whose position depends on i,
-// so the record bodies are nearly identical: that is what gives dictionary
-// training something to find, and it is why the file is a few tens of
-// kilobytes rather than a megabyte. Three palette entries put the section blob
-// at width 1, so a body is a little over four kilobytes and twenty of them
-// clear the 64 KiB the trainer refuses to work below.
+// vecIndexedColumn builds column i. Near-identical bodies give dictionary training
+// material, and twenty clear the 64 KiB minimum the trainer needs.
 func vecIndexedColumn(t *testing.T, reg world.BlockRegistry, i int32, extra ...uint32) Column {
 	t.Helper()
 	ch := chunk.New(reg, vecIndexedRange)
@@ -278,8 +220,7 @@ func vecIndexedColumn(t *testing.T, reg world.BlockRegistry, i int32, extra ...u
 	return Column{X: i % 5, Z: i / 5, Col: &chunk.Column{Chunk: ch}}
 }
 
-// TestMakeIndexedVector writes indexed_full.pile. It does nothing without
-// -mkindexedvector; see the file comment for why this is not -update.
+// TestMakeIndexedVector writes indexed_full.pile only with -mkindexedvector.
 func TestMakeIndexedVector(t *testing.T) {
 	if !*mkIndexedVector {
 		t.Skip("pass -mkindexedvector to rewrite the indexed vector (format revisions only)")
@@ -305,8 +246,7 @@ func TestMakeIndexedVector(t *testing.T) {
 	if err := w.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	// Five of them rewritten, so the first generation's frames stop being
-	// reachable through the directory.
+	// Rewrite five, leaving dead frames.
 	still := rid(t, reg, block.Water{Depth: 8, Still: true})
 	for i := range int32(5) {
 		if err := w.Store(vecIndexedColumn(t, reg, i, still)); err != nil {
@@ -316,15 +256,11 @@ func TestMakeIndexedVector(t *testing.T) {
 	if err := w.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	// Compaction trains a shared dictionary over the live set and rewrites the
-	// file around it, folding every palette entry so far into one segment.
+	// Compaction trains a dictionary and folds the palettes into one segment.
 	if err := w.Compact(); err != nil {
 		t.Fatal(err)
 	}
-	// Two columns at fresh positions and one rewrite, carrying a block state
-	// the compacted segment does not hold, so the file ends with a *second*
-	// block palette segment and with a dead frame the newest directory does
-	// not name.
+	// New state after compaction gives a second block segment and a dead frame.
 	flowing := rid(t, reg, block.Water{Depth: 4, Still: false})
 	for _, i := range []int32{20, 21, 3} {
 		if err := w.Store(vecIndexedColumn(t, reg, i, still, flowing)); err != nil {
@@ -338,8 +274,7 @@ func TestMakeIndexedVector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Report what the checked-in facts have to say, so the constants above can
-	// be filled in from a run rather than guessed.
+	// Log the facts to fill in the constants above.
 	file, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

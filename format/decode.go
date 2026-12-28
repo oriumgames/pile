@@ -60,19 +60,16 @@ func parseFrame(file []byte) (header, []byte, error) {
 	if h.kind > KindStructure {
 		return h, nil, corruptf("file kind %d is not defined", h.kind)
 	}
-	// Zero is not a version: it is the value a palette entry's override uses to
-	// say "the palette's own version", and a field cannot mean both. A file
-	// declaring it leaves every state in the block palette with no version to
-	// be upgraded from.
+	// Zero means "the palette's own version" in an override (§3.1), so it
+	// cannot also be a version.
 	if h.blockVersion == 0 {
 		return h, nil, corruptf("blockVersion is zero, which means \"the palette's own version\" and is not a version")
 	}
 	if h.flags&^knownFlags != 0 {
 		return h, nil, ErrUnknownFlags
 	}
-	// The default-biome reference occupies the high bits only when its flag
-	// is set; requiring them to be zero otherwise keeps one encoding per
-	// header.
+	// One encoding per header: the reference bits are zero unless the flag is
+	// set (§2.3).
 	if h.flags&FlagDefaultBiome == 0 && h.flags>>defaultBiomeShift != 0 {
 		return h, nil, corruptf("default biome reference set without its flag")
 	}
@@ -87,8 +84,8 @@ func parseFrame(file []byte) (header, []byte, error) {
 	fr := &reader{b: ftr}
 	wantHash, _ := fr.u64()
 
-	// Solid files have no directory or checkpoint chain: those control words
-	// must be zero, so a file has exactly one valid encoding.
+	// A solid file does not use these control words, and §2.2 requires them to
+	// be zero so the file has one encoding.
 	for off, name := range map[int]string{8: "directory offset", 16: "directory length", 24: "generation", 32: "previous footer"} {
 		if v := binary.LittleEndian.Uint64(ftr[off : off+8]); v != 0 {
 			return h, nil, corruptf("solid footer %s must be zero, got %d", name, v)
@@ -102,21 +99,17 @@ func parseFrame(file []byte) (header, []byte, error) {
 	return h, stored, nil
 }
 
-// decompressBody returns the raw body bytes, decompressing when needed.
-//
-// A caller's explicit MaxDecodedBytes bounds the body too: it is live for the
-// whole decode, and inflating it first and applying the limit afterwards would
-// let a few kilobytes cost half a gigabyte under any limit.
+// decompressBody returns the raw body bytes, decompressing when needed. An
+// explicit MaxDecodedBytes bounds the body before it is inflated, because the
+// whole body stays live for the decode. Exceeding it returns ErrDecodeBudget.
 func decompressBody(h header, stored []byte, cfg readConfig) ([]byte, error) {
 	limit := int64(maxDecodedBody)
 	if cfg.explicit() {
 		limit = min(limit, cfg.decodedByteCeiling())
 	}
 	if h.flags&FlagUncompressed != 0 {
-		// The ceiling is a validity rule about the body, not a guard against
-		// decompression: an uncompressed body past it is just as invalid, and
-		// accepting one here would make the same content legal in one
-		// encoding and illegal in the other.
+		// The ceiling is a validity rule about the body, not only a guard
+		// against decompression, so it applies to an uncompressed body too.
 		if len(stored) > maxDecodedBody {
 			return nil, corruptf("body is %d bytes, limit %d", len(stored), maxDecodedBody)
 		}
@@ -126,14 +119,11 @@ func decompressBody(h header, stored []byte, cfg readConfig) ([]byte, error) {
 		return stored, nil
 	}
 	if limit < maxDecodedBody {
-		// A decoder of its own rather than a pooled one: pools are kept per
-		// ceiling for the life of the process, and this ceiling is whatever
-		// number a caller chose.
+		// Not a pooled decoder: pools live per ceiling for the life of the
+		// process, and a caller may choose any number.
 		//
-		// The decoder also refuses a frame whose window is past its ceiling,
-		// and a small body may legally declare a full-sized window. So the
-		// decoder never gets less than one window, and the length is checked
-		// again afterwards.
+		// A small body may legally declare a full-sized window, so the decoder
+		// gets at least one window and the length is checked again below.
 		dec := &decPool{maxMemory: uint64(max(limit, maxZstdWindow))}
 		body, err := dec.decodeAll(stored, nil)
 		if errors.Is(err, zstd.ErrDecoderSizeExceeded) || err == nil && int64(len(body)) > limit {
@@ -150,9 +140,9 @@ func decompressBody(h header, stored []byte, cfg readConfig) ([]byte, error) {
 	return body, nil
 }
 
-// readMetaBlobs reads the meta block from the start of the body. Blobs the
-// format designates as NBT are validated here: accepting a non-canonical one
-// would admit two encodings of the same metadata.
+// readMetaBlobs reads the meta block from the start of the body. It validates
+// the NBT blobs, since a non-canonical one is a second encoding of the same
+// metadata. User data is opaque.
 func readMetaBlobs(r *reader, flags uint32) (settings, userData, stats []byte, err error) {
 	nbtBlob := func(what string) ([]byte, error) {
 		b, err := r.blob()
@@ -181,25 +171,20 @@ func readMetaBlobs(r *reader, flags uint32) (settings, userData, stats []byte, e
 			return
 		}
 	}
-	// The §7 schema is a validity rule, not a writer convention, so the reader
-	// applies exactly what the writer refuses to produce. Without this a file
-	// whose settings spell time as an int is rejected by one half of this
-	// package and accepted by the other, and no decoder into a dynamically
-	// typed map can tell afterwards which tag the value came from.
+	// The §7 tags are a validity rule, so the reader enforces exactly what the
+	// writer does.
 	if err = checkSettingsBlob(settings); err != nil {
 		return
 	}
 	return
 }
 
-// ReadMeta parses header fields and metadata blobs from a complete file
-// without decoding any chunk data.
+// ReadMeta parses header fields and metadata blobs from a complete file without
+// decoding any chunk data.
 //
-// It accepts ReadOptions so that a caller can hand the same policy to every
-// reader, but it decodes no columns and no section storages, so a
-// MaxDecodedBytes ceiling cannot bind here. What ReadMeta can spend is
-// transient allocation inside the metadata blobs, which §8 bounds with the NBT
-// container ceiling instead.
+// It accepts ReadOptions so a caller can pass one policy to every reader, but
+// MaxDecodedBytes does not apply here: no columns or section storages are
+// decoded, and §8's own ceilings bound the body and its NBT.
 func ReadMeta(file []byte, opts ...ReadOption) (*Meta, error) {
 	_ = newReadConfig(opts)
 	h, stored, err := parseFrame(file)
@@ -224,9 +209,8 @@ func ReadMeta(file []byte, opts ...ReadOption) (*Meta, error) {
 
 // ReadWorld decodes a complete world file. The registry must be finalized;
 // palette entries that cannot be resolved against it decode as
-// minecraft:info_update. Records are parsed serially and applied in parallel.
-// A MaxDecodedBytes option bounds this one call: a solid file holds every
-// column at once by design, so the whole decode is what the ceiling covers.
+// minecraft:info_update. MaxDecodedBytes bounds this one call, which holds
+// every column at once.
 func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*WorldData, error) {
 	cfg := newReadConfig(opts)
 	h, stored, err := parseFrame(file)
@@ -273,8 +257,7 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 	}
 
 	// Absent biome sections take the file's default when it names one, and
-	// otherwise the same fallback an unresolved name gets. Naming a numeric id
-	// here instead would make the decode depend on the running game version.
+	// otherwise the fallback of an unresolved name (§4.7).
 	defaultBiome := fallbackBiomeID()
 	defaultUnknown := int32(-1)
 	defaultRef := uint32(0)
@@ -297,28 +280,21 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 	}
 	haveLight := h.flags&FlagStoreLight != 0
 
-	// Parse phase (serial): record boundaries are implicit, so records must
-	// be walked in order; parsing is cheap slicing. Capacity is bounded by
-	// what the input could actually contain (a record is >= 8 bytes).
-	// Capacity is a hint, not a promise: a recRaw is far larger than the
-	// smallest record that can produce one, so sizing it from the input lets a
-	// few kilobytes ask for gigabytes. Cap the hint and let append grow.
+	// Parse phase (serial): record boundaries are implicit, so records are
+	// walked in order. The capacity is only a hint and is capped: a recRaw is
+	// far larger than the smallest record, so sizing it from the count would
+	// let a few kilobytes ask for gigabytes.
 	raws := make([]recRaw, 0, min(chunkN, r.remaining()/8+1, maxPrealloc))
-	// Blob ids are assigned in first-use order (§3.4), which is visible on the
-	// wire: the first reference must be 0, and each later one must either
-	// repeat an id already seen or be exactly the next unseen id. A table
-	// numbered any other way is a second encoding of the same file.
+	// Blob ids are assigned in first-use order (§3.4): each reference repeats a
+	// seen id or is exactly the next unseen one.
 	used := make([]bool, len(blobs))
 	nextID := uint64(0)
 	src := tableBlobSource(blobs, used, &nextID)
 	var prevX, prevZ int64
 	var prevKey uint64
 	for range chunkN {
-		// Charged before the record is parsed, so a hostile file that declares
-		// a million eleven-byte records stops at the caller's ceiling rather
-		// than a million columns later. Every record costs one column whether
-		// or not it marks a section present, which is precisely the case §8's
-		// count ceiling was raised to bound.
+		// Charged before the record is parsed, so a hostile chunk count stops
+		// at the caller's ceiling. An empty record still costs a column.
 		if err := budget.chargeColumns(1); err != nil {
 			return nil, err
 		}
@@ -330,18 +306,15 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 		if err != nil {
 			return nil, err
 		}
-		// Accumulate in 64 bits and range-check: letting the sum wrap would
-		// let two different byte sequences denote the same chunk position.
+		// Range-check in 64 bits: a wrapping sum would let two byte sequences
+		// denote the same chunk position.
 		sx, sz := prevX+dx, prevZ+dz
 		if sx < math.MinInt32 || sx > math.MaxInt32 || sz < math.MinInt32 || sz > math.MaxInt32 {
 			return nil, corruptf("chunk position (%d,%d) out of int32 range", sx, sz)
 		}
 		x, z := int32(sx), int32(sz)
-		// Records are ordered by Morton key and positions are unique, so keys
-		// strictly ascend. Enforcing it rejects both duplicate chunks (which
-		// have no defined meaning: a reader would have to pick one) and
-		// reordered records (which would be a second encoding of the same
-		// world).
+		// Morton keys strictly ascend (§4), which rejects both duplicate chunks
+		// and reordered records.
 		if key := mortonKey(x, z); len(raws) > 0 && key <= prevKey {
 			return nil, corruptf("chunk (%d,%d) is out of order or duplicated", x, z)
 		} else {
@@ -368,15 +341,12 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 			}
 		}
 		if !any {
-			// The flag says the records carry light. If none does, the file is
-			// a second encoding of the same world with the flag clear, and
-			// ContentHash covers the whole body, so the difference is real.
+			// Setting the flag without any light is a second encoding of the
+			// same world with the flag clear (§2.3).
 			return nil, corruptf("StoreLight is set but no section carries light")
 		}
 	}
-	// A blob no record references is content the file carries and nothing
-	// reads: dead weight that two writers could differ on while encoding the
-	// same world.
+	// §3.4: a blob no record references is content nothing reads.
 	for i, u := range used {
 		if !u {
 			return nil, corruptf("blob %d is never referenced", i)
@@ -430,10 +400,9 @@ func tableBlobSource(blobs []decBlob, used []bool, nextID *uint64) blobSource {
 	}
 }
 
-// recRaw is a parsed chunk record before the (parallelisable) apply phase.
-// Byte slices alias the body buffer. Section data is stored compactly (one
-// entry per present section, in ascending section order) with the presence
-// bitsets retained, so hostile presence-free records cannot force large
+// recRaw is a parsed chunk record before the parallel apply phase. Byte slices
+// alias the body. Section data has one entry per present section, in ascending
+// order, so a hostile record with no sections present cannot force large
 // allocations.
 type recRaw struct {
 	x, z          int32
@@ -471,30 +440,25 @@ func parseRecordBody(r *reader, src blobSource, haveLight bool, x, z int32) (rec
 }
 
 // storageBudget bounds how many paletted storages one file decodes into, and
-// alongside it how many bytes of live decoded state the caller is willing to
-// pay for.
+// how many bytes of live decoded state the caller will pay for.
 //
-// The two are one type on purpose. They are charged at the same places and
-// differ only in who set them: limit is §8's, a validity rule, and exceeding it
-// makes the file invalid; byteLimit is the caller's, and exceeding it makes the
-// file merely bigger than this caller wants. Keeping them together is what
-// makes it impossible to add a charge site for one and forget the other.
+// Both are charged at the same places. limit is §8's validity rule, so
+// exceeding it makes the file corrupt. byteLimit is the caller's, and exceeding
+// it reports ErrDecodeBudget instead.
 type storageBudget struct {
 	limit, used int
 	// byteLimit is the caller's MaxDecodedBytes ceiling, already clamped to
-	// §8's. Zero means the ceiling was never resolved, which only happens on
-	// the budgets test helpers build by hand, and is treated as §8's own.
+	// §8's. Zero, which only hand-built budgets have, means §8's own.
 	byteLimit, byteUsed int64
 
-	// measured turns on the charges that follow what a decode really allocates
-	// rather than §8's flat model: section headers, index words, palettes,
-	// preserved-state sidecars, light and NBT. It is set only when the caller
-	// passed MaxDecodedBytes. Without an explicit limit the flat model decides
-	// alone, so the default accepts exactly the files it always did.
+	// measured turns on charges for what a decode really allocates: section
+	// headers, index words, palettes, sidecars, light and NBT. It is set only
+	// when the caller passed MaxDecodedBytes, so the default accepts files by
+	// the flat model alone.
 	measured bool
 	// unknownBlocks and unknownBiomes map palette references to unresolved
-	// states (-1 when resolved), so a section can be charged for the sidecar
-	// entries it will produce.
+	// states (-1 when resolved), so a section is charged for its sidecar
+	// entries.
 	unknownBlocks, unknownBiomes []int32
 }
 
@@ -541,9 +505,8 @@ func paletteCost(r *reader) int64 {
 	return int64(n) * paletteEntryBytes
 }
 
-// chargeBlob charges for the storage a section blob becomes. Every reference to
-// a blob builds a storage of its own, so a blob shared by a thousand sections
-// is charged a thousand times.
+// chargeBlob charges for the storage a section blob becomes. Every reference
+// builds its own storage, so a shared blob is charged once per reference.
 func (b *storageBudget) chargeBlob(blob decBlob, unknown []int32) error {
 	if b == nil || !b.measured {
 		return nil
@@ -614,15 +577,8 @@ func (b *storageBudget) charge(n int) error {
 }
 
 // chargeEntries charges n entries of a per-chunk collection: block entities,
-// entities or scheduled ticks.
-//
-// §8 bounds each of these at maxPerChunk *per chunk* and the column ceiling
-// multiplies them rather than bounding them, so before this existed the
-// caller's ceiling bounded nothing about them at all: a 4,764-byte file
-// holding two columns of a million entities each was charged 2,048 bytes
-// against a 64 KiB ceiling and retained 774 MB -- eleven thousand times the
-// number the caller asked for. No setting refused it; the only ceiling that
-// did was one below 4 KiB, which is a three-column world.
+// entities or scheduled ticks. §8 bounds these per chunk only, so without this
+// charge the caller's ceiling would not bound them per file.
 func (b *storageBudget) chargeEntries(n int) error {
 	if b == nil {
 		return nil
@@ -666,10 +622,8 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 	if rr.sectionN == 0 {
 		return rr, corruptf("chunk (%d,%d) has no sections", x, z)
 	}
-	// The span has to describe addressable blocks. sectionN alone does not
-	// bound it: a one-section chunk based far outside the int16 block Y domain
-	// is small and still unrepresentable, and its section index would be
-	// silently narrowed everywhere it is used.
+	// sectionN alone does not bound the span: a small chunk based far outside
+	// the int16 block Y domain would have its section index silently narrowed.
 	if rr.minSection < minSectionIdx || rr.minSection > maxSectionIdx ||
 		rr.minSection+int64(rr.sectionN) > maxSectionIdx+1 {
 		return rr, corruptf("chunk (%d,%d) spans sections %d..%d, outside the addressable range %d..%d",
@@ -700,9 +654,8 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 			// absent section.
 			return rr, corruptf("section %d is present but declares no layers", i)
 		}
-		// Every stored layer becomes a live paletted storage, and one blob
-		// reference is a single byte. Bounding the input does not bound the
-		// result, so the storages a file decodes into are budgeted directly.
+		// A blob reference is one byte and becomes a live storage, so bounding
+		// the input does not bound the result.
 		if err := budget.charge(layerN); err != nil {
 			return rr, err
 		}
@@ -781,8 +734,7 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 	if err != nil {
 		return rr, err
 	}
-	// Charged on the declared count, before any of it is read, so a count the
-	// caller cannot afford costs nothing rather than the whole collection.
+	// Charged on the declared count, before any entry is read.
 	if err := budget.chargeEntries(beN); err != nil {
 		return rr, err
 	}
@@ -879,11 +831,8 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 		if rr.presence[i/8]&(1<<(i%8)) == 0 {
 			continue
 		}
-		// A section is present when it has content and absent when every layer
-		// is uniform air, so a present section that is all air is a second
-		// encoding of an absent one. The last layer carries the same rule for
-		// the same reason: a layer past the last stored one already reads as
-		// air, so a trailing all-air layer says nothing.
+		// An all-air section must be absent, and trailing all-air layers must
+		// be dropped (§4.3).
 		layers := rr.layers[blockCur]
 		if err := checkSectionCanonical(layers, rids, unknown, air, int32(rr.minSection)+int32(i)); err != nil {
 			return Column{}, err
@@ -917,10 +866,8 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 	for i := range rr.sectionN {
 		if rr.bioPresence[i/8]&(1<<(i%8)) == 0 {
 			fillBiome(ch, i, defaultBiome)
-			// An elided section is uniformly the default biome, and the
-			// default can itself be a name no registry resolves. Without a
-			// sidecar entry the name survives in the file but not through a
-			// read and rewrite, which would quietly rename it to the fallback.
+			// The default biome can itself be unresolved. Without a sidecar
+			// entry a read and rewrite would rename it to the fallback (§4.7).
 			if defaultUnknown >= 0 {
 				col.UnknownBiomes = append(col.UnknownBiomes, UnknownBlock{
 					Section: int32(rr.minSection) + int32(i), Index: WholeStorage,
@@ -930,13 +877,8 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 			continue
 		}
 		blob := rr.biomes[bioCur]
-		// §4.7: when the file names a default biome, a section uniformly that
-		// biome is required to be absent, and storing it anyway is a second
-		// encoding of the same chunk. Every part of that is visible here -- the
-		// flag is set, the reference is known, and the blob's own width says it
-		// is uniform -- so it is a reader's rule, not a writer's convention.
-		// Width alone settles uniformity only because §3.3 forbids a palette
-		// entry no index names; without that a padded palette would hide it.
+		// §4.7: a section uniformly the default biome must be absent. The width
+		// alone settles uniformity because §3.3 forbids unused palette entries.
 		if haveDefault && blob.width == widthUniform && blob.refs[0] == defaultRef {
 			return Column{}, corruptf("section %d stores biomes uniformly the file's default, which must be omitted",
 				int32(rr.minSection)+int32(i))
@@ -969,11 +911,9 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 	}
 
 	col.Col = &chunk.Column{Chunk: ch}
-	// Every position a record names has to lie inside the span the record
-	// declares. The span itself is validated, its contents were not, and a
-	// block entity's Y is an unbounded svarint: dragonfly indexes its
-	// sub chunk array with int16(y) and no bounds check, so an out-of-range
-	// value panics the server at world load rather than failing the decode.
+	// §4: every position lies inside the record's span. Dragonfly indexes its
+	// sub chunks with int16(y) and no bounds check, so an out-of-range Y would
+	// panic the server.
 	loY, hiY := rr.minSection*16, (rr.minSection+int64(rr.sectionN))*16-1
 	var prevBE *beKey
 	for _, be := range rr.bes {
@@ -981,13 +921,8 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 			return Column{}, corruptf("block entity at Y %d is outside the chunk's span %d..%d", be.y, loY, hiY)
 		}
 		k := beKey{packedXZ: be.packedXZ, y: be.y}
-		// The order is on the wire, so a reader can check it, and a file whose
-		// collections are reordered is a second encoding of the same chunk.
-		// The ascent is strict, which is also how §4.8's uniqueness rule is
-		// enforced: at most one block entity per position, because a sequence
-		// whose consecutive keys all ascend has no repeat in it anywhere. A
-		// separate seen-set held that rule for a while and could not fail,
-		// since every input it would have caught descends first.
+		// §4.8 fixes the order. The ascent is strict, so it also enforces at
+		// most one block entity per position.
 		if prevBE != nil && !beAscends(*prevBE, k) {
 			return Column{}, corruptf("block entities are out of order or repeat a position in chunk (%d,%d)", x, z)
 		}
@@ -1008,13 +943,10 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 		}
 		id, ok := data["UniqueID"].(int64)
 		if !ok {
-			// A conforming writer always stores UniqueID as a long, so this
-			// is only reachable for foreign input. Zero is a legal value and
-			// is kept verbatim: rewriting it would make encode, decode and
-			// encode again produce different bytes. Only a missing or
-			// wrongly typed field is replaced, with a value derived from the
-			// chunk position and index so the same record always yields the
-			// same ID.
+			// Conforming writers always store UniqueID as a long, and zero is
+			// legal and kept (§4.5). A missing or wrongly typed one gets an id
+			// derived from the position and index, so the same record always
+			// yields the same id.
 			id = syntheticEntityID(x, z, i)
 			data["UniqueID"] = id
 		}
@@ -1030,10 +962,7 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 			return Column{}, corruptf("scheduled update at Y %d is outside the chunk's span %d..%d", t.y, loY, hiY)
 		}
 		k := tickKey{packedXZ: t.packedXZ, y: t.y, at: t.at, ref: t.ref}
-		// The tick order runs over the whole key, so its strict ascent carries
-		// uniqueness too: two updates identical in position, firing tick and
-		// block reference are indistinguishable, and the sequence they would
-		// have to appear in is not ascending.
+		// Strict ascent over the whole key also enforces uniqueness.
 		if prevTick != nil && !tickAscends(*prevTick, k) {
 			return Column{}, corruptf("scheduled updates are out of order or repeat a key in chunk (%d,%d)", x, z)
 		}
@@ -1077,12 +1006,8 @@ func decodeRecordBody(r *reader, reg world.BlockRegistry, rids, biomeIDs []uint3
 // blobIndices decodes a blob's 4096 local indices into out, validating them
 // against the local palette size.
 func blobIndices(blob decBlob, paletteLen int, out *[4096]uint16) error {
-	// Compared as an int, not through a uint16: the palette count a blob may
-	// declare reaches 65,536, which narrows to zero and would then reject
-	// every index in the blob that declared it. Nothing reaches that today,
-	// because §3.3 requires every declared entry to be named by one of 4096
-	// indices and so refuses any palette larger than 4096 first. The bound is
-	// written not to depend on that argument holding somewhere else.
+	// Compare as int: §3.3 allows a palette count of 65536, which would narrow
+	// to zero in a uint16.
 	n := paletteLen
 	switch blob.width {
 	case widthU8:
@@ -1105,10 +1030,9 @@ func blobIndices(blob decBlob, paletteLen int, out *[4096]uint16) error {
 	return nil
 }
 
-// applyBlockBlob constructs a storage from a decoded section blob and places
-// it into a sub chunk layer directly (unsafe fast path). When unknown is
-// non-nil, positions referencing unresolved palette entries are reported so
-// callers can preserve the original states.
+// applyBlockBlob builds a storage from a section blob and places it into a sub
+// chunk layer. When unknown is non-nil, positions referencing unresolved
+// palette entries are reported so callers can preserve the original states.
 func applyBlockBlob(sub *chunk.SubChunk, layer uint8, blob decBlob, rids []uint32, air uint32, unknown []int32, report func(idx uint16, state uint32)) error {
 	local := make([]uint32, len(blob.refs))
 	localUnk := make([]int32, len(blob.refs))
@@ -1125,15 +1049,14 @@ func applyBlockBlob(sub *chunk.SubChunk, layer uint8, blob decBlob, rids []uint3
 		}
 	}
 	if blob.width == widthUniform {
-		// Record the preserved state before any air elision: with a registry
-		// that resolves neither the state nor the placeholder block, the
-		// entry would otherwise be dropped and the state lost on re-encode.
+		// Report before the air check below: the placeholder may itself be air,
+		// and the preserved state would be lost on re-encode.
 		if anyUnk && report != nil && localUnk[0] >= 0 {
 			report(WholeStorage, uint32(localUnk[0]))
 		}
 		if local[0] == air && !anyUnk {
-			// A uniform-air layer stays unrepresented, keeping the sub chunk
-			// empty (the encoder never writes one; this is defensive).
+			// Leave a uniform-air layer unrepresented; subSetLayer pads it when
+			// a higher layer follows.
 			return nil
 		}
 		subSetLayer(sub, int(layer), makeStorage(local, nil))
@@ -1154,8 +1077,8 @@ func applyBlockBlob(sub *chunk.SubChunk, layer uint8, blob decBlob, rids []uint3
 	return nil
 }
 
-// applyBiomeBlob constructs a biome storage from a decoded blob and installs
-// it into one section of a chunk directly (unsafe fast path).
+// applyBiomeBlob builds a biome storage from a decoded blob and installs it
+// into one section of a chunk.
 func applyBiomeBlob(ch *chunk.Chunk, secIdx int, blob decBlob, biomeIDs []uint32) error {
 	local := make([]uint32, len(blob.refs))
 	for i, ref := range blob.refs {
@@ -1190,15 +1113,11 @@ type tickKey struct {
 }
 
 // checkSectionCanonical rejects a present section whose last stored layer is
-// air: a layer past the last one already reads as air, so a trailing all-air
-// layer says nothing, and a section whose layers are all air is an absent
-// section written the long way. A layer holding a preserved unresolved state
-// is never "nothing", whatever its placeholder happens to resolve to.
+// all air (§4.3). A layer holding a preserved unresolved state is not air,
+// whatever its placeholder resolves to.
 func checkSectionCanonical(layers []decBlob, rids []uint32, unknown []int32, air uint32, sec int32) error {
-	// One test covers both rules. A section whose layers are all air has an
-	// all-air last layer, so rejecting a trailing one rejects it too; a
-	// separate all-air check would have no input that reaches it, which is
-	// exactly the kind of unenforceable check this table exists to catch.
+	// This also covers a section whose layers are all air, since its last layer
+	// is.
 	if uniformAirBlob(layers[len(layers)-1], rids, unknown, air) {
 		return corruptf("section %d ends in an all-air layer, so it is either absent or shorter", sec)
 	}
@@ -1214,8 +1133,7 @@ func uniformAirBlob(b decBlob, rids []uint32, unknown []int32, air uint32) bool 
 	if int(ref) >= len(rids) || rids[ref] != air {
 		return false
 	}
-	// A preserved state stands in the palette as the placeholder, which may
-	// itself be air; it is content regardless.
+	// A preserved state is content even when its placeholder is air.
 	return unknown == nil || unknown[ref] < 0
 }
 

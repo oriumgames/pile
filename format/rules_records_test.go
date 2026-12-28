@@ -24,9 +24,8 @@ func TestRejectsUnalignedRange(t *testing.T) {
 	}
 }
 
-// TestRejectsDuplicateChunks: two columns at one position have equal Morton
-// keys, so nothing but the caller's slice order would decide which record
-// comes first, and a reader has no defined way to choose between them.
+// TestRejectsDuplicateChunks: two columns at one position have equal Morton keys, so
+// only slice order would decide which record comes first.
 func TestRejectsDuplicateChunks(t *testing.T) {
 	reg := testRegistry(t)
 	d := testWorld(t, reg)
@@ -37,12 +36,10 @@ func TestRejectsDuplicateChunks(t *testing.T) {
 	}
 }
 
-// TestReaderRejectsUnorderedRecords is the reader half of chunk uniqueness:
-// the writer half stays green if the reader stops checking.
+// TestReaderRejectsUnorderedRecords is the reader half of chunk uniqueness.
 func TestReaderRejectsUnorderedRecords(t *testing.T) {
 	reg := testRegistry(t)
-	// Two records at the same position, assembled directly so the writer's own
-	// refusal is not what decides the outcome.
+	// Assembled directly so the writer's refusal does not decide the outcome.
 	rec := recordBody(recordFields{})
 	body := &writer{}
 	body.blob(nil)
@@ -63,9 +60,8 @@ func TestReaderRejectsUnorderedRecords(t *testing.T) {
 	}
 }
 
-// TestEmptyChunkKeepsFullSpan: the section span is the chunk's whole vertical
-// range, never trimmed. Trimming would give one chunk several encodings and
-// leave the content outside the span undefined.
+// TestEmptyChunkKeepsFullSpan: the section span is the whole vertical range, never
+// trimmed, or one chunk would have several encodings.
 func TestEmptyChunkKeepsFullSpan(t *testing.T) {
 	reg := testRegistry(t)
 	r := cube.Range{-64, 319}
@@ -84,9 +80,8 @@ func TestEmptyChunkKeepsFullSpan(t *testing.T) {
 	}
 }
 
-// TestRejectsUnrepresentableRange: block Y is an int16 throughout dragonfly's
-// chunk API, so an aligned but astronomically high range is not representable.
-// Accepting one narrows the section index into a completely different range.
+// TestRejectsUnrepresentableRange: block Y is an int16 in dragonfly's chunk API, so
+// accepting a higher range would narrow the section index into another range.
 func TestRejectsUnrepresentableRange(t *testing.T) {
 	reg := testRegistry(t)
 	ch := chunk.New(reg, cube.Range{-64, 319})
@@ -94,20 +89,15 @@ func TestRejectsUnrepresentableRange(t *testing.T) {
 	if err := validateColumn(d.Columns[0]); err != nil {
 		t.Fatalf("an ordinary range was rejected: %v", err)
 	}
-	// cube.Range is a pair of ints, so it can hold more than the chunk API can
-	// address: this one is aligned and a single section high, but its block Y
-	// is past int16.
+	// cube.Range holds ints: this one is aligned and one section high but past int16.
 	high := Column{X: 0, Z: 0, Col: &chunk.Column{Chunk: chunk.New(reg, cube.Range{32768, 32783})}}
 	if err := validateColumn(high); err == nil {
 		t.Fatal("a range outside the int16 block Y domain was accepted")
 	}
 }
 
-// TestRejectsUnaddressableLayerCount: dragonfly grows a sub chunk's storage
-// slice with `for uint8(len(storages)) <= layer`, so a 256th layer makes that
-// comparison wrap and append without end. A file claiming one would hang the
-// server that read it, which makes this a rule about what a decoder accepts
-// rather than a detail of what a writer happens to produce.
+// TestRejectsUnaddressableLayerCount: dragonfly loops `for uint8(len(storages)) <=
+// layer`, so a 256th layer wraps and appends without end, hanging the server.
 func TestRejectsUnaddressableLayerCount(t *testing.T) {
 	if maxLayers != 255 {
 		t.Fatalf("maxLayers = %d: a layer count dragonfly cannot address is reachable", maxLayers)
@@ -116,11 +106,7 @@ func TestRejectsUnaddressableLayerCount(t *testing.T) {
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
 	body := file[headerSize : len(file)-footerSize]
 
-	// Find a record's layer count and claim one layer past the limit.
-	// layerN is a uvarint immediately after the block presence bitset, and
-	// every fixture record stores exactly one layer, so the first 0x01 after
-	// the palettes is it. Rather than hunt for the offset, assert the reader's
-	// bound directly: it is what stands between a hostile file and the hang.
+	// Rather than find a record's layer count offset, drive the reader's bound directly.
 	if _, err := (&reader{b: []byte{0x80, 0x02}}).count(maxLayers, "layer"); err == nil {
 		t.Fatal("a layer count of 256 was accepted")
 	}
@@ -129,15 +115,11 @@ func TestRejectsUnaddressableLayerCount(t *testing.T) {
 	}
 }
 
-// TestRejectsUnaddressableSectionSpan: sectionN bounds how tall a chunk is,
-// not where it sits. A one-section chunk based far outside the int16 block Y
-// domain is small and still describes blocks nothing can address, and its
-// section index would be narrowed silently everywhere it is used. The writer
-// already refuses such a range; the reader has to as well, or the two disagree
-// on what a valid file is.
+// TestRejectsUnaddressableSectionSpan: a short chunk based outside the int16 block Y
+// domain is unaddressable and its section index would narrow silently. The reader must
+// refuse it as the writer does.
 func TestRejectsUnaddressableSectionSpan(t *testing.T) {
-	// Feed the record parser a span directly: the placement is the first thing
-	// it reads, so a rejected one never reaches the fields after it.
+	// The span is the first thing the record parser reads.
 	parse := func(min, sections int64) error {
 		w := &writer{}
 		w.svarint(min)
@@ -169,9 +151,8 @@ func TestRejectsUnaddressableSectionSpan(t *testing.T) {
 	}
 }
 
-// TestRejectsLayerCountInRecords puts the unaddressable layer count where a
-// record and a cell actually carry it, so the rule survives a parser that
-// stops consulting the shared bound.
+// TestRejectsLayerCountInRecords checks the layer ceiling where records carry it, in
+// case a parser stops consulting the shared bound.
 func TestRejectsLayerCountInRecords(t *testing.T) {
 	// A record whose one present section claims 256 layers.
 	w := &writer{}
@@ -193,8 +174,7 @@ func TestRejectsLayerCountInRecords(t *testing.T) {
 	}
 }
 
-// TestRejectsOverLimitCounts drives the non-NBT ceilings of §8, which the NBT
-// validator's own tests cannot reach.
+// TestRejectsOverLimitCounts drives the non-NBT ceilings of §8.
 func TestRejectsOverLimitCounts(t *testing.T) {
 	reg := testRegistry(t)
 	// A structure whose first dimension is one past the ceiling.
@@ -210,9 +190,8 @@ func TestRejectsOverLimitCounts(t *testing.T) {
 		t.Fatal("a structure dimension past the ceiling was accepted")
 	}
 
-	// The reference values themselves. A ceiling that drifts from the
-	// published table makes a file one implementation accepts invalid to
-	// another, and the constant's own comment cannot notice that it moved.
+	// The reference values: a drifting ceiling makes a file valid to one implementation
+	// and invalid to another.
 	for _, c := range []struct {
 		item      string
 		got, want uint64
@@ -233,9 +212,8 @@ func TestRejectsOverLimitCounts(t *testing.T) {
 		{"structure size per axis", maxStructureSize, 1048576},
 		{"global palette entries", maxPalette, 1048576},
 		{"blob table entries", maxBlobs, 16777216},
-		// The section-palette, segment and state-property ceilings are spelled
-		// at their call sites rather than named, so the literals below are the
-		// values those call sites pass.
+		// The section-palette, segment and state-property ceilings are spelled at their call
+		// sites, so these literals are what those sites pass.
 		{"state properties per palette entry", 64, 64},
 		{"section blob local palette entries", 1 << 16, 65536},
 		{"palette segments in a directory", 1 << 20, 1048576},
@@ -249,11 +227,8 @@ func TestRejectsOverLimitCounts(t *testing.T) {
 		}
 	}
 
-	// Every count on the wire runs through one bound. A count one past its
-	// ceiling has to be refused for being over the ceiling and not for running
-	// out of bytes, so each case declares its value over a body long enough
-	// that truncation cannot be the answer, and the ceiling itself is offered
-	// too so the bound is not off by one in the other direction.
+	// A count one past its ceiling must be refused for that, not truncation, so each body
+	// is long enough. The ceiling itself must be accepted.
 	pad := make([]byte, 64)
 	for _, c := range []struct {
 		what string

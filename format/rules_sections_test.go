@@ -10,19 +10,10 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// TestRejectsNonCanonicalBlob drives every rule decodeOneBlob applies to a
-// section blob's shape: the palette count, the strict ascent of its
-// references, and the width relation of §3.3.
-//
-// Every fixture names all the entries it declares, and every assertion names
-// the message it expects. Both matter, and neither used to be true here: the
-// old fixtures left an entry unnamed, so §3.3's used-entry rule refused them
-// before the rule under test ran, and the assertions only asked whether an
-// error happened. The test therefore stayed green with the ascent check and
-// the width checks both deleted.
+// TestRejectsNonCanonicalBlob drives the §3.3 shape rules decodeOneBlob applies. Every
+// fixture uses all its entries and names the expected error, so no earlier rule decides.
 func TestRejectsNonCanonicalBlob(t *testing.T) {
-	// fill spreads indices over pn entries so no entry goes unnamed, whatever
-	// the rule under test does.
+	// fill spreads indices over pn entries so none goes unused.
 	fill := func(w *writer, width uint8, pn int) {
 		switch width {
 		case widthU8:
@@ -59,8 +50,7 @@ func TestRejectsNonCanonicalBlob(t *testing.T) {
 		in   []byte
 		want string
 	}{
-		// §3.3: the reference list ascends strictly, so neither a descending
-		// pair nor a repeated one is a second encoding of a section.
+		// §3.3: references ascend strictly; descending and repeated are refused.
 		{"descending references", blob([]uint64{5, 3}, widthU8), "not strictly ascending"},
 		{"repeated reference", blob([]uint64{3, 3}, widthU8), "not strictly ascending"},
 		// An empty local palette selects nothing at all.
@@ -68,14 +58,12 @@ func TestRejectsNonCanonicalBlob(t *testing.T) {
 		// §3.3: width is 0 if and only if paletteN is 1, both directions.
 		{"uniform width, two entries", blob([]uint64{0, 1}, widthUniform), "uniform blob with 2 palette entries"},
 		{"byte indices, one entry", blob([]uint64{0}, widthU8), "must use the uniform width"},
-		// §3.3: the narrowest sufficient width is the only valid one. The
-		// single-entry case reaches the same condition, which is why widthU16
-		// carries no separate test for it.
+		// §3.3: only the narrowest sufficient width is valid; the single-entry case covers
+		// widthU16 too.
 		{"u16 indices, two entries", blob([]uint64{0, 1}, widthU16), "non-minimal index width for 2"},
 		{"u16 indices, one entry", blob([]uint64{0}, widthU16), "non-minimal index width for 1"},
-		// A byte index cannot name entry 256, so the u8 upper bound and §3.3's
-		// used-entry rule refuse the same inputs. The bound runs first; the
-		// assertion is on it, so deleting it is visible here.
+		// A byte index cannot name entry 256, so the u8 bound and the used-entry rule overlap.
+		// The bound runs first and is asserted.
 		{"byte indices, 257 entries", blob(wide, widthU8), "u8 indices with 257 palette entries"},
 		{"undefined width code", blob([]uint64{0, 1}, 3), "unknown index width 3"},
 	} {
@@ -88,8 +76,7 @@ func TestRejectsNonCanonicalBlob(t *testing.T) {
 			t.Errorf("%s: refused by %v, want a refusal naming %q", c.name, err, c.want)
 		}
 	}
-	// The canonical spellings of the same shapes are accepted, so none of the
-	// above is being refused by something every blob trips over.
+	// The canonical spellings of the same shapes are accepted.
 	for _, c := range []struct {
 		name string
 		in   []byte
@@ -104,11 +91,8 @@ func TestRejectsNonCanonicalBlob(t *testing.T) {
 	}
 }
 
-// TestRejectsUnusedLocalPaletteEntry: §3.3 requires a section blob's local
-// palette to hold only entries the indices actually use. The rule matters more
-// than a wasted varint suggests, so this drives both halves: the blob decoder
-// directly, and then a whole file, where a padded palette is the way an all-air
-// section is smuggled past §4.3's requirement that it be absent.
+// TestRejectsUnusedLocalPaletteEntry: §3.3 allows only used entries in a local palette,
+// else an all-air section can pose as content. Drives the blob decoder and a whole file.
 func TestRejectsUnusedLocalPaletteEntry(t *testing.T) {
 	narrow := func(fill func(idx []byte)) []byte {
 		w := &writer{}
@@ -128,8 +112,7 @@ func TestRejectsUnusedLocalPaletteEntry(t *testing.T) {
 		t.Error("a u8 blob declaring an entry no index names was accepted")
 	}
 
-	// The wide half has its own stride, so a check written for one width says
-	// nothing about the other.
+	// The wide half has its own stride and check.
 	wide := func(fill func(idx []byte)) []byte {
 		w := &writer{}
 		w.uvarint(257)
@@ -159,12 +142,8 @@ func TestRejectsUnusedLocalPaletteEntry(t *testing.T) {
 		t.Error("a u16 blob declaring an entry no index names was accepted")
 	}
 
-	// What the rule is really protecting. A section holding nothing but air
-	// must be absent (§4.3), and the reader decides uniformity from the local
-	// palette's length. A palette padded with an entry no index names is
-	// therefore an all-air section that reads as content: a second encoding of
-	// a world that already has one, and the same trick omits nothing from
-	// trailing air layers or default biomes either.
+	// The reader decides uniformity from the local palette length, so a padded palette makes
+	// an all-air section (§4.3: must be absent) read as content.
 	reg := testRegistry(t)
 	body := func(pad bool) []byte {
 		w := &writer{}
@@ -216,14 +195,11 @@ func TestRejectsUnusedLocalPaletteEntry(t *testing.T) {
 	}
 }
 
-// TestRejectsOutOfRangePaletteIndex: an index selects a local palette entry,
-// so one at or past paletteN names nothing. The blob decoder validates the
-// palette and the width but never looks at the index bytes, so this rule is
-// enforced where the section is applied and nothing else reaches it.
+// TestRejectsOutOfRangePaletteIndex: an index at or past paletteN names nothing. The blob
+// decoder never reads index bytes, so the rule is enforced where the section is applied.
 func TestRejectsOutOfRangePaletteIndex(t *testing.T) {
 	reg := testRegistry(t)
-	// The u8 half, driven through a whole file, because that is the only way
-	// to show an out-of-range index survives every earlier check.
+	// The u8 half goes through a whole file, past every earlier check.
 	body := func(idx byte) []byte {
 		w := &writer{}
 		w.blob(nil)
@@ -241,10 +217,8 @@ func TestRejectsOutOfRangePaletteIndex(t *testing.T) {
 		w.uvarint(1)
 		w.u8(widthU8)
 		cells := make([]byte, 4096)
-		// Entry 1 is named by a position of its own, so the blob still uses
-		// every entry it declares when the last index is pushed out of range.
-		// Without that, the unused-entry rule (§3.3) refuses the fixture first
-		// and this test would be watching the wrong check.
+		// A position of its own names entry 1, so pushing the last index out of range does not
+		// trip the unused-entry rule (§3.3) first.
 		cells[0] = 1
 		cells[4095] = idx
 		w.raw(cells)
@@ -273,9 +247,7 @@ func TestRejectsOutOfRangePaletteIndex(t *testing.T) {
 		t.Fatal("a u8 index past the end of the local palette was accepted")
 	}
 
-	// The u16 half has its own loop and its own bound. A file reaching it
-	// needs a 257-entry global palette, which says nothing more than this
-	// does, so it is driven at the index decoder directly.
+	// The u16 half has its own loop and bound, driven at the index decoder directly.
 	wide := decBlob{refs: make([]uint32, 257), width: widthU16, idx: make([]byte, 8192)}
 	for i := range wide.refs {
 		wide.refs[i] = uint32(i)
@@ -291,9 +263,7 @@ func TestRejectsOutOfRangePaletteIndex(t *testing.T) {
 	}
 }
 
-// TestPaletteIndexWidthBoundary: 256 palette entries still address with one
-// byte, 257 need two. The dense golden sits well past the boundary, so the
-// transition itself needs its own check.
+// TestPaletteIndexWidthBoundary: 256 entries address with one byte, 257 need two.
 func TestPaletteIndexWidthBoundary(t *testing.T) {
 	reg := testRegistry(t)
 	size := func(states int) int {
@@ -326,10 +296,8 @@ func TestPaletteIndexWidthBoundary(t *testing.T) {
 	}
 }
 
-// TestRejectsNonMinimalUniformWidth: the rule is "width is 0 if and only if
-// paletteN is 1", and only the forward direction was checked. A uniform
-// section could also be written with an index array of 4096 zeroes, which is a
-// second encoding of the same section.
+// TestRejectsNonMinimalUniformWidth: the converse of "width 0 iff paletteN is 1": a
+// one-entry section must not carry an index array.
 func TestRejectsNonMinimalUniformWidth(t *testing.T) {
 	blob := func(width uint8, idx int) []byte {
 		w := &writer{}
@@ -350,9 +318,7 @@ func TestRejectsNonMinimalUniformWidth(t *testing.T) {
 	}
 }
 
-// TestRejectsBlobTableWaste: the table exists to store identical bytes once,
-// so a repeat is a second encoding, and a blob nothing references is content
-// no reader reads.
+// TestRejectsBlobTableWaste: a repeated blob is a second encoding.
 func TestRejectsBlobTableWaste(t *testing.T) {
 	blob := func() []byte {
 		w := &writer{}
@@ -376,8 +342,7 @@ func TestRejectsBlobTableWaste(t *testing.T) {
 	}
 }
 
-// TestRejectsUnreferencedBlob: a table entry no record uses is dead weight two
-// writers could differ on while encoding the same world.
+// TestRejectsUnreferencedBlob: a table entry no record uses is refused.
 func TestRejectsUnreferencedBlob(t *testing.T) {
 	reg := testRegistry(t)
 	body := func(blobs int) []byte {
@@ -406,11 +371,8 @@ func TestRejectsUnreferencedBlob(t *testing.T) {
 	}
 }
 
-// TestReaderEnforcesBlobFirstUseOrder: ids are assigned in first-use order,
-// and that is visible on the wire. The body is assembled by hand so the
-// reference sequence is the only thing wrong with it: the earlier version of
-// this test patched bytes that landed inside the biome palette, so the file was
-// rejected for a corrupt biome name and the check never ran.
+// TestReaderEnforcesBlobFirstUseOrder: blob ids are assigned in first-use order. Hand
+// assembled so the reference sequence is the only fault.
 func TestReaderEnforcesBlobFirstUseOrder(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -461,11 +423,8 @@ func TestReaderEnforcesBlobFirstUseOrder(t *testing.T) {
 	}
 }
 
-// TestRejectsNonCanonicalSections: a section is present when it has content
-// and absent when every layer is uniform air, so a present section holding
-// only air is a second encoding of an absent one. A trailing all-air layer is
-// the same rule one level down: a layer past the last stored one already reads
-// as air.
+// TestRejectsNonCanonicalSections: a section of only uniform air must be absent, and a
+// trailing all-air layer must not be stored.
 func TestRejectsNonCanonicalSections(t *testing.T) {
 	reg := testRegistry(t)
 	air := reg.AirRuntimeID()
@@ -482,8 +441,7 @@ func TestRejectsNonCanonicalSections(t *testing.T) {
 	}{
 		{"one stone layer", []decBlob{uniform(1)}, true},
 		{"air under stone", []decBlob{uniform(0), uniform(1)}, true},
-		// An all-air section has an all-air last layer, so one test covers
-		// both rules and there is no input that separates them.
+		// An all-air section also ends in an all-air layer, so one case covers both rules.
 		{"only air", []decBlob{uniform(0)}, false},
 		{"all layers air", []decBlob{uniform(0), uniform(0)}, false},
 		{"trailing air", []decBlob{uniform(1), uniform(0)}, false},
@@ -500,9 +458,8 @@ func TestRejectsNonCanonicalSections(t *testing.T) {
 	}
 }
 
-// TestInternalAirLayerSurvives: layer numbers are semantic. Layer 1 is the
-// waterlogging layer, so dropping an all-air layer 0 beneath it renumbers
-// everything above and turns waterlogging into a solid liquid.
+// TestInternalAirLayerSurvives: layer numbers are semantic (layer 1 is waterlogging), so
+// an all-air layer 0 beneath it must not be dropped.
 func TestInternalAirLayerSurvives(t *testing.T) {
 	reg := testRegistry(t)
 	water, _ := reg.StateToRuntimeID("minecraft:water", map[string]any{"liquid_depth": int32(0)})
@@ -530,9 +487,8 @@ func TestInternalAirLayerSurvives(t *testing.T) {
 	}
 }
 
-// TestTrailingAirLayersDropped: the flip side of the rule. A layer past the
-// last stored one already reads as air, so trailing all-air layers must not
-// reach the file, or one chunk would have an encoding per spare layer.
+// TestTrailingAirLayersDropped: trailing all-air layers must not reach the file, or one
+// chunk would have an encoding per spare layer.
 func TestTrailingAirLayersDropped(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -555,9 +511,8 @@ func TestTrailingAirLayersDropped(t *testing.T) {
 	}
 }
 
-// TestDroppedAirLayersDoNotCount: trailing all-air layers never reach the
-// file, so their air references must not influence the palette order. A writer
-// counting on the other side of the drop would order the palette differently.
+// TestDroppedAirLayersDoNotCount: dropped trailing layers' air references must not
+// influence palette order.
 func TestDroppedAirLayersDoNotCount(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -575,18 +530,15 @@ func TestDroppedAirLayersDoNotCount(t *testing.T) {
 		return encode(t, &WorldData{Columns: []Column{{X: 0, Z: 0,
 			Col: &chunk.Column{Chunk: ch}}}}, reg, CompressionNone)
 	}
-	// However many spare air layers the caller allocated, they are dropped and
-	// contribute nothing, so the bytes are identical.
+	// Spare air layers are dropped and uncounted, so the bytes are identical.
 	a, b := build(0), build(3)
 	if !bytes.Equal(a, b) {
 		t.Fatalf("dropped air layers changed the file: %d vs %d bytes", len(a), len(b))
 	}
 }
 
-// TestMaxLayerCellPadding: a cell at the layer limit still has its out-of-box
-// padding cleared. Counting the layers in a uint8 wrapped the limit to zero and
-// skipped the padding, so two structures differing only outside their own
-// bounds encoded differently.
+// TestMaxLayerCellPadding: a cell at the layer limit still has its out-of-box padding
+// cleared; a uint8 layer count would wrap to zero and skip it.
 func TestMaxLayerCellPadding(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -614,14 +566,9 @@ func TestMaxLayerCellPadding(t *testing.T) {
 	}
 }
 
-// TestUnknownStateInEmptySection: on a registry whose placeholder resolves to
-// air, a section holding nothing but unresolved blocks has no storages at all.
-// Skipping empty sections would drop the only record that they were there.
-//
-// The sidecar only speaks for positions where the placeholder is still in
-// place, so this is specific to a registry that has none: with a real
-// placeholder, air at that position means the entry is stale and ignoring it
-// is correct.
+// TestUnknownStateInEmptySection: with an air-resolving placeholder, a section of only
+// unresolved blocks has no storages, yet must be kept. With a real placeholder, air
+// there means the sidecar entry is stale.
 func TestUnknownStateInEmptySection(t *testing.T) {
 	reg := newNoPlaceholderRegistry(testRegistry(t))
 	ch := chunk.New(reg, cube.Range{-64, 319})
@@ -652,12 +599,8 @@ func TestUnknownStateInEmptySection(t *testing.T) {
 	}
 }
 
-// TestUnknownStateAboveAllocatedLayers: a preserved state can name a layer the
-// runtime never allocated. On a registry whose placeholder resolves to air, a
-// layer holding only unresolved blocks has no storage, and neither does the
-// section beneath it, so a writer that walks only allocated layers drops
-// exactly the entries the sidecar exists for. An all-air object and one
-// carrying an unresolved layer-1 state would then encode identically.
+// TestUnknownStateAboveAllocatedLayers: a preserved state can name a layer never
+// allocated (air-resolving placeholder), which the writer must still store.
 func TestUnknownStateAboveAllocatedLayers(t *testing.T) {
 	reg := newNoPlaceholderRegistry(testRegistry(t))
 	build := func(withState bool) []byte {
@@ -690,15 +633,13 @@ func TestUnknownStateAboveAllocatedLayers(t *testing.T) {
 	if n := len(back.Columns[0].Unknown); n != 1 || back.Columns[0].Unknown[0].Layer != 1 {
 		t.Fatalf("recovered %d entries at %v, want one in layer 1", n, back.Columns[0].Unknown)
 	}
-	// Layer 0 has to survive as an internal all-air layer, or layer 1 would
-	// have been renumbered on the way out.
+	// Layer 0 must survive as internal air, or layer 1 would be renumbered.
 	if second := encode(t, back, reg, CompressionNone); !bytes.Equal(with, second) {
 		t.Fatal("a state above the allocated layers does not survive a round trip")
 	}
 }
 
-// TestRejectsLightBitsetPadding: light has its own presence bitset and its own
-// read path, so the padding rule has to be driven there too.
+// TestRejectsLightBitsetPadding: light has its own presence bitset and read path.
 func TestRejectsLightBitsetPadding(t *testing.T) {
 	clean := recordFields{haveLight: true, lightPresence: 0}
 	if _, err := parseRecordBody(&reader{b: recordBody(clean)}, tableBlobSource(nil, nil, nil), true, 0, 0); err != nil {
@@ -711,10 +652,8 @@ func TestRejectsLightBitsetPadding(t *testing.T) {
 	}
 }
 
-// TestRejectsLightEntryFlags: a present light entry names which arrays follow.
-// Zero is a second encoding of an absent entry, and the bits above the two
-// defined ones are reserved. The test supplies full arrays so truncation
-// cannot be what decides the outcome.
+// TestRejectsLightEntryFlags: zero flags are a second encoding of absence and high bits
+// are reserved. Full arrays are supplied so truncation cannot decide.
 func TestRejectsLightEntryFlags(t *testing.T) {
 	body := make([]byte, 2*lightArrayLen)
 	for _, c := range []struct {
@@ -737,9 +676,8 @@ func TestRejectsLightEntryFlags(t *testing.T) {
 	}
 }
 
-// TestRejectsStoreLightWithoutLight: the flag claims the records carry light.
-// Over a world with none it is a second encoding of the same world with the
-// flag clear, and content identity covers the whole body.
+// TestRejectsStoreLightWithoutLight: the flag over a world with no light is a second
+// encoding of it with the flag clear.
 func TestRejectsStoreLightWithoutLight(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -747,8 +685,7 @@ func TestRejectsStoreLightWithoutLight(t *testing.T) {
 	ch.SetBlock(0, -64, 0, 0, stone)
 	d := &WorldData{Columns: []Column{{X: 0, Z: 0, Col: &chunk.Column{Chunk: ch}}}}
 
-	// A writer asked for light over a world that has none clears the flag
-	// rather than writing an empty light section.
+	// A writer asked for light on a world with none clears the flag.
 	var buf bytes.Buffer
 	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionNone, StoreLight: true}); err != nil {
 		t.Fatal(err)
@@ -774,17 +711,13 @@ func TestRejectsStoreLightWithoutLight(t *testing.T) {
 		t.Fatal("StoreLight was clear over a world carrying light")
 	}
 
-	// The reader half. A writer that never emits the combination says nothing
-	// about what a reader accepts, and this rule is about files, not writers:
-	// the flag set over records that carry no light nibble is exactly the
-	// second encoding the rule forbids, and only a reader can refuse it.
+	// The reader half: the flag over records with no light nibble must be refused.
 	const flags = FlagUncompressed | FlagStoreLight
 	dark := oneRecordBody(recordBody(recordFields{haveLight: true, lightPresence: 0}))
 	if _, err := ReadWorld(solidFileFlags(dark, flags), reg); err == nil {
 		t.Fatal("StoreLight over records carrying no light was accepted")
 	}
-	// The same file with one light entry present is accepted, so the rejection
-	// above is the flag-versus-content rule and not the record layout.
+	// With one light entry the file is accepted.
 	arrays := make([]byte, 2*lightArrayLen)
 	bright := oneRecordBody(recordBody(recordFields{
 		haveLight: true, lightPresence: 1, lightFlags: 3, lightBody: arrays,
@@ -794,10 +727,8 @@ func TestRejectsStoreLightWithoutLight(t *testing.T) {
 	}
 }
 
-// TestBoundsDecodedStorages: a stored layer is one blob reference on the wire
-// and a live paletted storage in memory, so a few hundred kilobytes of
-// repeated references can materialise tens of gigabytes. The byte ceilings
-// bound the input and not the result.
+// TestBoundsDecodedStorages: a layer is one reference on the wire but a live storage in
+// memory, so byte ceilings alone do not bound the result.
 func TestBoundsDecodedStorages(t *testing.T) {
 	b := &storageBudget{limit: maxDecodedStorages}
 	if err := b.charge(maxDecodedStorages); err != nil {
@@ -806,8 +737,7 @@ func TestBoundsDecodedStorages(t *testing.T) {
 	if err := b.charge(1); err == nil {
 		t.Fatal("the budget did not stop at its limit")
 	}
-	// And it accumulates across records rather than resetting per record,
-	// which is what makes it a file-wide ceiling.
+	// The budget accumulates across records.
 	c := &storageBudget{limit: 10}
 	if err := c.charge(6); err != nil {
 		t.Fatal(err)
@@ -817,20 +747,15 @@ func TestBoundsDecodedStorages(t *testing.T) {
 	}
 }
 
-// parityShape describes one unit of stored content in terms both decoders
-// understand: a blob table of uniform blobs naming global palette references, a
-// single present unit whose layers name blob ids, and a block-entity list. A
-// world's chunk record and a structure's cell are the same shape read by two
-// separate implementations, which is the whole reason this file needs the test
-// below.
+// parityShape is stored content both decoders understand (uniform blobs, one present
+// unit's layers, block entities): a world's chunk record and a structure's cell.
 type parityShape struct {
 	blobs  []uint64    // one uniform blob per entry, naming that global reference
 	layers []uint64    // the present unit's layers, in order, as blob ids
 	bes    [][3]uint64 // block entity positions as (x, y, z)
 }
 
-// palette is the three-entry global block palette both bodies share: air so a
-// blob can be uniform air, and two solid blocks so a layer need not be.
+// palette is the shared global block palette: air and two solid blocks.
 func (p parityShape) palette(w *writer) {
 	w.uvarint(3)
 	for _, name := range []string{"minecraft:air", "minecraft:dirt", "minecraft:stone"} {
@@ -849,8 +774,8 @@ func (p parityShape) table(w *writer) {
 	}
 }
 
-// worldBody renders the shape as a solid world body: one chunk record spanning
-// sections 0..0, so a block entity's Y lies in 0..15 as it does in the cell.
+// worldBody renders the shape as one chunk record spanning section 0, so block entity Y
+// lies in 0..15 as in the cell.
 func (p parityShape) worldBody() []byte {
 	w := &writer{}
 	for range 2 {
@@ -885,8 +810,7 @@ func (p parityShape) worldBody() []byte {
 	return w.bytes()
 }
 
-// structureBody renders the same shape as a 16x16x16 structure: one cell,
-// holding the same layers and the same block entities.
+// structureBody renders the shape as a one-cell 16x16x16 structure.
 func (p parityShape) structureBody() []byte {
 	w := &writer{}
 	for range 2 {
@@ -917,18 +841,9 @@ func (p parityShape) structureBody() []byte {
 	return w.bytes()
 }
 
-// TestDecodersAgreeOnValidity: ReadStructure is a second implementation of
-// ReadWorld's record loop, and it has drifted every time either was touched --
-// four of the six gaps the freeze triage found were exactly that, rules the
-// world reader enforced and the structure reader had never learned. A test that
-// exercises one decoder cannot see the other lose a check, and a rule stated
-// once and enforced once is how a strict reader and a lenient one end up
-// disagreeing about which files are valid.
-//
-// So the shapes below are rendered into both containers and the two decoders
-// are required to reach the same verdict. It fails when either side gains or
-// loses a rule the other does not have, which is the event worth catching:
-// what it says about a shared check is only that the check is shared.
+// TestDecodersAgreeOnValidity: ReadStructure reimplements ReadWorld's record loop, so
+// shapes are rendered into both containers and must get the same verdict. It catches a
+// rule added to or lost from one side only.
 func TestDecodersAgreeOnValidity(t *testing.T) {
 	reg := testRegistry(t)
 	const (

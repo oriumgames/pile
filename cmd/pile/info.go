@@ -150,13 +150,9 @@ func cmdVerify(args []string) error {
 		return err
 	}
 	world.DefaultBlockRegistry.Finalize()
-	// Metadata is duplicated into every dimension file so that each is
-	// self-describing, and the provider reads the overworld's copy in
-	// preference to the others. Nothing in the format requires the copies to
-	// agree -- a reader only ever sees one file -- so a world whose files
-	// disagree is valid, loads, and quietly ignores whichever copy is not the
-	// overworld's. That is worth reporting, and this is the command that
-	// already walks every file.
+	// Dimension files may validly hold differing metadata copies, but the
+	// provider uses only one, preferring the overworld's. Report the ignored
+	// ones.
 	meta := map[string]*format.Meta{}
 	for _, f := range files {
 		mode, err := pile.FileMode(f)
@@ -271,9 +267,8 @@ func cmdStats(args []string) error {
 }
 
 // metadataDivergence reports which metadata blobs differ between a world's
-// dimension files, comparing every file against the overworld's -- or against
-// the first file seen when there is no overworld, since that is the copy the
-// provider would then use.
+// dimension files. It compares against the overworld's copy or, without an
+// overworld, the first file's, because that is the copy the provider uses.
 func metadataDivergence(meta map[string]*format.Meta) []string {
 	if len(meta) < 2 {
 		return nil

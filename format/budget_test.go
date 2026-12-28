@@ -13,20 +13,11 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// The caller's decode ceiling (MaxDecodedBytes) is policy layered over §8's
-// validity rules, and the whole feature turns on the two never being confused:
-//
-//   - the default must decode exactly what a reader without the option decodes,
-//     file for file and byte for byte, or the option has changed the format;
-//   - a refusal under a caller's ceiling must not claim the file is invalid, or
-//     a caller that quarantines corrupt files will quarantine conforming ones;
-//   - a caller must not be able to raise the ceiling past §8's, or this reader
-//     accepts files a conforming reader must refuse.
-//
-// One test each, below.
+// MaxDecodedBytes is caller policy over §8's validity rules. The default must decode
+// what a reader without it does, a policy refusal must not claim the file is invalid,
+// and a caller must not raise the ceiling past §8's.
 
-// budgetFiles returns every checked-in file that a whole-file reader can be
-// pointed at: the goldens and the conformance vectors, positive and negative.
+// budgetFiles returns every checked-in golden and conformance vector.
 func budgetFiles(t *testing.T) []string {
 	t.Helper()
 	var out []string
@@ -47,17 +38,9 @@ func budgetFiles(t *testing.T) []string {
 	return out
 }
 
-// TestDecodeBudgetDefaultChangesNothing is the load-bearing one. Every checked
-// in file -- the goldens and all 76 conformance vectors, the accepted and the
-// refused alike -- is read twice, once with no options and once with the
-// explicit zero, and both must reach the same verdict for the same reason and
-// produce the same ContentHash.
-//
-// A file refused for its own rule must still be refused for that rule, which is
-// the part a passing suite does not prove on its own: a budget that fired too
-// early would turn a negative vector from "refused for the rule it was built to
-// break" into "refused for the budget", and every negative test that only
-// checks for *an* error would stay green.
+// TestDecodeBudgetDefaultChangesNothing: every golden and vector gives the same verdict,
+// reason and ContentHash with no option and with explicit zero. A budget firing early
+// would still satisfy negative tests that only check for an error.
 func TestDecodeBudgetDefaultChangesNothing(t *testing.T) {
 	reg := testRegistry(t)
 	for _, path := range budgetFiles(t) {
@@ -66,8 +49,7 @@ func TestDecodeBudgetDefaultChangesNothing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The two spellings of "no policy": no option at all, and the
-			// option carrying the value defined to mean §8's own ceiling.
+			// No option, and the value meaning §8's own ceiling.
 			for _, opt := range [][]ReadOption{nil, {MaxDecodedBytes(0)}} {
 				bare, bareErr := ContentHash(file, reg)
 				got, gotErr := ContentHash(file, reg, opt...)
@@ -88,15 +70,8 @@ func TestDecodeBudgetDefaultChangesNothing(t *testing.T) {
 	}
 }
 
-// TestDecodeBudgetCeilingIsUnreachableByDefault proves the property the sweep
-// above can only sample: the default ceiling is above the most §8 permits one
-// decode to cost, so it cannot fire on any conforming file rather than merely
-// on the ones there are fixtures for.
-//
-// The trailing column of headroom is what makes the indexed split safe: a
-// handle spends the ceiling on its directory first and hands a record whatever
-// is left, and without it a directory at the entry ceiling would leave a
-// remainder one column short of what §8 still lets one record reach.
+// TestDecodeBudgetCeilingIsUnreachableByDefault: the default ceiling exceeds the most §8
+// permits one decode, with headroom for an indexed handle to charge its directory first.
 func TestDecodeBudgetCeilingIsUnreachableByDefault(t *testing.T) {
 	worst := int64(maxChunks)*columnBytes + int64(maxDecodedStorages)*storageBytes
 	if decodedBytesCeiling <= worst {
@@ -112,16 +87,8 @@ func TestDecodeBudgetCeilingIsUnreachableByDefault(t *testing.T) {
 	}
 }
 
-// emptyColumnWorld builds the file that is the accepted residual: n chunk
-// records that each declare one section and mark none present. It is a legal
-// file — the reader accepts it, and the test below checks that it does — and it
-// decodes into n whole columns and not one section storage.
-//
-// That is what makes it the fixture the column charge needs. Every other
-// fixture carries storages too, so a ceiling tight enough to refuse it would be
-// refused by the storage charge whether or not columns were charged at all, and
-// a test built on one stays green with the column charge deleted. Here there
-// are no storages, so a refusal can only have come from the columns.
+// emptyColumnWorld is a legal file of n records that mark their one section absent, so it
+// decodes into columns and no storages. Only a column charge can then refuse it.
 func emptyColumnWorld(t *testing.T, n int) []byte {
 	t.Helper()
 	w := &writer{}
@@ -149,8 +116,7 @@ func emptyColumnWorld(t *testing.T, n int) []byte {
 	return hostileSeal(KindWorld, w.bytes(), true)
 }
 
-// TestDecodeBudgetChargesColumnsWithNoStorages isolates the column charge from
-// the storage charge, which no fixture carrying blocks can do.
+// TestDecodeBudgetChargesColumnsWithNoStorages isolates the column charge.
 func TestDecodeBudgetChargesColumnsWithNoStorages(t *testing.T) {
 	reg := testRegistry(t)
 	const n = 64
@@ -166,8 +132,7 @@ func TestDecodeBudgetChargesColumnsWithNoStorages(t *testing.T) {
 
 	// A column costs its own objects and the one empty section it declares.
 	const cost = n * (columnBytes + sectionBytes)
-	// Wide enough for every storage the file has (none) and one column short of
-	// its columns. Only a charge that counts columns can refuse this.
+	// One column short: only a charge counting columns can refuse this.
 	if _, err := ReadWorld(file, reg, MaxDecodedBytes(cost-1)); err == nil {
 		t.Fatalf("a ceiling of %d bytes decoded %d columns: columns are not being charged",
 			int64(cost)-1, n)
@@ -176,15 +141,13 @@ func TestDecodeBudgetChargesColumnsWithNoStorages(t *testing.T) {
 	} else if errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a policy refusal claimed the file is corrupt: %v", err)
 	}
-	// Exactly its columns is enough, so the charge is one column per record and
-	// not some larger number that would refuse conforming files early.
+	// Exactly its columns is enough.
 	if _, err := ReadWorld(file, reg, MaxDecodedBytes(cost)); err != nil {
 		t.Fatalf("a ceiling of exactly %d columns refused them: %v", n, err)
 	}
 }
 
-// TestDecodeBudgetRefusesByPolicyNotValidity: a tight ceiling refuses a file
-// that is entirely conforming, and says so as policy.
+// TestDecodeBudgetRefusesByPolicyNotValidity: a tight ceiling on a conforming file.
 func TestDecodeBudgetRefusesByPolicyNotValidity(t *testing.T) {
 	reg := testRegistry(t)
 	file, err := os.ReadFile(filepath.Join(goldenDir, "golden_world_plain.pile"))
@@ -201,22 +164,18 @@ func TestDecodeBudgetRefusesByPolicyNotValidity(t *testing.T) {
 	if !errors.Is(err, ErrDecodeBudget) {
 		t.Fatalf("refused, but not as a budget refusal: %v", err)
 	}
-	// The distinction the sentinel exists for. A caller that quarantines or
-	// deletes files on ErrCorrupt must not do either to this one.
+	// A caller that quarantines files on ErrCorrupt must not quarantine this one.
 	if errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a policy refusal claimed the file is corrupt: %v", err)
 	}
-	// And the same file at a ceiling that fits still decodes, so what was
-	// tested above is the ceiling and not the file.
+	// The same file decodes under a ceiling that fits.
 	if _, err := ReadWorld(file, reg, MaxDecodedBytes(decodedBytesCeiling)); err != nil {
 		t.Fatalf("a conforming file was refused at the widest ceiling: %v", err)
 	}
 }
 
-// TestDecodeBudgetReachesEveryReader: every entry point that decodes honours
-// the ceiling. ContentHash is here because it decodes internally, and would
-// otherwise be the one way to make a reader do the work with no ceiling over
-// it.
+// TestDecodeBudgetReachesEveryReader: every decoding entry point honours the ceiling,
+// including ContentHash, which decodes internally.
 func TestDecodeBudgetReachesEveryReader(t *testing.T) {
 	reg := testRegistry(t)
 	worldFile, err := os.ReadFile(filepath.Join(goldenDir, "golden_world_plain.pile"))
@@ -236,8 +195,7 @@ func TestDecodeBudgetReachesEveryReader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Each entry: a call that must succeed at the default, and the same call at
-	// a ceiling of one byte, which must fail with ErrDecodeBudget.
+	// Each call must succeed by default and fail with ErrDecodeBudget at one byte.
 	for _, c := range []struct {
 		name string
 		call func(opts ...ReadOption) error
@@ -277,24 +235,15 @@ func TestDecodeBudgetReachesEveryReader(t *testing.T) {
 		})
 	}
 
-	// ReadMeta takes the option for uniformity and documents that it cannot
-	// bind, because it decodes no columns and no storages. Pinned so the
-	// documentation and the behaviour cannot drift apart silently.
+	// ReadMeta takes the option but decodes no columns or storages, so it cannot bind.
 	if _, err := ReadMeta(worldFile, MaxDecodedBytes(1)); err != nil {
 		t.Fatalf("ReadMeta refused under a ceiling it decodes nothing against: %v", err)
 	}
 }
 
-// TestDecodeBudgetClampsUpwardOnly: a caller may tighten the ceiling and may
-// not loosen it.
-//
-// The clamp is asserted on the resolver rather than through a decode, and
-// deliberately so: §8's own count ceilings are enforced independently and bind
-// first, so no file exists that a raised byte ceiling could let through. That
-// is the design working, not the test dodging. What the resolver decides is the
-// whole of the contract, so that is what is pinned, alongside the behavioural
-// half — that a file §8 refuses is still refused for §8's reason, and not
-// admitted, when the caller asks for an enormous ceiling.
+// TestDecodeBudgetClampsUpwardOnly: a caller may tighten the ceiling, not loosen it.
+// Asserted on the resolver, as §8's count ceilings bind first and no file exists that a
+// raised byte ceiling would admit.
 func TestDecodeBudgetClampsUpwardOnly(t *testing.T) {
 	for _, n := range []int64{math.MaxInt64, decodedBytesCeiling + 1, 1 << 62} {
 		if got := (readConfig{maxDecodedBytes: n}).decodedByteCeiling(); got != decodedBytesCeiling {
@@ -307,19 +256,14 @@ func TestDecodeBudgetClampsUpwardOnly(t *testing.T) {
 			t.Fatalf("a caller asking for %d got %d", n, got)
 		}
 	}
-	// Not a number: the default policy budget, which is deliberately *not*
-	// §8's ceiling. The two were the same until maxChunks moved to 2^26 for
-	// big-world support; letting the default follow it would have made every
-	// unconfigured reader sixteen times cheaper to attack in exchange for a
-	// capability nobody asked that reader for.
+	// Non-positive means the default budget, deliberately below §8's ceiling so raising
+	// maxChunks does not cheapen attacks on unconfigured readers.
 	for _, n := range []int64{0, -1, math.MinInt64} {
 		if got := (readConfig{maxDecodedBytes: n}).decodedByteCeiling(); got != defaultDecodedBytes {
 			t.Fatalf("a ceiling of %d resolved to %d, not to the default %d", n, got, defaultDecodedBytes)
 		}
 	}
-	// And the default must be reachable from above: a caller holding a world
-	// larger than the default admits has to be able to say so, or the ceiling
-	// is a world-size limit wearing a budget's name.
+	// A caller holding a world larger than the default admits must be able to raise it.
 	if defaultDecodedBytes >= decodedBytesCeiling {
 		t.Fatalf("the default budget %d is not below §8's ceiling %d, so the option cannot be raised",
 			defaultDecodedBytes, decodedBytesCeiling)
@@ -328,8 +272,7 @@ func TestDecodeBudgetClampsUpwardOnly(t *testing.T) {
 		t.Fatalf("a caller raising the budget to %d got %d", defaultDecodedBytes*4, got)
 	}
 
-	// The behavioural half: a body naming one column more than §8 allows is
-	// refused for §8's rule however wide the caller's ceiling is.
+	// One column more than §8 allows is refused however wide the caller's ceiling.
 	reg := testRegistry(t)
 	w := &writer{}
 	hostileMetaPrefix(w)
@@ -350,13 +293,8 @@ func TestDecodeBudgetClampsUpwardOnly(t *testing.T) {
 	}
 }
 
-// TestIndexedDecodeBudgetIsPerHandle: the ceiling covers the directory the
-// handle retains plus one record on top of it, not each call independently.
-//
-// Per call would bound nothing. An indexed directory reaches four million
-// entries, every one of them a column the handle holds, and a per-call ceiling
-// would let a hostile file spend the caller's whole budget once per column
-// while the handle's own footprint grew without limit.
+// TestIndexedDecodeBudgetIsPerHandle: the ceiling covers the retained directory plus one
+// record. A per-call ceiling would let a hostile file spend it once per column.
 func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "indexed.pile")
@@ -373,8 +311,7 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// What the handle retains is the directory and the palettes. Any explicit
-	// limit turns the palette charge on, so ask a handle with room to spare.
+	// Any explicit limit turns the palette charge on, so probe with room to spare.
 	probe, err := OpenIndexed(path, reg, true, MaxDecodedBytes(1<<30))
 	if err != nil {
 		t.Fatal(err)
@@ -391,9 +328,7 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 		return OpenIndexed(path, reg, true, MaxDecodedBytes(ceiling))
 	}
 
-	// One byte short of the directory: refused at open, before a single column
-	// is read. That is the only point at which a caller can still decline the
-	// file rather than discover the cost after paying it.
+	// One byte short of the directory is refused at open, when the caller can still decline.
 	if iw, err := open(dirCost - 1); err == nil {
 		_ = iw.Close()
 		t.Fatalf("a ceiling of %d opened a directory of %d entries costing %d", dirCost-1, entries, dirCost)
@@ -403,11 +338,8 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 		t.Fatalf("a policy refusal at open claimed the file is corrupt: %v", err)
 	}
 
-	// Exactly the directory and nothing more: the open succeeds, because the
-	// directory is what the handle holds, and every column read fails, because
-	// there is nothing left to decode one with. This is the case that separates
-	// per handle from per call: a per-call ceiling of dirCost would decode any
-	// of these columns without noticing the directory at all.
+	// Exactly the directory: open succeeds and every column read fails. This separates per
+	// handle from per call.
 	iw, err := open(dirCost)
 	if err != nil {
 		t.Fatalf("a ceiling of exactly the directory refused to open it: %v", err)
@@ -421,10 +353,7 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Room for the directory and a record: every column reads, and reads again.
-	// A budget that was spent rather than reset per record would fail the
-	// second pass, which is the other half of "the directory plus any single
-	// record".
+	// Room for directory and record: the budget resets per record, so a second read works.
 	iw, err = open(dirCost + 64<<10)
 	if err != nil {
 		t.Fatal(err)
@@ -441,10 +370,8 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 	}
 }
 
-// TestIndexedDecodeBudgetChargesTheRecordColumn is the indexed half of
-// TestDecodeBudgetChargesColumnsWithNoStorages, and it exists for the same
-// reason: a record holding blocks would be refused by the storage charge alone,
-// so only a record with none proves that a decoded column is charged for.
+// TestIndexedDecodeBudgetChargesTheRecordColumn: a record with no storages proves a
+// decoded column is charged.
 func TestIndexedDecodeBudgetChargesTheRecordColumn(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "empty.pile")
@@ -452,8 +379,7 @@ func TestIndexedDecodeBudgetChargesTheRecordColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An untouched chunk is air everywhere, so every section is absent and the
-	// record decodes into no storages at all.
+	// An untouched chunk is all air, so the record decodes into no storages.
 	if err := w.Store(Column{X: 0, Z: 0, Col: &chunk.Column{Chunk: chunk.New(reg, overworldRange)}}); err != nil {
 		t.Fatal(err)
 	}
@@ -492,13 +418,8 @@ func TestIndexedDecodeBudgetChargesTheRecordColumn(t *testing.T) {
 	}
 }
 
-// TestIndexedDecodeBudgetDoesNotFallBack: a checkpoint refused for the caller's
-// ceiling must not send recovery looking for an older one.
-//
-// Recovery exists to step back past a checkpoint that is damaged. A checkpoint
-// that is merely larger than the caller allowed is not damaged, and silently
-// adopting an older one would answer a resource limit with data loss and report
-// it as a successful open.
+// TestIndexedDecodeBudgetDoesNotFallBack: a checkpoint over the caller's ceiling is not
+// damaged; adopting an older one would lose data and report success.
 func TestIndexedDecodeBudgetDoesNotFallBack(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "indexed.pile")
@@ -506,8 +427,7 @@ func TestIndexedDecodeBudgetDoesNotFallBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A small first checkpoint, then a much larger second one, so an older
-	// candidate exists and is cheap enough to fit a ceiling the newest cannot.
+	// A small first checkpoint and a much larger second, so a cheap older candidate exists.
 	if err := w.Store(buildTestColumn(t, reg, 0, 0)); err != nil {
 		t.Fatal(err)
 	}
@@ -523,8 +443,7 @@ func TestIndexedDecodeBudgetDoesNotFallBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A ceiling that fits the first checkpoint's one entry and not the last
-	// one's thirty-two.
+	// Fits the first checkpoint's one entry, not the last one's thirty-two.
 	iw, err := OpenIndexed(path, reg, true, MaxDecodedBytes(4*columnBytes))
 	if err == nil {
 		n := len(iw.Positions())
@@ -534,8 +453,7 @@ func TestIndexedDecodeBudgetDoesNotFallBack(t *testing.T) {
 	if !errors.Is(err, ErrDecodeBudget) {
 		t.Fatalf("refused, but not as a budget refusal: %v", err)
 	}
-	// And the same file opens fully when the ceiling allows it, so what was
-	// refused was the ceiling and not the file.
+	// The same file opens fully when the ceiling allows.
 	iw, err = OpenIndexed(path, reg, true)
 	if err != nil {
 		t.Fatal(err)
@@ -548,9 +466,8 @@ func TestIndexedDecodeBudgetDoesNotFallBack(t *testing.T) {
 	}
 }
 
-// TestDecodeBudgetSentinelIsNotCorrupt pins the one documented exception to
-// §8's "decode errors wrap ErrCorrupt": this sentinel must not, and must not
-// start to.
+// TestDecodeBudgetSentinelIsNotCorrupt pins the exception to §8's "decode errors wrap
+// ErrCorrupt".
 func TestDecodeBudgetSentinelIsNotCorrupt(t *testing.T) {
 	if errors.Is(ErrDecodeBudget, ErrCorrupt) {
 		t.Fatal("ErrDecodeBudget wraps ErrCorrupt: a policy refusal now claims the file is invalid")
@@ -563,8 +480,7 @@ func TestDecodeBudgetSentinelIsNotCorrupt(t *testing.T) {
 	if !errors.Is(err, ErrDecodeBudget) || errors.Is(err, ErrCorrupt) {
 		t.Fatalf("the budget's own error is wrong: %v", err)
 	}
-	// §8's storage ceiling in the same type is a validity rule and still says
-	// so, so the two halves of storageBudget report differently on purpose.
+	// §8's storage ceiling in the same type is a validity rule and still says so.
 	c := &storageBudget{limit: 1, byteLimit: decodedBytesCeiling}
 	err = c.charge(2)
 	if err == nil {
@@ -575,19 +491,9 @@ func TestDecodeBudgetSentinelIsNotCorrupt(t *testing.T) {
 	}
 }
 
-// TestIndexedColumnDecodesOutsideTheLockSafely drives Column against a
-// concurrent Store, which nothing else in the suite did.
-//
-// Column releases w.mu before decoding, deliberately, so a long decode does not
-// block a writer. Everything the decode needs is therefore snapshotted while
-// the lock is held — the palettes, and (since MaxDecodedBytes) the record
-// budget, which is derived from the live directory that Store grows. Reading
-// any of them off the struct after the unlock is a data race, and the race
-// detector is the only thing that will say so: the values involved are a map
-// length and some slice headers, so a torn read produces a wrong answer or a
-// panic rather than a test failure.
-//
-// Run with -race for this to mean anything, which `go test -race ./...` does.
+// TestIndexedColumnDecodesOutsideTheLockSafely drives Column against Store. Column
+// decodes after releasing w.mu, so palettes and record budget must be snapshotted under
+// the lock. Only meaningful with -race.
 func TestIndexedColumnDecodesOutsideTheLockSafely(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "race.pile")
@@ -629,10 +535,8 @@ func TestIndexedColumnDecodesOutsideTheLockSafely(t *testing.T) {
 	wg.Wait()
 }
 
-// TestExplicitLimitBoundsRealMemory measures what a decode retains and holds an
-// explicit limit to it. The flat model charged 128 bytes for a storage that
-// costs kilobytes, so small files passed small limits and cost hundreds of
-// megabytes.
+// TestExplicitLimitBoundsRealMemory holds retained memory to an explicit limit, as a
+// storage costs kilobytes.
 func TestExplicitLimitBoundsRealMemory(t *testing.T) {
 	reg := testRegistry(t)
 	empty := &writer{}
@@ -691,8 +595,7 @@ func TestExplicitLimitBoundsRealMemory(t *testing.T) {
 	}
 }
 
-// TestExplicitLimitBoundsTheBody: the body was inflated in full before any
-// limit applied, and check ignored its limit altogether.
+// TestExplicitLimitBoundsTheBody: an explicit limit applies before the body is inflated.
 func TestExplicitLimitBoundsTheBody(t *testing.T) {
 	reg := testRegistry(t)
 	file := oneBlobWorld(t, 1, false)

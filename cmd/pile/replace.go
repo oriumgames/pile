@@ -12,13 +12,9 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// cmdReplace rewrites block states throughout a pile world.
-//
-// The case it exists for is a converted world holding blocks from a behaviour
-// pack: pile convert --permissive brings them across with their real
-// identifiers, which is right when the server will register them and useless
-// when it will not. Turning them into air, or into something that looks close
-// enough, is the other half of that story.
+// cmdReplace rewrites block states throughout a pile world. Its main use is a
+// world converted with --permissive that holds behaviour-pack blocks the server
+// will not register.
 func cmdReplace(args []string) error {
 	fs := flag.NewFlagSet("replace", flag.ContinueOnError)
 	from := fs.String("from", "", "block identifier to replace, e.g. cubecraft:portal_side")
@@ -36,24 +32,19 @@ func cmdReplace(args []string) error {
 	}
 	dir := fs.Arg(0)
 
-	// The world's palette is readable without a registry, which is what makes
-	// this work on exactly the worlds that need it: an identifier the registry
-	// cannot resolve is still an identifier the file states plainly.
+	// Read the palette without a registry, so identifiers that cannot be
+	// resolved are found.
 	states, err := pile.WorldBlockStates(dir, limit.readOpts()...)
 	if err != nil {
 		return err
 	}
 
-	// The process-wide registry: world.NewBlockRegistry panics on Finalize in
-	// dragonfly v0.11.1 (Clone resets bitSize and the block hashes collide), so
-	// a clone is not available. Harmless for a CLI, which finalizes once and
-	// exits; a library caller doing this repeatedly would want the clone.
+	// The process-wide registry, because in dragonfly v0.11.1 a clone panics on
+	// Finalize.
 	reg := world.DefaultBlockRegistry
-	// Every state in the file is registered before the registry is closed, so
-	// the load below resolves all of them and no preserved-state sidecar is
-	// involved. Replacing a placeholder through the sidecar would mean editing
-	// two representations of one block and getting both right; this way there
-	// is one.
+	// Register every state before the registry is finalized, so the load
+	// resolves all of them and leaves no preserved-state sidecar to edit as
+	// well.
 	var unknown []format.BlockState
 	for _, s := range states {
 		added, err := pile.RegisterBlockState(reg, s)
@@ -72,9 +63,6 @@ func cmdReplace(args []string) error {
 			"give properties as name[k=v,k=v] if it needs them", *to)
 	}
 
-	// Which states go. --from names an identifier and takes all of its states:
-	// a caller who wants one state of one block is better served by saying so
-	// in a later flag than by having to spell every state out now.
 	victims := map[uint32]format.BlockState{}
 	for _, s := range pickStates(states, unknown, *from, *unresolved) {
 		rid, ok := reg.StateToRuntimeID(s.Name, s.Properties)
@@ -145,12 +133,9 @@ func pickStates(all, unknown []format.BlockState, from string, unresolved bool) 
 	return out
 }
 
-// replaceInColumn swaps every victim runtime ID for the target, counting what
-// it changed.
-//
-// A section whose palette holds no victim is skipped without reading a single
-// position, which is what keeps this cheap: the blocks being replaced are
-// usually a handful of identifiers in a world of thousands of sections.
+// replaceInColumn swaps every victim runtime ID for the target and counts the
+// changes. A section whose palette holds no victim is skipped without reading
+// its positions.
 func replaceInColumn(c format.Column, victims map[uint32]format.BlockState, target uint32, counts map[string]int) {
 	for _, sub := range c.Col.Chunk.Sub() {
 		if sub.Empty() {
@@ -185,9 +170,8 @@ func replaceInColumn(c format.Column, victims map[uint32]format.BlockState, targ
 	}
 }
 
-// parseState splits "name[k=v,k=v]" into its parts. Properties are read as
-// strings; the registry lookup below is what decides whether they name a real
-// state, and a value whose type is wrong simply does not match one.
+// parseState splits "name[k=v,k=v]" into its parts. Property values stay
+// strings; the registry lookup decides whether they name a real state.
 func parseState(s string) (string, map[string]any) {
 	open := strings.IndexByte(s, '[')
 	if open < 0 || !strings.HasSuffix(s, "]") {
@@ -205,8 +189,8 @@ func parseState(s string) (string, map[string]any) {
 	return name, props
 }
 
-// sameProps compares a state's properties against ones given on the command
-// line, which arrive as strings whatever the state stores.
+// sameProps compares a state's properties with ones from the command line.
+// Those are always strings, so values are compared as rendered.
 func sameProps(have map[string]any, want map[string]any) bool {
 	if len(have) != len(want) {
 		return false
@@ -237,9 +221,7 @@ func stateLabel(s format.BlockState) string {
 	return s.Name + "[" + strings.Join(parts, ",") + "]"
 }
 
-// sortedCountKeys orders the report. identity.go has a sortedKeys of its own
-// over a different value type; one generic helper for two call sites in two
-// files would be indirection for its own sake.
+// sortedCountKeys returns the identifiers in the order the report prints them.
 func sortedCountKeys(m map[string]int) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

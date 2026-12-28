@@ -16,21 +16,14 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// cmdBlocks lists the block identifiers a leveldb world uses, and the property
-// values each of them takes.
+// cmdBlocks lists the block identifiers a leveldb or pile world uses, and the
+// property values each takes. It reads palettes without a registry, because
+// registering a behaviour pack's blocks requires knowing them first, and
+// dragonfly's decoder refuses a state it cannot resolve.
 //
-// It exists for a chicken-and-egg. Converting a world whose blocks come from a
-// behaviour pack needs a registry that knows those blocks; knowing which blocks
-// to register needs to read the world; and reading the world through dragonfly
-// needs the registry, because its decoder refuses a state it cannot resolve
-// rather than substituting anything. The way out is to read the palettes
-// without decoding anything, which needs no registry at all.
-//
-// The property schema in the output is not decoration. A custom block is
-// announced to the client once per identifier, and the client generates the
-// state list itself from the declared properties -- so a block registered with
-// four states and declared with none leaves the client's palette shorter than
-// the server's, and every block after it renders as something else.
+// The property schema matters: a client rebuilds a custom block's state list
+// from its declared properties, so a block registered with four states and
+// declared with none shifts every later block in the client's palette.
 func cmdBlocks(args []string) error {
 	fs := flag.NewFlagSet("blocks", flag.ContinueOnError)
 	customOnly := fs.Bool("custom", false, "list only identifiers outside the minecraft: namespace")
@@ -97,15 +90,12 @@ func cmdBlocks(args []string) error {
 	return nil
 }
 
-// IsMCDBDir reports whether dir looks like a leveldb world. It is the same
-// question IsMCDB answers in the library, asked without importing it here.
+// IsMCDBDir reports whether dir looks like a leveldb world.
 func IsMCDBDir(dir string) bool { return isMcdb(dir) }
 
-// scanPalettes groups the world's block states by identifier. The scan itself
-// is pile.MCDBBlockStates, shared with the permissive converter: this used to
-// hold its own copy, and when the copy turned out to mishandle uniform storages
-// it under-reported by a factor of six while the converter it was meant to
-// inform failed on a block the report never mentioned.
+// scanPalettes groups a leveldb world's block states by identifier. It uses the
+// same scan as the permissive converter, so the two always report the same
+// states.
 func scanPalettes(dir string) (map[string][]map[string]any, error) {
 	states, err := pile.MCDBBlockStates(dir)
 	if err != nil {
@@ -119,8 +109,8 @@ func scanPalettes(dir string) (map[string][]map[string]any, error) {
 }
 
 // schemaOf renders the property values an identifier's states take, which is
-// what a custom block has to declare through block.Permutable.States() for a
-// client to rebuild the same state list the server holds.
+// what a custom block has to declare for a client to rebuild the server's state
+// list.
 func schemaOf(states []map[string]any) string {
 	values := map[string][]string{}
 	for _, st := range states {
@@ -144,9 +134,8 @@ func schemaOf(states []map[string]any) string {
 	return strings.Join(parts, "  ")
 }
 
-// pilePalettes reads the block palette of a pile world or file. Like the mcdb
-// path it needs no registry: format.BlockStates reports the palette as it is
-// stored, which is names and properties.
+// pilePalettes reads the block palette of a pile world or file. It needs no
+// registry.
 func pilePalettes(target string, limit decodeLimit) (map[string][]map[string]any, error) {
 	files, err := pileFiles(target)
 	if err != nil {
@@ -198,8 +187,8 @@ func pilePalettes(target string, limit decodeLimit) (map[string][]map[string]any
 	return states, nil
 }
 
-// namespaceHint picks a non-vanilla namespace to name in the hint, so the
-// suggested command is one a reader can paste rather than adapt.
+// namespaceHint picks a non-vanilla namespace, so the suggested command can be
+// pasted as is.
 func namespaceHint(states map[string][]map[string]any) string {
 	spaces := map[string]bool{}
 	for name := range states {

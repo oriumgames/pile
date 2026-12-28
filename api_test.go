@@ -183,12 +183,8 @@ func TestColumnsIterator(t *testing.T) {
 	}
 }
 
-// TestProviderMaxDecodedBytes threads the provider's decode ceiling down to the
-// format readers, in both storage modes.
-//
-// The provider is where the option is actually reached from, so a format-level
-// test alone would leave the wiring unproved: pile.MaxDecodedBytes could set a
-// field nothing reads and every format test would stay green.
+// TestProviderMaxDecodedBytes: MaxDecodedBytes reaches the format readers in
+// both storage modes.
 func TestProviderMaxDecodedBytes(t *testing.T) {
 	reg := testRegistry(t)
 	for _, mode := range []struct {
@@ -222,8 +218,8 @@ func TestProviderMaxDecodedBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// A ceiling of one byte does not, and says so as policy rather than
-			// as corruption.
+			// A ceiling of one byte does not, and the refusal is policy rather
+			// than corruption.
 			_, err = Open(dir, append(slices.Clone(mode.opts), MaxDecodedBytes(1))...)
 			if err == nil {
 				t.Fatal("a one-byte ceiling opened the world: the option is not reaching the reader")
@@ -238,14 +234,8 @@ func TestProviderMaxDecodedBytes(t *testing.T) {
 	}
 }
 
-// TestMetadataSurvivesAWorldWithNoColumns.
-//
-// SetUserData and SaveSettings on a world that has no chunks yet reported
-// success and wrote nothing at all: the save iterates dimensions, a fresh
-// provider has none, so no file was written, the directory was never created
-// and Close returned nil. SaveAs had always handled this case; the save behind
-// Close had not, so the two disagreed about whether a world can be metadata
-// only.
+// TestMetadataSurvivesAWorldWithNoColumns: user data and settings set on a
+// world without chunks are written, although no dimension exists yet.
 func TestMetadataSurvivesAWorldWithNoColumns(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "fresh")
 	p, err := Open(dir)
@@ -272,8 +262,7 @@ func TestMetadataSurvivesAWorldWithNoColumns(t *testing.T) {
 }
 
 // TestNBTUserDataRoundTrips: user data is an opaque blob, so NBT goes through
-// it byte for byte. Worth pinning because the CLI decides how to show a blob by
-// probing it, and a probe that reformatted one would be lossy.
+// it byte for byte.
 func TestNBTUserDataRoundTrips(t *testing.T) {
 	reg := testRegistry(t)
 	blob, err := format.MarshalNBT(map[string]any{

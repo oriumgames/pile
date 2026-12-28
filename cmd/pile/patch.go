@@ -31,8 +31,8 @@ import (
 var patchMagic = []byte("PILP")
 
 // dimContentHash computes the base-identity hash of a dimension. A missing
-// dimension hashes as an empty one, so patches spanning added or removed
-// dimensions work.
+// dimension hashes as an empty one, so patches can span added or removed
+// dimensions.
 func dimContentHash(df *pile.DimFile, reg world.BlockRegistry) (uint64, error) {
 	var src []format.Column
 	if df != nil {
@@ -190,8 +190,8 @@ func cmdApply(args []string) error {
 		}
 		wantBase := binary.LittleEndian.Uint64(hb[:])
 		if !*force {
-			// A missing dimension hashes as an empty one: skipping the check
-			// there would let a delta patch build a partial dimension.
+			// A missing dimension hashes as an empty one. Skipping the check
+			// for it would let a delta patch build a partial dimension.
 			got, err := dimContentHash(wf.Dim(dim), reg)
 			if err != nil {
 				return err

@@ -23,10 +23,9 @@ type Column struct {
 	UserData []byte
 
 	// Unknown, UnknownTicks and UnknownStates preserve block states that did
-	// not resolve against the registry at decode time: the runtime sees
-	// placeholder blocks, but re-encoding emits the original states wherever
-	// the placeholder is still in place, so a load/save round trip is
-	// lossless.
+	// not resolve at decode time. The runtime sees placeholder blocks;
+	// re-encoding emits the original state wherever the placeholder is still in
+	// place.
 	Unknown       []UnknownBlock
 	UnknownTicks  []UnknownTick
 	UnknownStates []BlockState
@@ -53,10 +52,9 @@ type UnknownBlock struct {
 }
 
 // UnknownTick records a scheduled block update whose block state did not
-// resolve, so it is not lost on re-encode. The update is identified by its
-// position and firing tick rather than by slice index: dragonfly builds the
-// scheduled-block slice in arbitrary order and range adaptation may drop
-// entries, so an index would not survive a load/store cycle.
+// resolve, so it is not lost on re-encode. It is identified by position and
+// firing tick, not slice index: dragonfly orders the scheduled-block slice
+// arbitrarily and range adaptation may drop entries.
 type UnknownTick struct {
 	// Pos is the absolute block position of the update.
 	Pos [3]int32
@@ -77,11 +75,10 @@ type WorldData struct {
 	Columns  []Column
 }
 
-// rawBlockSec is one extracted block storage before global palette
-// resolution: local palette of runtime IDs plus 4096 indices (nil = uniform).
-// states, when non-nil, marks palette entries that stand for preserved
-// unknown states (-1 = a real runtime ID, >= 0 = index into the column's
-// UnknownStates).
+// rawBlockSec is one extracted block storage before global palette resolution:
+// local palette of runtime IDs plus 4096 indices (nil = uniform). A states
+// entry >= 0 marks a preserved unknown state and indexes the column's
+// UnknownStates; -1 is a real runtime ID.
 type rawBlockSec struct {
 	rids   []uint32
 	idx    []uint16
@@ -168,19 +165,16 @@ type tickIntermediate struct {
 	at         int64
 }
 
-// colBlobs holds the canonical section blob bytes of one column, computed in
-// parallel after palette finalization. A nil biome entry means the section is
-// absent (no data, or uniformly the world default).
+// colBlobs holds the canonical section blob bytes of one column. A nil biome
+// entry means the section is absent: no data, or uniformly the world default.
 type colBlobs struct {
 	block [][][]byte // per section, per layer
 	biome [][]byte   // per section; nil = absent
 }
 
-// WriteWorld encodes a world to out in solid mode. Chunks are read-only
-// inputs: extraction canonicalizes (used-only palettes, air-only layers
-// dropped) without mutating them. Output is deterministic unless
-// Options.FastCompression is set: identical content, registry and options
-// produce identical bytes.
+// WriteWorld encodes a world to out in solid mode. Chunks are read-only inputs.
+// The output is deterministic unless Options.FastCompression is set: identical
+// content, registry and options produce identical bytes.
 func WriteWorld(out io.Writer, d *WorldData, reg world.BlockRegistry, opts Options) error {
 	if err := validateWorldData(d); err != nil {
 		return err
@@ -205,9 +199,7 @@ func WriteWorld(out io.Writer, d *WorldData, reg world.BlockRegistry, opts Optio
 	parallelFor(len(cols), opts.Workers, func(i int) {
 		raws[i] = extractColumnRaw(cols[i], opts.SkipBiomes, opts.StoreLight, placeholder)
 	})
-	// StoreLight claims the records carry light. If none does, setting it
-	// anyway is a second encoding of the same world with the flag clear, and
-	// the content hash covers the whole body, so the difference is real.
+	// The flag must be clear when no section carries light (§2.3).
 	storeLight := opts.StoreLight
 	if storeLight {
 		storeLight = false
@@ -333,8 +325,8 @@ func WriteWorld(out io.Writer, d *WorldData, reg world.BlockRegistry, opts Optio
 		flags |= FlagStats
 	}
 
-	// The decoder caps a decompressed body at maxDecodedBody, so a writer that
-	// sails past it produces a file it cannot read back.
+	// The decoder caps the body at maxDecodedBody, so a larger one could not be
+	// read back.
 	if n := body.len(); n > maxDecodedBody {
 		return fmt.Errorf("pile: body is %d bytes, limit %d", n, maxDecodedBody)
 	}
@@ -391,10 +383,7 @@ func validateWorldData(d *WorldData) error {
 		if err := checkBlob(b.p, b.what); err != nil {
 			return err
 		}
-		// The format designates these blobs as NBT, so they must satisfy the
-		// canonical NBT rules: a writer that emits a malformed or
-		// non-canonical one produces a file conforming readers must reject.
-		// User data stays opaque.
+		// Readers reject malformed or non-canonical NBT, so refuse it here.
 		if b.nbt && len(b.p) > 0 {
 			if err := validateNBT(b.p); err != nil {
 				return fmt.Errorf("pile: %s: %w", b.what, err)
@@ -404,9 +393,7 @@ func validateWorldData(d *WorldData) error {
 	if err := checkSettingsBlob(d.Settings); err != nil {
 		return err
 	}
-	// The reader bounds how many section storages a file decodes into; the
-	// writer is bounded by the same number, so it cannot produce a file it
-	// would then refuse to read.
+	// The reader enforces the same storage ceiling.
 	storages := 0
 	for _, c := range d.Columns {
 		if c.Col == nil || c.Col.Chunk == nil {
@@ -422,10 +409,8 @@ func validateWorldData(d *WorldData) error {
 	if len(d.Columns) > maxChunks {
 		return fmt.Errorf("pile: %d chunks exceeds limit %d", len(d.Columns), maxChunks)
 	}
-	// Chunk positions are unique. Two columns at one position have equal
-	// Morton keys, so their record order would be decided by the caller's
-	// slice order rather than by the content, and a reader has no defined way
-	// to choose between them.
+	// Two columns at one position would be ordered by the caller's slice, and a
+	// reader cannot choose between them (§4).
 	seen := make(map[[2]int32]struct{}, len(d.Columns))
 	for _, c := range d.Columns {
 		if _, dup := seen[[2]int32{c.X, c.Z}]; dup {
@@ -440,8 +425,7 @@ func validateWorldData(d *WorldData) error {
 }
 
 // settingsSchema fixes the tag of every field §7.1 names. Unlisted keys are
-// preserved verbatim and unconstrained, but a listed one carrying the wrong
-// tag makes the same settings expressible two ways.
+// preserved verbatim and unconstrained.
 var settingsSchema = map[string]string{
 	"name": "string", "time": "int64", "timeCycle": "uint8",
 	"spawnX": "int32", "spawnY": "int32", "spawnZ": "int32",
@@ -451,10 +435,8 @@ var settingsSchema = map[string]string{
 	"defaultGameMode": "int32", "difficulty": "int32", "tickRange": "int32",
 }
 
-// checkSettingsBlob enforces the settings schema of §7.1, which is the whole
-// of §7. The tag of each specified field is fixed, and a dynamically typed
-// decoder cannot tell afterwards which one a value came from, so the blob has
-// to be right on the way in.
+// checkSettingsBlob enforces the settings schema of §7.1. A dynamically typed
+// decoder cannot recover the tag afterwards, so a wrong one is refused here.
 func checkSettingsBlob(b []byte) error {
 	if len(b) == 0 {
 		return nil
@@ -475,9 +457,8 @@ func checkSettingsBlob(b []byte) error {
 	return nil
 }
 
-// statsSchema fixes the tag of every field §4.2 names. As in §7, presence is a
-// convention and spelling is a rule: a summary missing a counter is valid, one
-// carrying a counter as an int is a second encoding of the same number.
+// statsSchema fixes the tag of every field §4.2 names. A missing counter is
+// valid; one with the wrong tag is not.
 var statsSchema = map[string]string{
 	"chunks": "int64", "filledSections": "int64", "uniqueBlobs": "int64",
 	"blockStates": "int64", "biomes": "int64",
@@ -504,8 +485,8 @@ func checkStatsBlob(b []byte) error {
 	return nil
 }
 
-// compareNBT orders two compounds by their canonical encodings, giving a
-// total order for entries that are otherwise equal.
+// compareNBT orders two compounds by their canonical encodings. Compounds that
+// cannot be encoded compare equal; writing them reports the error.
 func compareNBT(a, b map[string]any) int {
 	ea, erra := marshalNBT(a)
 	eb, errb := marshalNBT(b)
@@ -526,10 +507,9 @@ func comparePos(a, b cube.Pos) int {
 	return cmp.Compare(a.X(), b.X())
 }
 
-// AlignedRange reports whether a vertical range is representable: records
-// store a section index and a section count, so the range must start on a
-// 16-block boundary and span whole sections. Every Bedrock dimension does;
-// a custom one that does not must be rejected rather than silently re-based.
+// AlignedRange reports whether a vertical range is representable. Records store
+// a section index and count, so the range must start on a 16-block boundary and
+// span whole sections. Every Bedrock dimension does.
 func AlignedRange(r cube.Range) bool {
 	return r[0]%16 == 0 && (r[1]-r[0]+1)%16 == 0 && r[1] > r[0]
 }
@@ -547,10 +527,8 @@ func validateColumn(c Column) error {
 	if !AlignedRange(r) {
 		return fmt.Errorf("pile: chunk (%d,%d) has vertical range %v, which is not 16-block aligned and cannot be stored exactly", c.X, c.Z, r)
 	}
-	// Block Y is an int16 throughout dragonfly's chunk API and the section
-	// index is stored as an int32, so a range outside that is not
-	// representable. Alignment alone would let one through to be silently
-	// narrowed into a completely different range.
+	// Block Y is an int16 throughout dragonfly's chunk API. A range outside it
+	// would be silently narrowed into a different one.
 	if r[0] < math.MinInt16 || r[1] > math.MaxInt16 {
 		return fmt.Errorf("pile: chunk (%d,%d) has vertical range %v, which is outside the representable block Y domain", c.X, c.Z, r)
 	}
@@ -563,19 +541,12 @@ func validateColumn(c Column) error {
 	if n := len(c.Col.ScheduledBlocks); n > maxPerChunk {
 		return fmt.Errorf("pile: chunk (%d,%d) has %d scheduled ticks, limit %d", c.X, c.Z, n, maxPerChunk)
 	}
-	// Every position a record carries has to lie inside the column it is stored
-	// in, and neither half of that was checked. A record stores a block entity's
-	// x and z as one packed nibble pair, so a position outside the column's
-	// 16x16 footprint is silently folded back into it: (100,0,200) in chunk
-	// (0,0) was written, and read back, as (4,0,8). Two positions 16 apart fold
-	// onto one, and the reader then refuses the file for repeating a position —
-	// so the same gap produced both a wrong answer reported as success and a
-	// file this writer's own reader rejects. The Y is not folded but is not
-	// bounded either, and the reader requires it to lie inside the span the
-	// record declares.
+	// A record packs x and z into nibbles, so a position outside the column's
+	// footprint would silently fold back into it. The reader also requires Y to
+	// lie inside the record's span (§4).
 	//
-	// Computed in int64: X reaches MaxInt32 and 16*MaxInt32 does not fit an
-	// int32, nor an int on a 32-bit build.
+	// Computed in int64: 16*MaxInt32 does not fit an int32, nor an int on a
+	// 32-bit build.
 	loX, loZ := int64(c.X)*16, int64(c.Z)*16
 	inColumn := func(p cube.Pos, what string) error {
 		if x := int64(p.X()); x < loX || x > loX+15 {
@@ -592,9 +563,8 @@ func validateColumn(c Column) error {
 		}
 		return nil
 	}
-	// The collection orders are total only because their keys are unique, so
-	// uniqueness is a rule and not an assumption. The reader rejects these, and
-	// a writer that emits them produces a file it cannot read back.
+	// The collection orders are total only because their keys are unique
+	// (§4.8), and the reader rejects repeats.
 	bePos := make(map[cube.Pos]struct{}, len(c.Col.BlockEntities))
 	for _, be := range c.Col.BlockEntities {
 		if err := inColumn(be.Pos, "block entity"); err != nil {
@@ -624,19 +594,12 @@ func validateColumn(c Column) error {
 	return nil
 }
 
-// projectCollections marshals a column's block entities and entities exactly
-// as they will be written, then puts them in canonical order.
+// projectCollections marshals a column's block entities and entities exactly as
+// they will be written, then puts them in canonical order. Dragonfly builds
+// these slices by ranging maps, so their order varies between saves.
 //
-// Dragonfly builds these slices by ranging maps, so their order varies between
-// saves of identical content. Determinism is a format guarantee, not an
-// accident of the caller's iteration, so the order is imposed here.
-//
-// Ties break on the bytes that will actually be written, which is why each
-// entry is projected and marshalled before the sort rather than after.
-// Ordering on the caller's map instead would let discarded values decide the
-// file: a block entity's x/y/z are stripped on encode and an entity's UniqueID
-// is overwritten with its authoritative ID, yet both are still present in the
-// data the caller handed over.
+// Entries are marshalled before the sort because ties break on the written
+// bytes (§4.8), not on values the encoding strips or replaces.
 func projectCollections(c Column) ([]beSortable, []entSortable, error) {
 	bes := make([]beSortable, 0, len(c.Col.BlockEntities))
 	for _, be := range c.Col.BlockEntities {
@@ -687,27 +650,17 @@ func projectCollections(c Column) ([]beSortable, []entSortable, error) {
 }
 
 // extractColumnRaw converts a column into raw form without touching shared
-// state or mutating the chunk (safe to run in parallel and on columns shared
-// with concurrent readers). Canonicalization that dragonfly's Compact would
-// perform happens during extraction instead: palettes are reduced to used
-// entries and air-only layers are dropped.
+// state or mutating the chunk, so it may run in parallel and on columns shared
+// with concurrent readers. It reduces palettes to used entries and drops
+// trailing all-air layers.
 func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32) colRaw {
 	ch := c.Col.Chunk
 	air := chunkAir(ch)
 
 	bes, ents, projErr := projectCollections(c)
-	// Scheduled updates are ordered by position and firing tick here; ties
-	// are broken later by the final palette reference (see sortTicks), which
-	// is registry-independent. Sorting by runtime ID at this point would make
-	// the bytes depend on how a registry happened to number its states.
-	//
-	// This sort has no negative control and cannot have one; it is recorded
-	// here rather than left to look like a coverage hole. sortTicks
-	// imposes a total order on (y, x, z, tick, final palette reference)
-	// afterwards, and two updates that tie on all five encode as identical
-	// bytes, so no input distinguishes this order from any other. It is kept
-	// because a stable sort wants a deterministic base, not because the wire
-	// can tell.
+	// Order by position and firing tick only. Sorting by runtime ID would make
+	// the bytes depend on how a registry numbers its states; sortTicks breaks
+	// ties by final palette reference. This sort gives it a deterministic base.
 	ticks := slices.Clone(c.Col.ScheduledBlocks)
 	slices.SortStableFunc(ticks, func(a, b chunk.ScheduledBlockUpdate) int {
 		if v := comparePos(a.Pos, b.Pos); v != 0 {
@@ -752,11 +705,8 @@ func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32)
 	for i, sub := range subs {
 		layers := sub.Layers()
 		sec := int32(r[0]>>4) + int32(i)
-		// A preserved state can name a layer the runtime never allocated: on a
-		// registry whose placeholder resolves to air, a layer holding only
-		// unresolved blocks has no storage, and neither does the section
-		// beneath it. Walking only the allocated layers would drop exactly
-		// those entries, so the walk covers whatever the sidecar reaches.
+		// A preserved state can name a layer with no storage when the
+		// placeholder resolves to air, so walk every layer the sidecar reaches.
 		n := max(len(layers), sidecarN[sec])
 		if n == 0 {
 			continue
@@ -771,18 +721,16 @@ func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32)
 			if l < len(layers) {
 				rs = extractBlockRaw(layers[l])
 			}
-			// Inject preserved states first: with a registry where the
-			// placeholder resolves to air, an air-only test before injection
-			// would discard the layer and lose them.
+			// Inject before the air test below: the placeholder may be air, and
+			// the layer would be dropped with its preserved states.
 			if entries := unknownBySec[secLayer{sec: sec, layer: uint8(l)}]; len(entries) > 0 {
 				injectUnknown(&rs, entries, placeholder, len(c.UnknownStates))
 			}
 			secs = append(secs, rs)
 		}
-		// Layer numbers are semantic: layer 1 is the waterlogging layer, so an
-		// all-air layer 0 under a populated layer 1 is meaningful state.
-		// Only trailing all-air layers may be dropped, because a layer past
-		// the last stored one already reads as air.
+		// Only trailing all-air layers may be dropped. Layer numbers are
+		// semantic (§4), so an all-air layer 0 under a waterlogging layer 1
+		// stays.
 		for len(secs) > 0 && airOnlyLayer(secs[len(secs)-1], air) {
 			secs = secs[:len(secs)-1]
 		}
@@ -806,8 +754,8 @@ func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32)
 		}
 		plains := plainsBiomeName()
 		name := func(state uint32) (string, bool) {
-			// A sidecar entry naming a state the column does not carry is
-			// malformed input, not a reason to panic.
+			// A sidecar entry naming a missing state is malformed input, not a
+			// reason to panic.
 			if int(state) >= len(c.UnknownBiomeNames) {
 				return "", false
 			}
@@ -839,9 +787,8 @@ func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32)
 		}
 	}
 	if storeLight {
-		// Light is collected per section independently of block presence:
-		// dragonfly's lighting pass fills air-only sections with full sky
-		// light, so tying light to block presence would silently drop it.
+		// Light is independent of block presence (§4.6): dragonfly fills
+		// air-only sections with full sky light.
 		cr.light = make([]lightPair, len(subs))
 		for i, sub := range subs {
 			bl, sk := subLight(sub)
@@ -890,9 +837,9 @@ func extractColumnRaw(c Column, skipBiomes, storeLight bool, placeholder uint32)
 	return cr
 }
 
-// injectUnknown rewrites positions still holding the placeholder runtime ID
-// to reference their preserved original states, then recompacts the local
-// palette to used entries so the output stays canonical.
+// injectUnknown points positions still holding the placeholder at their
+// preserved original states, then reduces the local palette to used entries so
+// the output stays canonical.
 func injectUnknown(rs *rawBlockSec, entries []UnknownBlock, placeholder uint32, nStates int) {
 	// Materialise indices (a uniform storage points everything at slot 0).
 	if rs.idx == nil {
@@ -982,10 +929,8 @@ func extractBlockRaw(storage *chunk.PalettedStorage) rawBlockSec {
 func plainsBiomeName() string { return "minecraft:plains" }
 
 // foldDuplicates collapses local palette slots that resolved to one global
-// entry. Aliases are merged globally, so a section using two of them is
-// uniform even though its local palette has two slots, and the uniform test
-// that drives default-biome elision runs before the blob encoder would have
-// folded them.
+// entry. A section using two aliases of one biome is uniform, and default-biome
+// elision tests uniformity before the blob encoder would fold them.
 func foldDuplicates(sd secData) secData {
 	if len(sd.pal) < 2 || sd.idx == nil {
 		return sd
@@ -1023,12 +968,10 @@ type bioKey struct {
 	idx uint16
 }
 
-// splitUnknownBiomes re-emits preserved biome names at the exact positions
-// they were read from. Renaming a palette entry in place cannot do this: a
-// fallback slot is shared by every position that resolved to it, so renaming
-// it would give one preserved name to all of them, and a uniform section has
-// no indices to consult at all. The section is rebuilt per position instead,
-// which is also what makes a uniform section able to carry them.
+// splitUnknownBiomes re-emits preserved biome names at the exact positions they
+// were read from. It rebuilds the section per position because a fallback slot
+// is shared by every position that resolved to it, so renaming the slot would
+// rename them all.
 func splitUnknownBiomes(rs rawBiomeSec, sec int32, plains string,
 	unknown map[bioKey]uint32, name func(uint32) (string, bool),
 ) (rawBiomeSec, error) {
@@ -1094,15 +1037,9 @@ type secLayer struct {
 	layer uint8
 }
 
-// sidecarLayerCounts folds a sidecar's (section, layer) keys into one entry per
-// section: how many layers that section's preserved-state entries reach, so a
-// layer the runtime never allocated is still written.
-//
-// This used to be a per-section scan of the whole key set, which made both
-// writers quadratic in (sections or cells) x (sidecar keys) — a 155-byte
-// structure file of 1,048,576 cells and 4,096 preserved states took 125 seconds
-// to re-encode, and ContentHash re-encodes what it decodes. One pass over the
-// keys answers every section, and the answer is the same one, so no byte moves.
+// sidecarLayerCounts maps each section to the number of layers its preserved
+// states reach. It is one pass over the keys, because scanning them per section
+// is quadratic and a small structure file can hold a million cells.
 func sidecarLayerCounts(unknownBySec map[secLayer][]UnknownBlock) map[int32]int {
 	if len(unknownBySec) == 0 {
 		return nil
@@ -1116,25 +1053,16 @@ func sidecarLayerCounts(unknownBySec map[secLayer][]UnknownBlock) map[int32]int 
 	return out
 }
 
-// airOnlyLayer reports whether a layer holds nothing but air, carrying no
-// preserved state that would make it worth storing.
-//
-// Every entry is tested, not just the first of a single-entry palette. A
-// storage may hold air in more than one slot -- Bedrock writes one when an edit
-// removes the last non-air block without rebuilding the palette -- and a
-// one-slot test called that layer content. It then survived the trim below,
-// global resolution folded both slots onto the one air entry, and the blob went
-// out uniformly air: a file this package's own reader rejects with "section 0
-// ends in an all-air layer". A converted skyblock lobby produced exactly one
-// such chunk out of 1 806.
+// airOnlyLayer reports whether a layer holds nothing but air and no preserved
+// state. Every entry is tested because a storage may hold air in more than one
+// slot: Bedrock leaves one when an edit removes the last non-air block without
+// rebuilding the palette.
 func airOnlyLayer(rs rawBlockSec, air uint32) bool {
 	for i, rid := range rs.rids {
 		if rid != air {
 			return false
 		}
-		// A preserved unresolved state stands in the palette as its
-		// placeholder, which may itself be air; it is content regardless, and
-		// dropping the layer would discard the state it was preserving.
+		// A preserved state is content even when its placeholder is air.
 		if rs.states != nil && rs.states[i] >= 0 {
 			return false
 		}
@@ -1143,8 +1071,8 @@ func airOnlyLayer(rs rawBlockSec, air uint32) bool {
 }
 
 // resolveColumn maps a raw column's local palettes into the global palette
-// builders. The call order matches the historical serial encoder, keeping
-// palette build order (and therefore output) identical.
+// builders. The call order fixes the first-seen palette order, which indexed
+// files store (§5.3), so changing it changes their bytes.
 func resolveColumn(cr *colRaw, addBlock func(rid uint32) uint32, addBiome func(name string) uint32, addState func(bs BlockState) uint32, uncount, uncountBiome func(i uint32)) colIntermediate {
 	ci := colIntermediate{
 		x: cr.x, z: cr.z,
@@ -1172,9 +1100,8 @@ func resolveColumn(cr *colRaw, addBlock func(rid uint32) uint32, addBiome func(n
 				} else {
 					pal[j] = addBlock(rid)
 				}
-				// The reference count is appearances in local palettes, not
-				// slots: a local palette holding two aliases of one state
-				// contains it once.
+				// §3.1 counts local palettes, not slots: two aliases of one
+				// state in one palette are one appearance.
 				if _, dup := seen[pal[j]]; dup {
 					uncount(pal[j])
 				}
@@ -1192,8 +1119,7 @@ func resolveColumn(cr *colRaw, addBlock func(rid uint32) uint32, addBiome func(n
 		bseen := make(map[uint32]struct{}, len(bs.names))
 		for j, name := range bs.names {
 			pal[j] = addBiome(name)
-			// As for block states: a registry may number one biome twice, and
-			// a local palette naming it twice contains it once.
+			// As for block states: one biome numbered twice is one appearance.
 			if _, dup := bseen[pal[j]]; dup {
 				uncountBiome(pal[j])
 			}
@@ -1249,9 +1175,8 @@ func buildColBlobs(ci *colIntermediate, blockRemap, biomeRemap []uint32, default
 // blob table reference, indexed mode inlines the blob bytes.
 type blobSink func(w *writer, blob []byte)
 
-// sortTicks applies the canonical scheduled-update order, breaking ties on
-// position and firing tick with the final global block reference. It runs
-// after palette finalization because only then is that reference known.
+// sortTicks applies the canonical scheduled-update order (§4.8). It runs after
+// palette finalization because ties break on the final block reference.
 func sortTicks(ticks []tickIntermediate, blockRemap []uint32) {
 	slices.SortStableFunc(ticks, func(a, b tickIntermediate) int {
 		if v := cmp.Compare(a.y, b.y); v != 0 {

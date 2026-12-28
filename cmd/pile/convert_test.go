@@ -111,26 +111,16 @@ func TestConvertBothWays(t *testing.T) {
 	}
 }
 
-// TestUnresolvedConvertErrorTellsThemApart.
-//
-// A conversion stops on a state the registry cannot resolve for two quite
-// different reasons, and the message used to assert the wrong one: it blamed a
-// behaviour pack even when every unresolved identifier was minecraft:. A lobby
-// that arrived here had 200 unresolved states, all vanilla, because the world
-// predates the Minecraft that split minecraft:carpet into minecraft:blue_carpet
-// -- for which --permissive converts but leaves vanilla blocks placeholdered,
-// and upgrading the world is the real fix.
+// TestUnresolvedConvertErrorTellsThemApart covers the helpers that count and
+// rank the unresolved vanilla and custom states for the error message.
 func TestUnresolvedConvertErrorTellsThemApart(t *testing.T) {
-	// A real leveldb world is out of reach here, so the classifier is driven
-	// through the pieces the message is built from.
 	vanilla := map[string]int{"minecraft:carpet": 10, "minecraft:wool": 11, "minecraft:log": 5}
 	custom := map[string]int{"cubecraft:portal_side": 3}
 
 	if got := countStates(vanilla); got != 26 {
 		t.Errorf("countStates = %d, want 26", got)
 	}
-	// Most states first, ties by name, so the list is stable and the biggest
-	// offender is the one somebody sees.
+	// Most states first, ties by name, so the list is stable.
 	if got := topNames(vanilla, 2); got[0] != "minecraft:wool" || got[1] != "minecraft:carpet" {
 		t.Errorf("topNames = %v, want wool then carpet", got)
 	}
@@ -142,8 +132,7 @@ func TestUnresolvedConvertErrorTellsThemApart(t *testing.T) {
 	}
 }
 
-// TestBlockVersionString: the version is four packed bytes, and it is quoted at
-// somebody trying to work out which Minecraft their world came from.
+// TestBlockVersionString: a block version is four packed bytes.
 func TestBlockVersionString(t *testing.T) {
 	for _, c := range []struct {
 		v    int32

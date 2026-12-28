@@ -56,28 +56,11 @@ func cmdRender(args []string) error {
 		return fmt.Errorf("no chunks in %s", *dimFlag)
 	}
 
-	// The span is computed in int64 and the image size is derived from it only
-	// after the ceiling test. Subtracting the chunk coordinates as int32 wraps:
-	// a world holding one column at X=-2147483648 and one at X=0 has a true
-	// span of 2^31+1, which as an int32 difference is -2147483648, so the width
-	// came out at -34359738352, sailed past a test that only looks for values
-	// above 8192, and image.NewRGBA canonicalised the negative rectangle into a
-	// positive one and reserved 2.0 TiB for its pixels. The file that does it is
-	// 4,269 bytes and holds two chunks.
-	//
-	// The box is measured over the columns that will actually draw something,
-	// not over every column stored. A column whose surface is air everywhere
-	// contributes no pixel, so letting it widen the image adds only transparent
-	// margin -- and worlds carry those in bulk: a converted Skywars map held
-	// 5 041 empty spawn chunks at the origin and the map itself 87 000 blocks
-	// away, which measured 88 192 pixels wide and was refused outright. Had the
-	// ceiling been higher it would have written a 412 MB image that was blank
-	// apart from one corner.
-	// The whole world when no box is given. In block coordinates, not
-	// chunk ones: a column at chunk X math.MinInt32 starts at block
-	// -34 359 738 368, so an int32-shaped default would place it outside
-	// the box that is supposed to mean everything -- silently dropping it
-	// here, and in prune silently deleting it.
+	// Without --bounds the box covers the whole world. It is in block
+	// coordinates, which do not fit an int32: chunk X math.MinInt32 starts at
+	// block -34 359 738 368. The image is sized from the columns that draw
+	// something, since worlds can hold many empty ones far away, and in int64,
+	// since an int32 span wraps negative and passes the size check.
 	x1, z1, x2, z2 := math.MinInt, math.MinInt, math.MaxInt, math.MaxInt
 	if *boundsFlag != "" {
 		if _, err := fmt.Sscanf(*boundsFlag, "%d,%d,%d,%d", &x1, &z1, &x2, &z2); err != nil {
@@ -188,8 +171,8 @@ var dyeColors = map[string]color.RGBA{
 }
 
 // blockColor picks a display color for a block: the dye color when the state
-// has a "color" property (wool, concrete, terracotta, carpet, glass, ...),
-// curated colors for common families, deterministic hash color otherwise.
+// has a "color" property, a curated color for common families, and a hash of
+// the name otherwise.
 func blockColor(name string, props map[string]any) color.RGBA {
 	n := strings.TrimPrefix(name, "minecraft:")
 	if cv, ok := props["color"].(string); ok {
@@ -200,8 +183,7 @@ func blockColor(name string, props map[string]any) color.RGBA {
 			return c
 		}
 	}
-	// Colored blocks that encode the color in the identifier instead of a
-	// property (e.g. red_wool, lime_concrete in newer flattened names).
+	// Newer flattened names carry the color in the identifier, e.g. red_wool.
 	for dye, c := range dyeColors {
 		if strings.HasPrefix(n, dye+"_") {
 			if strings.Contains(n, "terracotta") {
@@ -290,9 +272,9 @@ func shade(c color.RGBA, f float64) color.RGBA {
 	return color.RGBA{R: cl(float64(c.R) * f), G: cl(float64(c.G) * f), B: cl(float64(c.B) * f), A: 255}
 }
 
-// columnDraws reports whether a column would put any pixel in the image: the
-// same test the render loop applies, hoisted so the bounding box can be
-// measured over the columns that matter rather than over every stored one.
+// columnDraws reports whether a column would put any pixel in the image. It
+// applies the same test as the render loop, so the image is sized over the
+// columns that matter.
 func columnDraws(ch *chunk.Chunk, air uint32) bool {
 	for x := range uint8(16) {
 		for z := range uint8(16) {
@@ -315,14 +297,8 @@ func (b contentBox) bounds() string {
 	return fmt.Sprintf("%d,%d,%d,%d", b.x1, b.z1, b.x2, b.z2)
 }
 
-// tooLargeError refuses an oversized world, and lists the places its content
-// actually is.
-//
-// Telling somebody to pass --bounds without telling them what to pass is only
-// half an answer: the coordinates are in the file, and finding them otherwise
-// means writing a program. A CubeCraft export that arrived here held five
-// builds spread over 20 752 blocks, and the boxes below are what it took to get
-// a picture of any of them.
+// tooLargeError refuses an oversized world and lists the boxes that hold its
+// content, so the reader knows what to pass to --bounds.
 func tooLargeError(spanX, spanZ int64, drawn []format.Column) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "world too large to render (%dx%d blocks)\n", spanX, spanZ)
@@ -348,14 +324,10 @@ func tooLargeError(spanX, spanZ int64, drawn []format.Column) error {
 	return errors.New(strings.TrimRight(b.String(), "\n"))
 }
 
-// contentClusters groups columns that sit near each other, largest first.
-//
-// Split on gaps in Z, then on gaps in X within each: two passes of sorting
-// rather than a flood fill, which is cheap and cannot loop, and which for a
-// world of separated builds gives the boxes somebody would draw by eye. It is
-// a hint for the --bounds flag and not a partition anybody depends on, so
-// grouping two diagonally separated builds together costs a wider box and
-// nothing else.
+// contentClusters groups columns that sit near each other, largest first. It
+// splits on gaps in Z, then on gaps in X within each group. The result is only
+// a hint for --bounds, so merging two diagonally separated builds costs a wider
+// box and nothing else.
 func contentClusters(cols []format.Column) []contentBox {
 	const gap = 32 // chunks; half a kilometre of nothing separates two builds
 

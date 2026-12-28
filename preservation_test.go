@@ -16,11 +16,8 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Tests for the preservation of block states that do not resolve against the
-// runtime's registry: they must survive every path that reads and rewrites a
-// world, so a server running an older build cannot destroy map content it
-// does not understand.
-
+// corruptStateName replaces a block state name in a solid file with another of
+// equal length, so that it no longer resolves, and fixes the footer hash.
 func corruptStateName(t *testing.T, file []byte, from, to string) []byte {
 	t.Helper()
 	return corruptStateNames(t, file, [][2]string{{from, to}})
@@ -41,17 +38,15 @@ func corruptStateNames(t *testing.T, file []byte, pairs [][2]string) []byte {
 		}
 		copy(body[idx:], to)
 	}
-	// The footer hash authenticates the header and footer control words too,
-	// so recompute it the way the format defines rather than over the body.
+	// The footer hash also covers the header and the footer control words
+	// (§2.4).
 	binary.LittleEndian.PutUint64(bad[len(bad)-44:], format.CheckpointHash(bad[:16], body, bad[len(bad)-44+8:]))
 	return bad
 }
 
-// TestUnknownStatePreservation is the audit's destruction scenario: a world
-// containing an unknown block state is opened, a chunk is touched by the
-// server (load + store) and the world is saved. The unknown state must
-// survive in the saved file instead of being rewritten as a placeholder.
-
+// TestUnknownStatePreservation: a world with an unknown block state is opened,
+// a chunk is loaded and stored, and the world is saved. The state must survive
+// in the file.
 func TestUnknownStatePreservation(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -116,13 +111,12 @@ func TestUnknownStatePreservation(t *testing.T) {
 	if !found {
 		t.Fatalf("unknown state destroyed by load-save round trip; unresolved = %v", unresolved)
 	}
-	// And an entry still ties it to its position: the palette check above
-	// passes on a file whose sidecar entries are gone but whose state table
-	// survived, which is not preservation.
+	// The palette check passes even if the sidecar entries are gone, so also
+	// check that an entry ties the state to its position.
 	if got := preservedStateAt(t, dir, reg, cube.Pos{1, 4, 1}); got != "minecraft:d1rt" {
 		t.Fatalf("preserved state at (1,4,1) = %q, want minecraft:d1rt", got)
 	}
-	// And it still occupies the original position (placeholder on load).
+	// It still occupies the original position as a placeholder.
 	r, err := Open(dir, ReadOnly())
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +144,6 @@ func TestUnknownStatePreservation(t *testing.T) {
 }
 
 // TestUnknownStatePreservationAppend runs the same scenario in append mode.
-
 func TestUnknownStatePreservationAppend(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -233,7 +226,6 @@ func scheduledDirt(t *testing.T, reg world.BlockRegistry) chunk.ScheduledBlockUp
 
 // writeUnknownWorld builds a solid world containing one unresolvable block
 // state at (1,4,1) plus a scheduled tick referencing it, and writes it to dir.
-
 func writeUnknownWorld(t *testing.T, dir string) {
 	t.Helper()
 	writeUnknownWorldNamed(t, dir, "minecraft:d1rt")
@@ -304,13 +296,9 @@ func hasUnknownNamed(t *testing.T, dir, name string) bool {
 }
 
 // preservedStateIn returns the name of the preserved block state anchored at a
-// world position in a decoded column, or "" if none is.
-//
-// UnresolvedStates, which most of these tests use, reads the file's state
-// palette: it proves a name is somewhere in the file and says nothing about
-// whether an entry still ties it to a position. A sidecar that lost its
-// entries but kept its state table leaves the palette untouched, so the two
-// checks are not the same claim and the weaker one hid a live control.
+// world position in a decoded column, or "" if none is. UnresolvedStates is a
+// weaker check: it reads only the file's palette, which can name a state no
+// entry places anywhere.
 func preservedStateIn(c format.Column, pos cube.Pos) string {
 	sec := int32(pos.Y() >> 4)
 	idx := uint16(pos.X()&15)<<8 | uint16(pos.Z()&15)<<4 | uint16(pos.Y()&15)
@@ -370,10 +358,8 @@ func statesContain(states []format.BlockState, name string) bool {
 	return false
 }
 
-// plantUnknownBiome puts a preserved, unresolvable biome name into the first
-// column of a world's overworld file. The provider has no API for minting one:
-// a preserved biome only ever arrives from a file whose name the registry
-// cannot resolve.
+// plantUnknownBiome puts an unresolvable biome name into the first column of a
+// world's overworld file. The provider has no API for creating one.
 func plantUnknownBiome(t *testing.T, dir string, reg world.BlockRegistry, name string) {
 	t.Helper()
 	wf, err := LoadWorldFiles(dir, reg)
@@ -384,8 +370,8 @@ func plantUnknownBiome(t *testing.T, dir string, reg world.BlockRegistry, name s
 	if df == nil || len(df.Columns) == 0 {
 		t.Fatal("no columns loaded")
 	}
-	// Preservation only re-emits where the runtime fallback is still in place,
-	// so the section has to hold it.
+	// A preserved biome is only written back where the section still holds the
+	// fallback.
 	plains := uint32(1)
 	if b, ok := world.BiomeByName("plains"); ok {
 		plains = uint32(b.EncodeBiome())
@@ -427,7 +413,6 @@ func hasUnknownBiome(t *testing.T, dir string, reg world.BlockRegistry, name str
 }
 
 // TestUnknownSurvivesSaveAs covers the SaveAs/Columns snapshot path.
-
 func TestUnknownSurvivesSaveAs(t *testing.T) {
 	dir := t.TempDir()
 	writeUnknownWorld(t, dir)
@@ -449,7 +434,6 @@ func TestUnknownSurvivesSaveAs(t *testing.T) {
 }
 
 // TestUnknownSurvivesMove covers both move paths.
-
 func TestUnknownSurvivesMove(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -472,7 +456,6 @@ func TestUnknownSurvivesMove(t *testing.T) {
 }
 
 // TestUnknownSurvivesStructureRoundTrip covers structure load/save.
-
 func TestUnknownSurvivesStructureRoundTrip(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -515,8 +498,8 @@ func TestUnknownSurvivesStructureRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMovePreservesAllLayers covers the layer-2+ loss in non-aligned moves.
-
+// TestUnknownSurvivesPasteAndImport: pasting a structure that carries preserved
+// states keeps them.
 func TestUnknownSurvivesPasteAndImport(t *testing.T) {
 	src := t.TempDir()
 	writeUnknownWorld(t, src)
@@ -546,9 +529,8 @@ func TestUnknownSurvivesPasteAndImport(t *testing.T) {
 	}
 }
 
-// TestMoveKeepsUnreadableEntities: an entity whose Pos cannot be parsed must
-// survive a move rather than being silently dropped.
-
+// TestUnknownSurvivesRangeChange: a preserved state keeps its position when a
+// column is loaded and stored back.
 func TestUnknownSurvivesRangeChange(t *testing.T) {
 	dir := t.TempDir()
 	writeUnknownWorld(t, dir)
@@ -575,20 +557,16 @@ func TestUnknownSurvivesRangeChange(t *testing.T) {
 	}
 }
 
-// TestPasteMergesExistingSidecar: pasting into a chunk that already has
-// preserved states must not drop the ones the paste did not touch.
-
+// TestPasteMergesExistingSidecar: pasting into a chunk that has preserved
+// states keeps the ones the paste did not touch.
 func TestPasteMergesExistingSidecar(t *testing.T) {
 	reg := testRegistry(t)
 	dst := t.TempDir()
 	writeUnknownWorld(t, dst) // unknown block at (1,4,1), named minecraft:d1rt
 	plantUnknownBiome(t, dst, reg, "audit:unknown")
 
-	// The pasted structure has to carry a preserved state of its own, or the
-	// merge is never reached: with nothing to place, the paste hands the
-	// provider no sidecar at all and the destination's own is inherited by a
-	// different path entirely. Its state is named differently from the
-	// destination's so the two can be told apart in the result.
+	// Without a preserved state of its own the structure passes no sidecar and
+	// the merge is never reached. The names differ to tell the two apart.
 	other := t.TempDir()
 	writeUnknownWorldNamed(t, other, "minecraft:d2rt")
 	sp, err := Open(other, ReadOnly())
@@ -629,10 +607,9 @@ func TestPasteMergesExistingSidecar(t *testing.T) {
 	}
 }
 
-// TestPasteOverwritesTheStateItReplaces: a paste landing on a position that
-// already carries a preserved state has to drop the inherited entry. Leaving
-// it there gives the column two entries for one position, and the first one
-// written claims the placeholder slot, so the state the paste replaced wins.
+// TestPasteOverwritesTheStateItReplaces: a paste onto a preserved state must
+// drop the inherited entry. With two entries for one position the first one
+// wins, which would be the replaced state.
 func TestPasteOverwritesTheStateItReplaces(t *testing.T) {
 	reg := testRegistry(t)
 	dst := t.TempDir()
@@ -666,8 +643,7 @@ func TestPasteOverwritesTheStateItReplaces(t *testing.T) {
 }
 
 // TestAppendModeStructureExtraction: extracting from an append-mode provider
-// must carry preserved states (columnSidecar must consult the append cache).
-
+// carries preserved states.
 func TestAppendModeStructureExtraction(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -711,7 +687,6 @@ func TestAppendModeStructureExtraction(t *testing.T) {
 }
 
 // TestRotationPreservesMetadataAndStates covers user data and sidecars.
-
 func TestRotationPreservesMetadataAndStates(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -751,11 +726,9 @@ func TestRotationPreservesMetadataAndStates(t *testing.T) {
 	}
 }
 
-// TestAppendStoreRecoversSidecarWithoutALoad: the provider's metadata cache is
-// bounded and empty at open, so an overwrite of a position it has not seen
-// this session has to read the previous record to find the preserved states it
-// must carry. Every other append test loads the column first, which fills that
-// cache, so the read-through was reached by nothing.
+// TestAppendStoreRecoversSidecarWithoutALoad: the metadata cache is empty at
+// open, so overwriting a position not yet loaded must read the preserved states
+// from the previous record.
 func TestAppendStoreRecoversSidecarWithoutALoad(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -812,11 +785,8 @@ func TestAppendStoreRecoversSidecarWithoutALoad(t *testing.T) {
 	}
 }
 
-// TestAppendSidecarReadsThroughOnAMetaCacheMiss: columnSidecar answers from the
-// bounded metadata cache when it can and from the record on disk when it
-// cannot. Every caller in the tree loads the column first, which fills the
-// cache, so the read-through half was reached by nothing — including by the
-// test named for it.
+// TestAppendSidecarReadsThroughOnAMetaCacheMiss: columnSidecar reads the record
+// on disk when the metadata cache does not hold the column.
 func TestAppendSidecarReadsThroughOnAMetaCacheMiss(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -828,8 +798,7 @@ func TestAppendSidecarReadsThroughOnAMetaCacheMiss(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	// Nothing has been loaded, so the cache is empty and the answer has to
-	// come off disk.
+	// Nothing has been loaded, so the cache is empty.
 	side := p.columnSidecar(world.ChunkPos{0, 0}, world.Overworld)
 	if !statesContain(side.states, "minecraft:d1rt") {
 		t.Fatalf("read-through returned no preserved states: %+v", side.states)
@@ -839,12 +808,10 @@ func TestAppendSidecarReadsThroughOnAMetaCacheMiss(t *testing.T) {
 	}
 }
 
-// TestExtractCarriesUniformAndRebasesStates: a column's preserved states can
-// cover a whole storage rather than a single index — which is exactly how a
-// uniformly unresolved section decodes — and every column after the first has
-// its state references rebased onto the growing table. Two columns unresolved
-// in different blocks separate the two rules: with no rebasing, the second
-// column's positions resolve to the first column's name.
+// TestExtractCarriesUniformAndRebasesStates: extraction carries states that
+// cover a whole storage, and rebases each column's state references onto the
+// growing table. Without rebasing, the second column's positions would resolve
+// to the first column's name.
 func TestExtractCarriesUniformAndRebasesStates(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -894,12 +861,10 @@ func TestExtractCarriesUniformAndRebasesStates(t *testing.T) {
 	}
 }
 
-// TestExtractRebasesPerColumnStateTables: two columns of one provider can hold
-// different preserved-state tables, because a paste appends its structure's
-// states to the column it lands in and to no other. An extraction spanning
-// both has to rebase the second column's references onto the growing table.
-// No file can show this: writing one out gives every column the file's single
-// table again, which is why an extraction straight off disk passes either way.
+// TestExtractRebasesPerColumnStateTables: after a paste, two columns of one
+// provider can hold different state tables, and extraction must rebase the
+// second. The provider is not saved first, because a file gives every column
+// the same table and would hide the difference.
 func TestExtractRebasesPerColumnStateTables(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -923,8 +888,8 @@ func TestExtractRebasesPerColumnStateTables(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A structure carrying a state of its own, pasted into the second chunk
-	// only, so that column's table is one entry longer than the first's.
+	// Pasted into the second chunk only, so that column's table is one entry
+	// longer.
 	other := t.TempDir()
 	writeUnknownWorldNamed(t, other, "minecraft:d2rt")
 	sp, err := Open(other, ReadOnly())
@@ -965,10 +930,9 @@ func TestExtractRebasesPerColumnStateTables(t *testing.T) {
 	}
 }
 
-// TestExtractReachesPreservedLayersTheChunkNeverAllocated: on a registry whose
-// placeholder resolves to air, a preserved state on a high layer has no
-// storage of its own, so the traversal ceiling has to come from the sidecar
-// rather than from what the chunk allocated.
+// TestExtractReachesPreservedLayersTheChunkNeverAllocated: if the placeholder
+// is air, a preserved state on a high layer has no storage, so the number of
+// layers to walk has to come from the sidecar.
 func TestExtractReachesPreservedLayersTheChunkNeverAllocated(t *testing.T) {
 	reg := airPlaceholderRegistry{testRegistry(t)}
 	data, err := format.NewStructureData([3]int32{16, 16, 16})
@@ -987,8 +951,7 @@ func TestExtractReachesPreservedLayersTheChunkNeverAllocated(t *testing.T) {
 }
 
 // uniformStructure builds a 16-cube of placeholder blocks carrying one
-// whole-storage preserved state, the shape a uniformly unresolved cell decodes
-// into.
+// whole-storage preserved state, as a uniformly unresolved cell decodes.
 func uniformStructure(t *testing.T, reg world.BlockRegistry) *Structure {
 	t.Helper()
 	placeholder, ok := reg.StateToRuntimeID("minecraft:info_update", map[string]any{})
@@ -1020,10 +983,8 @@ func uniformStructure(t *testing.T, reg world.BlockRegistry) *Structure {
 	return s
 }
 
-// TestPasteCarriesUniformPreservedStates: the paste resolves whole-storage
-// entries from a table of their own, and a paste that consults only the
-// per-index table writes the placeholder with nothing to say what it stands
-// for.
+// TestPasteCarriesUniformPreservedStates: a paste carries states that cover a
+// whole storage, which are in a table of their own.
 func TestPasteCarriesUniformPreservedStates(t *testing.T) {
 	reg := testRegistry(t)
 	s := uniformStructure(t, reg)
@@ -1043,7 +1004,7 @@ func TestPasteCarriesUniformPreservedStates(t *testing.T) {
 	}
 }
 
-// TestRotationCarriesUniformPreservedStates: the same table, in the rotator.
+// TestRotationCarriesUniformPreservedStates: a rotation carries them too.
 func TestRotationCarriesUniformPreservedStates(t *testing.T) {
 	reg := testRegistry(t)
 	r := uniformStructure(t, reg).Rotate(1)
@@ -1063,9 +1024,8 @@ func TestRotationCarriesUniformPreservedStates(t *testing.T) {
 	}
 }
 
-// TestBiomeSidecarSurvivesStoreAndSaveAs: an unresolved biome is preserved by
-// the same sidecar machinery as an unresolved block, and both the store path
-// and the SaveAs snapshot carry it in fields of their own.
+// TestBiomeSidecarSurvivesStoreAndSaveAs: an unresolved biome survives a store
+// and a SaveAs.
 func TestBiomeSidecarSurvivesStoreAndSaveAs(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -1101,8 +1061,7 @@ func TestBiomeSidecarSurvivesStoreAndSaveAs(t *testing.T) {
 }
 
 // TestTemplateInstanceInheritsPreservedStates: an instance's first store of a
-// template column has no previous column of its own to inherit from, so it has
-// to take the base's sidecar. Nothing else puts it there.
+// template column has to take the preserved states from the template.
 func TestTemplateInstanceInheritsPreservedStates(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -1132,9 +1091,9 @@ func TestTemplateInstanceInheritsPreservedStates(t *testing.T) {
 	}
 }
 
-// TestStoreKeepsLayersAfterABrokenBlock: layer 0 keeps a palette entry for the
-// broken stone, so it did not look like air, and compaction removed it and
-// moved the water above it down.
+// TestStoreKeepsLayersAfterABrokenBlock: breaking the block in layer 0 leaves
+// its palette entry behind. The store must keep that layer, or the water above
+// it would move down.
 func TestStoreKeepsLayersAfterABrokenBlock(t *testing.T) {
 	reg := testRegistry(t)
 	ch := chunk.New(reg, world.Overworld.Range())
@@ -1154,5 +1113,3 @@ func TestStoreKeepsLayersAfterABrokenBlock(t *testing.T) {
 		t.Fatalf("layers came back as %d, %d; want air and water (%d)", l0, l1, water)
 	}
 }
-
-// TestCloseIsRetryable: a Close that fails leaves the provider usable.

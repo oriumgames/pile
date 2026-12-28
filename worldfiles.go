@@ -28,11 +28,9 @@ func DimPath(dir string, dim world.Dimension) string {
 	return filepath.Join(dir, name)
 }
 
-// worldDimensions lists every dimension that has a file in dir: the three
-// vanilla dimensions plus any registered custom dimension with a
-// dim<id>.pile file. Files for unregistered dimension IDs are an error, not
-// silently ignored: skipping them would regenerate and overwrite their
-// content.
+// worldDimensions lists the three vanilla dimensions plus every custom dimension
+// with a dim<id>.pile file in dir. A file for an unregistered dimension ID is an
+// error: skipping it would regenerate and overwrite its content.
 func worldDimensions(dir string) ([]world.Dimension, error) {
 	dims := []world.Dimension{world.Overworld, world.Nether, world.End}
 	matches, err := filepath.Glob(filepath.Join(dir, "dim*.pile"))
@@ -80,20 +78,19 @@ func fileHeader(path string) (mode uint8, flags uint32, err error) {
 	return hdr[7], uint32(hdr[8]) | uint32(hdr[9])<<8 | uint32(hdr[10])<<16 | uint32(hdr[11])<<24, nil
 }
 
-// DimFile is one dimension file of a world, loaded for offline tooling.
+// DimFile is one dimension file of a world, loaded for offline tooling. The
+// Indexed and StoreLight properties are preserved when writing back.
 type DimFile struct {
 	Dim world.Dimension
-	// Indexed reports the file's mode, preserved when writing back.
+	// Indexed reports whether the file is indexed rather than solid.
 	Indexed bool
-	// StoreLight reports whether the source file stored baked light,
-	// preserved when writing back.
+	// StoreLight reports whether the file stored baked light.
 	StoreLight bool
 	Columns    []format.Column
 }
 
-// WorldFiles is a world directory loaded for offline tooling (move, diff,
-// patch, prune). It holds every dimension's columns plus the world metadata
-// blobs.
+// WorldFiles is a world directory loaded for offline tooling: every dimension's
+// columns plus the world metadata blobs.
 type WorldFiles struct {
 	Dims []DimFile
 
@@ -101,13 +98,12 @@ type WorldFiles struct {
 	UserData []byte
 }
 
-// LoadWorldFiles loads all dimension files of a world directory, regardless
-// of their mode. Intended for offline tools; servers use Open.
+// LoadWorldFiles loads all dimension files of a world directory, regardless of
+// their mode. It is for offline tools; servers use Open.
 //
-// Options are accepted so a tool reading a world it did not write can set
-// MaxDecodedBytes; only the decode policy is read, since everything else an
-// Option carries is about a running provider. It has no ceiling by default,
-// which is the same position Open is in and for the same reason.
+// Only MaxDecodedBytes and RecoverDamaged have an effect here. Set the former
+// for a world you did not write. Without the latter a damaged indexed file fails
+// with ErrDamaged; with it, no .damaged copy is made.
 func LoadWorldFiles(dir string, reg world.BlockRegistry, opts ...Option) (*WorldFiles, error) {
 	conf := defaultConfig()
 	for _, o := range opts {
@@ -185,12 +181,10 @@ func LoadWorldFiles(dir string, reg world.BlockRegistry, opts ...Option) (*World
 	return wf, nil
 }
 
-// Write writes every dimension back into dir. All dimensions are encoded and
-// fsynced to temporary files first and only then renamed into place, so a
-// failure while encoding or writing any dimension leaves the whole world
-// untouched. The renames themselves are not a single atomic transaction: a
-// crash inside the rename phase can leave a world with some dimensions
-// updated (each individual file is always intact and consistent).
+// Write writes every dimension back into dir. All files are encoded and fsynced
+// under temporary names before any is renamed into place, so a failure until
+// then leaves the world untouched. The renames are not one transaction: a crash
+// between them can leave only some dimensions updated, each file intact.
 func (wf *WorldFiles) Write(dir string, reg world.BlockRegistry) error {
 	if reg == nil {
 		reg = world.DefaultBlockRegistry
@@ -306,9 +300,8 @@ func (wf *WorldFiles) Dim(dim world.Dimension) *DimFile {
 	return nil
 }
 
-// WorldBounds computes the chunk-granular bounding box [lo, hi] of all
-// non-empty sections of a dimension. ok is false when the dimension holds no
-// blocks.
+// WorldBounds computes the chunk-granular bounding box [lo, hi] of all non-empty
+// sections of a dimension. ok is false when it holds no blocks.
 func WorldBounds(p *Provider, dim world.Dimension) (lo, hi cube.Pos, ok bool) {
 	first := true
 	for pos, col := range p.Columns(dim) {

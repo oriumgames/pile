@@ -14,12 +14,8 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// cmdHash prints the content identity of a world or a single file.
-//
-// The readme says a file hash is a map version, and until this command there
-// was no way to obtain one: ContentHash existed, diff and patch used it
-// internally, and nothing printed it. That made the format's headline property
-// something a user had to write Go to reach.
+// cmdHash prints the content identity of worlds or single files. With several
+// arguments it exits 1 if they differ.
 func cmdHash(args []string) error {
 	fs := flag.NewFlagSet("hash", flag.ContinueOnError)
 	limit := addDecodeLimit(fs)
@@ -56,23 +52,18 @@ func cmdHash(args []string) error {
 		}
 	}
 	if !same {
-		// Exit 1 rather than an error: differing is an answer, not a failure,
-		// and a script asking "are these the same map" wants a status code
-		// rather than a message on stderr.
+		// Differing is an answer, not a failure, so scripts get a status code
+		// and no message.
 		os.Exit(1)
 	}
 	return nil
 }
 
 // hashTarget returns the content identity of every dimension of a world
-// directory, or of a single file under the key "file".
-//
-// Identity is format.ContentHash, which is defined as the hash of the decoded
-// content re-encoded canonically and uncompressed. That definition is what
-// makes it comparable across everything that is not part of the content: the
-// compressor, the compression level, and the file's mode. An indexed world and
-// the solid world holding the same columns have the same identity here, which
-// is the answer a user comparing a deployed map against a built one wants.
+// directory, or of a single file under the key "file". The identity is
+// format.ContentHash, which does not depend on the compressor, the compression
+// level or the storage mode, so an indexed world and a solid world holding the
+// same columns hash the same.
 func hashTarget(path string, reg world.BlockRegistry, limit decodeLimit) (map[string]uint64, error) {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -94,7 +85,7 @@ func hashTarget(path string, reg world.BlockRegistry, limit decodeLimit) (map[st
 			return out, nil
 		}
 		// An indexed file has no canonical bytes of its own (§5), so its
-		// identity is the identity of the world it decodes into.
+		// identity is that of the world it decodes into.
 		return nil, errors.New("indexed files are hashed as part of their world directory, not on their own")
 	}
 
@@ -113,9 +104,8 @@ func hashTarget(path string, reg world.BlockRegistry, limit decodeLimit) (map[st
 }
 
 // canonicalDimHash re-encodes one dimension as a canonical solid file and
-// hashes it, which is what ContentHash means. Going through the encoder rather
-// than hashing the stored bytes is the whole point: an indexed file's bytes are
-// history-dependent, and a solid file's depend on the compressor.
+// hashes it. The stored bytes cannot be hashed directly: an indexed file's
+// depend on its history, and a solid file's on the compressor.
 func canonicalDimHash(wf *pile.WorldFiles, df pile.DimFile, reg world.BlockRegistry) (uint64, error) {
 	var buf bytes.Buffer
 	d := &format.WorldData{
@@ -163,10 +153,8 @@ func dimName(d world.Dimension) string {
 	return "overworld"
 }
 
-// cmdVersion prints what a bug report needs: which pile, which wire format,
-// and which dragonfly it was built against. For a format whose point is
-// compatibility, "which versions" is the first question asked and was the one
-// thing this tool could not answer.
+// cmdVersion prints the versions a bug report needs: pile, the wire format and
+// dragonfly.
 func cmdVersion(args []string) error {
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
@@ -183,10 +171,9 @@ func cmdVersion(args []string) error {
 	return nil
 }
 
-// moduleVersion reports a dependency's version from the build info the
-// toolchain embeds. A binary built with `go run` or from a checkout has none,
-// so the fallback says so rather than printing something that looks like a
-// version and is not.
+// moduleVersion reports a module's version from the embedded build info. A
+// binary without that information gets a fallback that cannot be mistaken for a
+// version.
 func moduleVersion(path string) string {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {

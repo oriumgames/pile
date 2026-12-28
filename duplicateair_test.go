@@ -41,25 +41,15 @@ func bedrockStorage(t *testing.T, bits int, indices []uint16, names ...string) [
 	return b.Bytes()
 }
 
-// TestDuplicateAirPaletteRoundTrips.
-//
-// A Bedrock storage may list air in more than one palette slot; the game writes
-// one when an edit removes the last non-air block without rebuilding the
-// palette, and dragonfly's SubChunk.Empty only recognises the single-slot form,
-// so the section arrives looking like content.
-//
-// pile's writer agreed with that reading and stored the layer. Global
-// resolution then folded both slots onto the one air entry and the layer went
-// out uniformly air -- which §4.3 forbids and this package's own reader
-// refuses. One chunk of a converted 1 806-chunk skyblock lobby was shaped this
-// way, and it made the entire converted world unopenable while `pile convert`
-// reported success.
+// TestDuplicateAirPaletteRoundTrips: Bedrock may list air in several palette
+// slots of one storage, and dragonfly's SubChunk.Empty recognises only the
+// single-slot form. The writer must still treat such a section as air: a stored
+// all-air section is invalid (§4.3).
 func TestDuplicateAirPaletteRoundTrips(t *testing.T) {
 	reg := world.DefaultBlockRegistry
 	reg.Finalize()
 
-	// Indices split between two palette slots that are both air, which is what
-	// makes the palette two entries long after unused slots are dropped.
+	// Indices split between two air slots, so that both slots stay in use.
 	idx := make([]uint16, 4096)
 	for i := range idx {
 		idx[i] = uint16(i % 2)
@@ -70,8 +60,7 @@ func TestDuplicateAirPaletteRoundTrips(t *testing.T) {
 	data := chunk.SerialisedData{Biomes: make([]byte, 0)}
 	data.SubChunks = make([][]byte, 24)
 	data.SubChunks[4] = sub
-	// A real block elsewhere, so the column is not simply empty and the
-	// section under test is the one deciding the outcome.
+	// A real block elsewhere, so the column is not simply empty.
 	data.SubChunks[5] = append([]byte{9, 1, 1},
 		bedrockStorage(t, 1, make([]uint16, 4096), "minecraft:stone")...)
 

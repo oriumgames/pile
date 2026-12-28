@@ -20,14 +20,9 @@ import (
 // MCDBBlockStates returns every distinct block state stored in a Bedrock
 // world, read straight from the sub-chunk palettes.
 //
-// No registry is involved and none is needed: a palette entry carries the
-// identifier and the properties, which is the whole of a state. That is what
-// makes this usable on a world holding blocks from a behaviour pack, where
-// resolving anything against a vanilla registry is exactly what fails.
-//
-// The database is opened READ-ONLY. goleveldb's default is read-write and
-// rewrites the manifest and journal on open even when nothing is stored, which
-// is a change to somebody's world that reading it must not make.
+// No registry is needed, so it also works on worlds holding blocks from a
+// behaviour pack. The database is opened read-only and is not modified. A
+// sub-chunk that cannot be parsed is an error.
 func MCDBBlockStates(dir string) ([]format.BlockState, error) {
 	db, err := leveldb.OpenFile(filepath.Join(dir, "db"), &opt.Options{ReadOnly: true})
 	if err != nil {
@@ -41,19 +36,15 @@ func MCDBBlockStates(dir string) ([]format.BlockState, error) {
 	defer it.Release()
 	for it.Next() {
 		k := it.Key()
-		// Sub-chunk keys: eight bytes of position, the tag, and the index.
-		// Thirteen-byte keys carry a dimension between the two; those are the
-		// nether and the end, which have their own palettes and are included.
+		// Sub-chunk keys: eight bytes of position, the tag and the index. Outside
+		// the overworld a four-byte dimension sits between position and tag.
 		if !((len(k) == 10 && k[8] == 0x2F) || (len(k) == 14 && k[12] == 0x2F)) {
 			continue
 		}
 		entries, err := mcdbSubChunkPalette(it.Value())
 		if err != nil {
-			// Not skipped. An earlier version treated an unwalkable sub-chunk
-			// as noise and carried on, which is defensible for a report and
-			// wrong here: the states this misses are exactly the ones a
-			// conversion then fails on, thousands of chunks later, with an
-			// error naming a block rather than a parser.
+			// Not skipped: a conversion would later fail on the states missed
+			// here, with an error naming a block and not the parser.
 			return nil, fmt.Errorf("pile: sub-chunk at %x: %w", k, err)
 		}
 		for _, e := range entries {
@@ -101,25 +92,13 @@ func stateKey(props map[string]any) string {
 // RegisterMCDBStates registers, on reg, every block state in the Bedrock world
 // at dir that reg does not already know, and returns how many it added.
 //
-// This is what makes a world holding custom blocks convertible without the
-// behaviour pack. dragonfly's chunk decoder resolves each palette entry against
-// the registry and fails outright on one it cannot find -- "cannot get runtime
-// ID of block state" -- so a single block from a pack stops the conversion at
-// whichever chunk happens to hold it.
+// This makes a world holding custom blocks convertible without the behaviour
+// pack: dragonfly's chunk decoder fails on any state the registry lacks. Each
+// state is registered as a placeholder with no model, collision or behaviour.
+// Pile stores states by name and properties, so the converted file still
+// carries the real ones.
 //
-// What is registered is the bare state, through RegisterBlockState, which is
-// dragonfly's own placeholder for a block nothing implements. That is enough to
-// decode, and it is all that is wanted here: pile stores a palette entry as its
-// identifier and properties, so the file that comes out carries the real
-// cubecraft:portal_side and not a substitute. A server that registers the block
-// properly later resolves it from the same file.
-//
-// It is not a way to make the block behave. A placeholder has no model, no
-// collision and no behaviour; nothing short of implementing the pack gives it
-// those. It is a way to move the world.
-//
-// The registry must not be finalized yet, since registration is what Finalize
-// closes off.
+// reg must not be finalized yet; nil uses world.DefaultBlockRegistry.
 func RegisterMCDBStates(dir string, reg world.BlockRegistry) (int, error) {
 	if reg == nil {
 		reg = world.DefaultBlockRegistry
@@ -144,17 +123,9 @@ func RegisterMCDBStates(dir string, reg world.BlockRegistry) (int, error) {
 // registerIfUnknown registers a state unless the registry already has it, and
 // reports whether it added one.
 //
-// The registry makes this awkward on purpose and in both directions:
-// StateToRuntimeID panics before Finalize, and RegisterBlockState panics after
-// it -- so neither call alone works at both times, and there is no accessor
-// saying which time it is. The state is therefore probed first, which answers
-// the question when the registry is finalized and says "cannot tell" when it
-// is not; only then is registration attempted.
-//
-// Doing it the other way round -- register, absorb the duplicate panic -- is
-// what the first version did, and it made pile replace fail on a finalized
-// registry while asking for minecraft:air, because the panic comes before the
-// duplicate check.
+// StateToRuntimeID panics before Finalize and RegisterBlockState panics after
+// it, and no accessor tells which applies. The state is therefore probed first
+// and registered only if the probe could not answer.
 func registerIfUnknown(reg world.BlockRegistry, s world.BlockState) (added bool, err error) {
 	if known, answered := stateKnown(reg, s); answered {
 		if known {
@@ -178,9 +149,8 @@ func registerIfUnknown(reg world.BlockRegistry, s world.BlockState) (added bool,
 	return true, nil
 }
 
-// stateKnown reports whether reg holds a state, and whether it was in a
-// condition to answer: StateToRuntimeID panics on a registry that has not been
-// finalized, which is the case where registration is still possible.
+// stateKnown reports whether reg holds a state, and whether it could answer:
+// StateToRuntimeID panics on a registry that is not finalized.
 func stateKnown(reg world.BlockRegistry, s world.BlockState) (known, answered bool) {
 	defer func() {
 		if recover() != nil {
@@ -199,9 +169,9 @@ type mcdbBlockEntry struct {
 }
 
 // mcdbSubChunkPalette returns every palette entry of a stored sub-chunk without
-// decoding its indices. The layout is version 8 or 9: a version byte, a storage
-// count, an index byte for version 9, then per storage a header, the packed
-// indices, a palette count, and that many NBT compounds.
+// decoding its indices. Layout, version 8 or 9: a version byte, a storage count,
+// an index byte (version 9 only), then per storage a header, the packed indices,
+// a palette count and that many NBT compounds.
 func mcdbSubChunkPalette(v []byte) ([]mcdbBlockEntry, error) {
 	if len(v) < 2 {
 		return nil, fmt.Errorf("sub-chunk of %d bytes", len(v))
@@ -221,19 +191,14 @@ func mcdbSubChunkPalette(v []byte) ([]mcdbBlockEntry, error) {
 		}
 		bits := int(b[0] >> 1)
 		b = b[1:]
-		// 0x7F marks a storage that is not there: dragonfly's decoder returns
-		// immediately on it, consuming neither indices nor a palette.
+		// 0x7F marks an absent storage: no indices and no palette follow.
 		if bits == 0x7F {
 			continue
 		}
 		if bits > 32 {
 			return nil, fmt.Errorf("storage %d: %d bits per entry", s, bits)
 		}
-		// Zero bits is a uniform storage: one palette entry and no index words
-		// at all. Rejecting it as malformed is what made this scan miss 3 258
-		// of a world's 21 512 sub-chunks -- and with them every state that
-		// appeared only in a uniform one, which for a map built out of large
-		// single-block volumes is most of what a behaviour pack contributes.
+		// Zero bits is a uniform storage: one palette entry and no index words.
 		words := 0
 		if bits > 0 {
 			per := 32 / bits
@@ -243,9 +208,8 @@ func mcdbSubChunkPalette(v []byte) ([]mcdbBlockEntry, error) {
 			return nil, fmt.Errorf("storage %d: truncated indices", s)
 		}
 		b = b[words*4:]
-		// A uniform storage writes no count: one entry is implied by the zero
-		// width, and reading four bytes for it eats the first tag of the NBT
-		// that follows.
+		// A uniform storage writes no palette count. Reading one would consume the
+		// start of the NBT that follows.
 		count := int32(1)
 		if bits > 0 {
 			if len(b) < 4 {
@@ -272,8 +236,8 @@ func mcdbSubChunkPalette(v []byte) ([]mcdbBlockEntry, error) {
 }
 
 // RegisterBlockState registers a state on reg unless it is already there, and
-// reports whether it added one. It is RegisterMCDBStates for a caller that got
-// its states from somewhere else -- a pile world's own palette, say.
+// reports whether it added one. It is RegisterMCDBStates for a single state from
+// another source, such as WorldBlockStates.
 func RegisterBlockState(reg world.BlockRegistry, s format.BlockState) (bool, error) {
 	if reg == nil {
 		reg = world.DefaultBlockRegistry
@@ -284,10 +248,8 @@ func RegisterBlockState(reg world.BlockRegistry, s format.BlockState) (bool, err
 // WorldBlockStates returns every block state in a pile world's palettes,
 // across every dimension file, deduplicated and sorted.
 //
-// No registry is involved: pile stores a palette entry as its identifier and
-// properties, so a state nothing can resolve is still one the file states
-// plainly. That is what makes this usable on a converted world holding blocks
-// from a behaviour pack.
+// No registry is needed: pile stores states by identifier and properties, so
+// states no registry resolves are included.
 func WorldBlockStates(dir string, opts ...format.ReadOption) ([]format.BlockState, error) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.pile"))
 	if err != nil {

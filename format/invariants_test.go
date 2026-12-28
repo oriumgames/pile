@@ -1,21 +1,11 @@
 package format
 
-// The canonicality table.
+// The canonicality table: every rule deciding whether the same content gives the same
+// bytes, with its specification sentences and enforcing test.
 //
-// Every rule that decides whether two files holding the same content are the
-// same bytes lives here, in one place, with the specification sentences it
-// comes from and the test that enforces it. The specification and the code are
-// otherwise two independent descriptions of the format, and every review round
-// has found somewhere they drifted: a rule stated in one and not the other, a
-// paragraph left behind when what it described was replaced.
-//
-// Rule ids are stable handles for the normative sentences of format.md,
-// derived from their text (see specrules_test.go). Changing a sentence changes
-// its id, so the table stops matching and the rule has to be looked at again.
-//
-// Category says what kind of rule it is, which is also the checklist for
-// reviewing any new wire structure: what must be present, what bounds it, how
-// it is ordered, when it is left out, and what shape it is normalised into.
+// Rule ids are derived from the text of format.md's normative sentences (see
+// specrules_test.go), so a changed sentence stops matching and must be reviewed.
+// Category also serves as the checklist for any new wire structure.
 type Category string
 
 const (
@@ -33,22 +23,15 @@ const (
 	Integrity Category = "integrity"
 )
 
-// Enforcement says who is obliged to uphold a rule. Leaving this implicit is
-// how a strict reader and a lenient one end up disagreeing about which files
-// are valid, which is the failure §7 of the specification names for metadata
-// and which applies just as well everywhere else.
+// Enforcement says who must uphold a rule, so strict and lenient readers cannot disagree
+// about validity.
 type Enforcement string
 
 const (
-	// Decoded means readers reject a file that breaks the rule. Most rules are
-	// of this kind and it is the default a reviewer should expect.
+	// Decoded means readers reject a file that breaks the rule.
 	Decoded Enforcement = "decoded"
-	// WriterOnly means a reader cannot check the rule, because the evidence is
-	// not in the file. Palette ordering is the archetype: reference counts are
-	// never stored, so nothing in a file proves its palette was sorted. Such a
-	// rule is verified by re-encoding and comparing (format.ContentHash), not
-	// by reading, and saying so is the point: a rule nobody can check on read
-	// must not look like one that is checked.
+	// WriterOnly means the evidence is not in the file (palette reference counts are not
+	// stored), so the rule is verified by re-encoding (format.ContentHash), not by reading.
 	WriterOnly Enforcement = "writer-only"
 )
 
@@ -58,25 +41,20 @@ type Invariant struct {
 	Name string
 	// Category is what kind of rule this is.
 	Category Category
-	// Enforce says whether readers reject violations or the rule binds only
-	// writers. Every entry states it; an empty value fails the harness.
+	// Enforce says who the rule binds; an empty value fails the harness.
 	Enforce Enforcement
 	// Rules are the ids of the format.md sentences this covers.
 	Rules []string
-	// Tests name every test function that enforces it. A rule with a writer
-	// half and a reader half, or one that applies to both worlds and
-	// structures, needs one per half: naming a single test that covers one
-	// side is a claim the other side is protected when it is not.
+	// Tests names every enforcing test, one per half where a rule has writer and reader, or
+	// world and structure, halves.
 	Tests []string
 	// Note explains anything the specification sentence leaves implicit,
 	// usually why the rule exists rather than what it says.
 	Note string
 }
 
-// invariants is the canonicality table. Each entry claims the normative
-// sentences it covers and names the test that enforces it; specrules_test.go
-// checks both directions, so a rule with no entry and an entry naming a dead
-// test are both failures.
+// invariants is the canonicality table. specrules_test.go checks both directions: every
+// normative sentence is claimed, and every entry names a live test.
 var invariants = []Invariant{
 	// -- Primitives (§1) ------------------------------------------------
 	{

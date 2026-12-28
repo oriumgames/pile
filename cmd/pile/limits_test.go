@@ -39,8 +39,8 @@ func TestParseSize(t *testing.T) {
 	}
 }
 
-// TestDecodeLimitFlagTakesSuffixes drives the flag the way a command does,
-// because parseSize passing says nothing about whether the flag reaches it.
+// TestDecodeLimitFlagTakesSuffixes drives the flag as a command does, because
+// testing parseSize alone does not show that the flag uses it.
 func TestDecodeLimitFlagTakesSuffixes(t *testing.T) {
 	parse := func(t *testing.T, args ...string) (decodeLimit, error) {
 		t.Helper()
@@ -71,10 +71,8 @@ func TestDecodeLimitFlagTakesSuffixes(t *testing.T) {
 	}
 }
 
-// TestDecodeLimitBoundsARealDecode is the control that matters: it proves the
-// flag reaches a decode rather than merely parsing into a variable. Without it
-// the plumbing could be wired to nothing and every other test here would still
-// pass.
+// TestDecodeLimitBoundsARealDecode proves the flag reaches a decode rather than
+// only parsing into a variable.
 func TestDecodeLimitBoundsARealDecode(t *testing.T) {
 	reg := world.DefaultBlockRegistry
 	reg.Finalize()
@@ -122,9 +120,7 @@ func TestDecodeLimitBoundsARealDecode(t *testing.T) {
 	if !errors.Is(err, format.ErrDecodeBudget) {
 		t.Fatalf("with a 1-byte ceiling: err = %v, want ErrDecodeBudget", err)
 	}
-	// A policy refusal must not claim the file is corrupt: an operator who set
-	// the ceiling too low needs to tell that apart from a bad file, and so does
-	// any tooling that branches on it.
+	// A policy refusal must not claim the file is corrupt (§8).
 	if errors.Is(err, format.ErrCorrupt) {
 		t.Error("a budget refusal reported the file as corrupt")
 	}

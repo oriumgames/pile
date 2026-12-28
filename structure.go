@@ -15,10 +15,9 @@ import (
 	"github.com/oriumgames/pile/internal/staging"
 )
 
-// Structure is a block region stored in the pile structure format. It
-// implements world.Structure, so it can be built with tx.BuildStructure; the
-// PasteInto fast path additionally carries entities and block entity NBT,
-// which the world.Structure interface cannot express.
+// Structure is a block region stored in the pile structure format. It implements
+// world.Structure for tx.BuildStructure; PasteInto also carries entities and
+// block entity NBT, which that interface cannot express.
 type Structure struct {
 	data    *format.StructureData
 	reg     world.BlockRegistry
@@ -26,8 +25,7 @@ type Structure struct {
 	skipAir bool
 	bes     map[[3]int32]map[string]any
 
-	// maxDecoded is the caller's decode ceiling for LoadStructure, in bytes.
-	// Zero is the format's own.
+	// maxDecoded is LoadStructure's decode ceiling in bytes; 0 is the format's.
 	maxDecoded int64
 }
 
@@ -36,9 +34,8 @@ var _ world.Structure = (*Structure)(nil)
 // StructureOption configures a Structure.
 type StructureOption func(*Structure)
 
-// SkipAir makes At return nil for air cells, so building the structure onto a
-// world leaves existing blocks in air positions untouched. PasteInto honours
-// it the same way.
+// SkipAir makes At return nil for air cells, so building or pasting the
+// structure leaves existing blocks at air positions untouched.
 func SkipAir() StructureOption { return func(s *Structure) { s.skipAir = true } }
 
 // StructureRegistry sets the block registry used to resolve blocks. Default:
@@ -53,13 +50,9 @@ func StructureRegistry(reg world.BlockRegistry) StructureOption {
 
 // StructureMaxDecodedBytes bounds the live decoded state LoadStructure may
 // produce, in bytes. It is MaxDecodedBytes for structure files: 0 (the default)
-// is the format's own ceiling, a value above it is clamped down, and a refusal
-// reports format.ErrDecodeBudget rather than claiming the file is corrupt.
-//
-// It has the same blind spot the provider's does, and it matters more here
-// because a structure is a single object: the ceiling charges decoded cells and
-// section storages, and charges nothing for the block entities and entities a
-// structure carries.
+// is the format's own ceiling, higher values are clamped to it, and a refusal
+// reports ErrDecodeBudget. Entities and block entities are charged only when a
+// limit is set.
 func StructureMaxDecodedBytes(n int64) StructureOption {
 	return func(s *Structure) { s.maxDecoded = n }
 }
@@ -134,10 +127,9 @@ func (s *Structure) Save(path string) error {
 	return staging.SyncDir(filepath.Dir(path))
 }
 
-// Data exposes the underlying structure data. It is the Structure's own, not a
-// copy: mutating it mutates the Structure, and the encoder requires Cells to
-// stay exactly CellDims(Size) long, so a caller that resizes one without the
-// other has built a value that will not save.
+// Data exposes the underlying structure data, not a copy: mutating it mutates
+// the Structure. Cells must stay exactly CellDims(Size) long, or the structure
+// cannot be saved.
 func (s *Structure) Data() *format.StructureData { return s.data }
 
 // Dimensions returns the structure's size, implementing world.Structure.
@@ -188,10 +180,7 @@ func (s *Structure) layerCount() uint8 {
 			n = uint8(min(l, format.MaxLayers))
 		}
 	}
-	// A preserved state can name a layer no cell allocated, the same way it
-	// can in a world section. Pasting only the allocated layers would leave
-	// those states behind, which is the extraction defect in the other
-	// direction.
+	// A preserved state can name a layer no cell allocated.
 	for _, u := range s.data.Unknown {
 		if int(u.Layer)+1 > int(n) {
 			n = uint8(min(int(u.Layer)+1, format.MaxLayers))
@@ -229,37 +218,25 @@ func checkPasteCoords(what string, p cube.Pos) error {
 	return nil
 }
 
-// regionSize turns an inclusive block box into a structure size, in exact
-// arithmetic.
-//
-// The narrowing this replaces was int32(hi.X() - lo.X() + 1), computed in int
-// and then truncated, so a span of 2^32+1 became a size of 1: NewStructureData
-// accepted the 1x1x1 structure and the chunk loop below then walked the real
-// span, 268,435,457 chunk positions on one axis alone. Nothing about that is
-// slow-but-finite in practice — a caller passing --max 4294967296,0,0 on the
-// command line waits forever — so the box is validated before anything is
-// allocated, and every later bound (the cell ceiling, the chunk loop) is
-// derived from a size that is now the box it came from.
-//
-// The chunk loop is bounded once this holds: NewStructureData refuses a size
-// whose cell count passes §8's ceiling, and the loop runs one iteration per
-// cell column.
+// regionSize turns an inclusive block box into a structure size. It computes the
+// span exactly and before anything is allocated: a truncated size would pass
+// NewStructureData while the chunk loop in ExtractStructure walks the real span.
+// With the true size, the cell ceiling of §8 bounds that loop too.
 func regionSize(lo, hi cube.Pos) ([3]int32, error) {
 	var size [3]int32
 	for i := range 3 {
 		if hi[i] < lo[i] {
 			return size, fmt.Errorf("pile: region axis %d is inverted: %d..%d", i, lo[i], hi[i])
 		}
-		// Exact: hi >= lo, so the unsigned difference is the true span even
-		// when the signed one would overflow.
+		// hi >= lo, so the unsigned difference is exact even where the signed one
+		// would overflow.
 		span := uint64(hi[i]) - uint64(lo[i]) + 1
 		if span > math.MaxInt32 {
 			return size, fmt.Errorf("pile: region axis %d spans %d blocks (%d..%d), which no structure can hold", i, span, lo[i], hi[i])
 		}
 		size[i] = int32(span)
 	}
-	// The chunk keys the loop builds are int32 on the wire, so a box outside
-	// the addressable chunk range cannot name the columns it would need.
+	// Chunk keys are int32, so columns outside that range cannot be named.
 	for _, i := range [2]int{0, 2} {
 		if lo[i]>>4 < math.MinInt32 || hi[i]>>4 > math.MaxInt32 {
 			return size, fmt.Errorf("pile: region axis %d (%d..%d) lies outside the addressable chunk range", i, lo[i], hi[i])
@@ -268,9 +245,9 @@ func regionSize(lo, hi cube.Pos) ([3]int32, error) {
 	return size, nil
 }
 
-// ExtractStructure copies the block region [lo, hi] (inclusive) of a
-// dimension from a provider into a new Structure, including block entities
-// and entities inside the region. Options apply to the resulting structure.
+// ExtractStructure copies the block region [lo, hi] (inclusive) of a dimension
+// into a new Structure, including block entities and entities inside it. Options
+// apply to the resulting structure.
 func ExtractStructure(p *Provider, dim world.Dimension, lo, hi cube.Pos, opts ...StructureOption) (*Structure, error) {
 	size, err := regionSize(lo, hi)
 	if err != nil {
@@ -298,8 +275,7 @@ func ExtractStructure(p *Provider, dim world.Dimension, lo, hi cube.Pos, opts ..
 }
 
 // extractChunkRegion copies the intersection of a column with the region,
-// carrying preserved unknown block states across into structure-local
-// sidecar entries.
+// turning preserved unknown states into structure-local sidecar entries.
 func extractChunkRegion(s *Structure, col *chunk.Column, cx, cz int32, lo, hi cube.Pos, unknown []format.UnknownBlock, states []format.BlockState) {
 	ch := col.Chunk
 	r := ch.Range()
@@ -334,8 +310,7 @@ func extractChunkRegion(s *Structure, col *chunk.Column, cx, cz int32, lo, hi cu
 	y0 := max(r[0], lo.Y())
 	y1 := min(r[1], hi.Y())
 
-	// A preserved state can name a layer with no storage of its own, so the
-	// traversal ceiling covers whatever the sidecar reaches too.
+	// A preserved state can name a layer with no storage of its own.
 	layerN := max(chunkLayers(ch), sidecarLayers(unknown))
 	for wx := x0; wx <= x1; wx++ {
 		for wz := z0; wz <= z1; wz++ {
@@ -352,11 +327,8 @@ func extractChunkRegion(s *Structure, col *chunk.Column, cx, cz int32, lo, hi cu
 							state, ok = uniform[srcKey{sec: srcSec, layer: layer}]
 						}
 					}
-					// The sidecar is consulted before the air test: on a
-					// registry that resolves neither the state nor the
-					// placeholder, an unresolved block reads as air, and
-					// skipping air first would drop the very positions the
-					// sidecar exists to preserve.
+					// Consult the sidecar before the air test: where the placeholder
+					// resolves to air, an unresolved block reads as air.
 					if !ok && rid == s.air {
 						continue
 					}
@@ -406,10 +378,8 @@ func extractChunkRegion(s *Structure, col *chunk.Column, cx, cz int32, lo, hi cu
 			float32(pos[1] - float64(lo.Y())),
 			float32(pos[2] - float64(lo.Z())),
 		}
-		// The stable ID lives beside the NBT in memory and is only written
-		// into it on encode; carry it explicitly so an extraction taken
-		// before any save does not lose it (which would paste every such
-		// entity as ID 0).
+		// In memory the ID lives beside the NBT and is written into it only on
+		// encode. Without this, an entity never saved would be pasted as ID 0.
 		if _, ok := data["UniqueID"].(int64); !ok {
 			data["UniqueID"] = e.ID
 		}
@@ -446,15 +416,9 @@ func (s *Structure) setLocal(x, y, z int, layer uint8, rid uint32) {
 // entities are carried; with SkipAir, air positions leave existing blocks
 // untouched. Positions outside the dimension's range are dropped.
 func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) error {
-	// Every world position this paste touches has to be addressable. A chunk
-	// key is int32 on the wire and the code below builds one with
-	// int32(wx >> 4), so a position far outside that range was narrowed
-	// silently: the paste landed at coordinates nobody asked for, and two
-	// columns of one structure could collide onto a single key, which is
-	// content lost with no error anywhere. maxPasteCoord is the last block
-	// coordinate that maps onto a distinct int32 chunk key; checking `at`
-	// before adding the origin is also what keeps that addition from
-	// overflowing.
+	// Chunk keys are int32. A position beyond that range would be narrowed
+	// silently, landing elsewhere or merging two columns. Checking `at` before
+	// adding the origin also keeps the addition from overflowing.
 	if err := checkPasteCoords("paste position", at); err != nil {
 		return err
 	}
@@ -469,8 +433,7 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 	sz := s.data.Size
 	r := dim.Range()
 
-	// Preserved unknown states from the structure, keyed by their cell,
-	// layer and cell-local index so they can be re-anchored in world space.
+	// Preserved unknown states, keyed by cell, layer and cell-local index.
 	type cellKey struct {
 		cell  int32
 		layer uint8
@@ -488,9 +451,8 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 
 	type colKey [2]int32
 	touched := map[colKey]*chunk.Column{}
-	// Destination sidecars start from what the column already had, so states
-	// preserved elsewhere in the chunk are not dropped by the paste; the
-	// structure's own states are appended after them.
+	// Destination sidecars start from what the column already had, so the paste
+	// does not drop states elsewhere in the chunk; its own are appended.
 	sides := map[colKey]*sidecar{}
 	stateBase := map[colKey]uint32{}
 	sideFor := func(k colKey) (*sidecar, uint32) {
@@ -526,11 +488,8 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 
 	layerN := s.layerCount()
 
-	// wrote reports whether the paste owns a world position (and so must
-	// also clear stale content there).
-	// preserved reports whether a local position carries a preserved state in
-	// any layer. On a registry whose placeholder resolves to air the position
-	// reads as empty, so an air test alone would skip it and drop the state.
+	// preserved reports whether a local position carries a preserved state in any
+	// layer. Where the placeholder resolves to air, an air test would miss it.
 	preserved := func(lx, ly, lz int) bool {
 		if len(s.data.Unknown) == 0 {
 			return false
@@ -547,6 +506,8 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 		}
 		return false
 	}
+	// wrote reports whether the paste owns a local position, and so must also
+	// clear stale content there.
 	wrote := func(lx, ly, lz int) bool {
 		if !s.skipAir {
 			return true
@@ -571,9 +532,8 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 				if s.skipAir && !wrote(x, y, z) {
 					continue
 				}
-				// Only materialise the destination column once the paste
-				// actually owns a position in it: an all-air SkipAir paste
-				// must not create (and thereby "generate") empty chunks.
+				// Load the destination column only once the paste owns a position in
+				// it, so an all-air SkipAir paste does not create empty chunks.
 				if col == nil {
 					c, err := columnFor(wx, wz)
 					if err != nil {
@@ -681,8 +641,7 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 	}
 
 	for k, col := range touched {
-		// A column the paste added preserved states to carries them; others
-		// keep whatever the provider already had.
+		// A nil sidecar keeps the preserved states the provider already had.
 		if err := p.storeColumn(world.ChunkPos{k[0], k[1]}, dim, col, sides[k]); err != nil {
 			return err
 		}

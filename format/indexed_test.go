@@ -126,8 +126,7 @@ func TestIndexedGarbageAndCompact(t *testing.T) {
 	if err := w.Compact(); err != nil {
 		t.Fatal(err)
 	}
-	// A freshly compacted tiny file still carries its creation checkpoint
-	// (~100 bytes) as dead weight, so allow a little slack.
+	// The creation checkpoint is still dead weight in a tiny file, so allow some slack.
 	if ratio := w.GarbageRatio(); ratio > 0.2 {
 		t.Fatalf("garbage after compact: %.2f", ratio)
 	}
@@ -231,8 +230,7 @@ func TestIndexedRecordCorruption(t *testing.T) {
 	}
 	_ = f.Close()
 
-	// A checkpoint referencing a damaged record is not adopted: recovery
-	// falls back to an older one rather than serving corruption, and says so.
+	// A checkpoint referencing a damaged record is not adopted: recovery reports the fallback.
 	w, err := OpenIndexed(path, reg, true)
 	if err != nil {
 		t.Fatal(err)
@@ -246,8 +244,7 @@ func TestIndexedRecordCorruption(t *testing.T) {
 	}
 }
 
-// TestIndexedRecordCorruptionFallsBack: when an older checkpoint holds an
-// intact copy of the damaged record, recovery must reach it.
+// TestIndexedRecordCorruptionFallsBack: recovery must reach an older intact copy.
 func TestIndexedRecordCorruptionFallsBack(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "overworld.pile")
@@ -311,9 +308,7 @@ func TestIndexedRecordCorruptionFallsBack(t *testing.T) {
 	compareColumns(t, buildTestColumn(t, reg, 0, 0), got)
 }
 
-// TestIndexedDictionary verifies that compaction trains a shared dictionary
-// once there is enough material, and that dictionary files reopen and read
-// correctly.
+// TestIndexedDictionary: compaction trains a dictionary and the file reopens and reads.
 func TestIndexedDictionary(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "overworld.pile")
@@ -366,10 +361,8 @@ func TestIndexedDictionary(t *testing.T) {
 	compareColumns(t, buildTestColumn(t, reg, 99, 0), got2)
 }
 
-// TestDictSampleStride: training a dictionary must never hold more than
-// dictMaxSamples record bodies, and the ones it does hold have to be spread
-// across the world rather than taken from the front of Morton order, or the
-// dictionary describes one corner of the map and nothing else.
+// TestDictSampleStride: training holds at most dictMaxSamples bodies, spread across the
+// world rather than taken from the front of Morton order.
 func TestDictSampleStride(t *testing.T) {
 	for _, n := range []int{1, 16, 255, 256, 257, 1000, 1 << 20} {
 		stride := dictSampleStride(n)
@@ -387,8 +380,7 @@ func TestDictSampleStride(t *testing.T) {
 		if n >= dictMinSamples && taken < dictMinSamples {
 			t.Fatalf("n=%d: only %d samples, below the %d training minimum", n, taken, dictMinSamples)
 		}
-		// The last sample sits within one stride of the end, so the far side of
-		// the world is represented too.
+		// The last sample is within one stride of the end.
 		if n > 0 && last < n-stride {
 			t.Fatalf("n=%d stride=%d: sampling stopped at %d", n, stride, last)
 		}
@@ -425,8 +417,7 @@ func TestIndexedHostileFooter(t *testing.T) {
 	}
 }
 
-// TestIndexedSegmentVersioning: palette segments record the block version
-// they were written at, so states survive a game-version bump.
+// TestIndexedSegmentVersioning: palette segments record their block version.
 func TestIndexedSegmentVersioning(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "seg.pile")
@@ -554,8 +545,8 @@ func TestCompactSurvivesDictionaryFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Highly repetitive records: the upstream dictionary builder has been
-	// observed to panic on sample sets like this.
+	// Highly repetitive records: the upstream dictionary builder
+	// can panic on sample sets like this.
 	for i := range int32(24) {
 		c := buildTestColumn(t, reg, i, 0)
 		if err := w.Store(c); err != nil {
@@ -578,9 +569,8 @@ func TestCompactSurvivesDictionaryFailure(t *testing.T) {
 	}
 }
 
-// TestIndexedSurvivesHeaderDamage: the directory carries the semantic header
-// fields, so damage confined to the 16 physical header bytes must not
-// invalidate every checkpoint.
+// TestIndexedSurvivesHeaderDamage: the directory carries the header fields, so damaged
+// header bytes must not invalidate every checkpoint.
 func TestIndexedSurvivesHeaderDamage(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "hdr.pile")
@@ -620,9 +610,8 @@ func TestIndexedSurvivesHeaderDamage(t *testing.T) {
 	compareColumns(t, want, got)
 }
 
-// TestIndexedDirectoryPrologueAuthoritative: a directory whose prologue does
-// not describe an indexed world is rejected, and a damaged newest directory
-// falls back to the previous checkpoint rather than being trusted.
+// TestIndexedDirectoryPrologueAuthoritative: a prologue that does not describe an indexed
+// world is rejected, falling back to the previous checkpoint.
 func TestIndexedDirectoryPrologueAuthoritative(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "prologue.pile")
@@ -673,9 +662,8 @@ func TestIndexedDirectoryPrologueAuthoritative(t *testing.T) {
 	}
 }
 
-// TestSetMetaRefusesReadOnlyAndClosed: reporting success on a world that can
-// never persist the change leaves Meta answering with something no reader will
-// ever see.
+// TestSetMetaRefusesReadOnlyAndClosed: SetMeta must not report success for a change that
+// can never persist.
 func TestSetMetaRefusesReadOnlyAndClosed(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -707,11 +695,8 @@ func TestSetMetaRefusesReadOnlyAndClosed(t *testing.T) {
 	}
 }
 
-// TestDictCodecShared: the codecs for a shared dictionary belong to the
-// dictionary, not to the handle that installed it. Building a private encoder
-// and decoder per open file cost around 11 MiB for every handle that wrote a
-// frame, so a world with several dimensions open paid for the same dictionary
-// several times over.
+// TestDictCodecShared: codecs belong to the dictionary, not each handle, so several open
+// worlds share one.
 func TestDictCodecShared(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()

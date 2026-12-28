@@ -146,9 +146,8 @@ func TestMoveClipRefusalAndForce(t *testing.T) {
 		t.Fatal("dry run modified the file")
 	}
 
-	// With Clip the move proceeds; y=0..1 rows survive (land at -70.. -69? no:
-	// 0-70=-70 clipped, 3-70=-67 clipped; everything below -64 is cut, rows
-	// landing at >= -64 survive). Offset -66: y=2,3 -> -64,-63 survive.
+	// Offset -66 puts Y 2 and 3 at -64 and -63, which survive; everything lower
+	// is cut.
 	report, err = MoveWorld(dir, MoveOptions{Offset: cube.Pos{0, -66, 0}, Clip: true})
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +174,7 @@ func TestMoveClipRefusalAndForce(t *testing.T) {
 	}
 }
 
+// TestMovePreservesAllLayers: a non-aligned move keeps the waterlogging layer.
 func TestMovePreservesAllLayers(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -217,6 +217,8 @@ func TestMovePreservesAllLayers(t *testing.T) {
 	}
 }
 
+// TestMoveKeepsUnreadableEntities: a move keeps an entity whose Pos cannot be
+// parsed.
 func TestMoveKeepsUnreadableEntities(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -261,10 +263,8 @@ func TestMoveKeepsUnreadableEntities(t *testing.T) {
 }
 
 // TestMoveFastPathKeepsSidecars: the fast path only re-keys columns, so it has
-// to carry the preservation sidecars across itself. Unknown ticks are keyed by
-// absolute position and must move with the updates they describe; unknown
-// biomes are keyed by section and survive an offset with no vertical
-// component untouched, but only if they are carried at all.
+// to carry the sidecars itself. Unknown ticks are keyed by absolute position
+// and must move; unknown biomes are keyed by section and must stay as they are.
 func TestMoveFastPathKeepsSidecars(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -301,9 +301,8 @@ func TestMoveFastPathKeepsSidecars(t *testing.T) {
 	}
 }
 
-// buildSidecarColumn makes a column carrying every preservation sidecar, plus
-// one of each positioned collection so a mover that re-keys the column without
-// translating them is visible.
+// buildSidecarColumn makes a column carrying every preservation sidecar and one
+// entry of each positioned collection.
 func buildSidecarColumn(t *testing.T, reg world.BlockRegistry) format.Column {
 	t.Helper()
 	ch := chunk.New(reg, cube.Range{-64, 319})
@@ -332,15 +331,11 @@ func buildSidecarColumn(t *testing.T, reg world.BlockRegistry) format.Column {
 	}
 }
 
-// TestMoveFastPathTranslatesEveryPosition: the fast path re-keys columns and
-// never rewrites the block data, so every position held outside that data has
-// to be translated by hand. Two of the three are visible in the file — an
-// entity's Pos is written verbatim into its NBT, and a scheduled update's
-// absolute position is the key the encoder matches its preserved-state sidecar
-// on — and the third is not: a block entity's x/y/z are stripped on encode and
-// reinjected on decode from its position's low nibbles and its Y, none of which
-// a chunk-aligned offset with no vertical component moves. All three are
-// therefore pinned on the translated column rather than through a file.
+// TestMoveFastPathTranslatesEveryPosition: the fast path must translate every
+// position held outside the block data. The column is checked directly, because
+// a file would not show an untranslated block entity: its x/y/z are stripped on
+// encode and rebuilt from nibbles and a Y that a chunk-aligned horizontal move
+// does not change.
 func TestMoveFastPathTranslatesEveryPosition(t *testing.T) {
 	reg := testRegistry(t)
 	col := buildSidecarColumn(t, reg)
@@ -365,8 +360,7 @@ func TestMoveFastPathTranslatesEveryPosition(t *testing.T) {
 		t.Fatalf("scheduled update not translated: %+v", got.Col.ScheduledBlocks)
 	}
 	// The encoder matches a preserved tick state to its update by absolute
-	// position, so the two have to move together or the state is dropped by
-	// the next write.
+	// position, so the next write drops it unless both move.
 	st := got.Col.ScheduledBlocks[0].Pos
 	if got.UnknownTicks[0].Pos != ([3]int32{int32(st.X()), int32(st.Y()), int32(st.Z())}) {
 		t.Fatalf("preserved tick key %v no longer names its update at %v", got.UnknownTicks[0].Pos, st)
@@ -374,10 +368,8 @@ func TestMoveFastPathTranslatesEveryPosition(t *testing.T) {
 }
 
 // TestMoveKeepsUniformUnknownBlocks: a preserved state can cover a whole
-// storage rather than a single index, and the slow path resolves that form
-// from a table of its own. Every position of the section carries the state at
-// the destination, and a move that consults only the per-index table drops all
-// of them.
+// storage instead of a single index. The slow path has to consult the table for
+// that form too.
 func TestMoveKeepsUniformUnknownBlocks(t *testing.T) {
 	reg := testRegistry(t)
 	col := format.Column{
@@ -388,8 +380,8 @@ func TestMoveKeepsUniformUnknownBlocks(t *testing.T) {
 			{Section: -4, Layer: 0, Index: format.WholeStorage, State: 0},
 		},
 	}
-	// An unaligned offset takes the slow path and splits the source column
-	// over two destinations, so the state references also have to be rebased.
+	// An unaligned offset takes the slow path and splits the column over two
+	// destinations, so the state references also have to be rebased.
 	moved, err := translateColumns([]format.Column{col}, reg, cube.Pos{1, 0, 0}, &MoveReport{})
 	if err != nil {
 		t.Fatal(err)
@@ -411,10 +403,8 @@ func TestMoveKeepsUniformUnknownBlocks(t *testing.T) {
 	}
 }
 
-// TestMoveClipsCollections: the three positioned collections each clip on
-// their own Y, and each has a counter in the report. Nothing else in the move
-// removes them, so a missing bound silently carries an entity below the
-// world's floor.
+// TestMoveClipsCollections: block entities, entities and scheduled updates each
+// clip on their own Y and have their own counter in the report.
 func TestMoveClipsCollections(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -443,8 +433,8 @@ func TestMoveClipsCollections(t *testing.T) {
 	}
 	_ = p.Close()
 
-	// All three sit at Y 2, which -70 puts at -68, below the range floor.
-	// Blocks from Y 6 up survive, so the column itself still exists.
+	// All three sit at Y 2, which -70 puts below the range floor. Blocks from Y
+	// 6 up survive, so the column itself still exists.
 	report, err := MoveWorld(dir, MoveOptions{Offset: cube.Pos{0, -70, 0}, Clip: true, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
@@ -480,9 +470,9 @@ func TestMoveClipsCollections(t *testing.T) {
 	}
 }
 
-// TestMoveCarriesChunkMetadata: a column's user data and its tick are not
-// addressed by a position, so the slow path — which builds its destination
-// columns from nothing — has to place them explicitly.
+// TestMoveCarriesChunkMetadata: a column's user data and tick have no position,
+// so the slow path, which builds new destination columns, has to copy them
+// explicitly.
 func TestMoveCarriesChunkMetadata(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -506,9 +496,7 @@ func TestMoveCarriesChunkMetadata(t *testing.T) {
 	_ = p.Close()
 
 	// Unaligned, so the slow path runs; blocks at X 0..2 all land in chunk 1.
-	// KeepUserData because the chunk metadata under test is exactly what the
-	// move refuses to carry silently: it travels with its column, but pile
-	// cannot look inside it, so the caller is the one saying it is safe.
+	// Without KeepUserData the move would refuse the chunk's user data.
 	if _, err := MoveWorld(dir, MoveOptions{
 		Offset: cube.Pos{20, 0, 0}, Backup: false, KeepUserData: true,
 	}); err != nil {
@@ -531,8 +519,8 @@ func TestMoveCarriesChunkMetadata(t *testing.T) {
 	}
 }
 
-// TestMovePreservesDeepLayers: the format carries 255 layers and a move reads
-// them one at a time, so a cap below that silently drops everything above it.
+// TestMovePreservesDeepLayers: a move must carry all 255 layers the format
+// allows.
 func TestMovePreservesDeepLayers(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -576,9 +564,8 @@ func TestMovePreservesDeepLayers(t *testing.T) {
 	}
 }
 
-// TestMovePreservesUnknownBiomes: a move translates content, it does not
-// rename it. Without re-anchoring the biome sidecar, an unresolved biome came
-// out the other side as the runtime's fallback.
+// TestMovePreservesUnknownBiomes: a move carries the biome sidecar, so an
+// unresolved biome does not turn into the runtime's fallback.
 func TestMovePreservesUnknownBiomes(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -590,9 +577,8 @@ func TestMovePreservesUnknownBiomes(t *testing.T) {
 	}
 	_ = p.Close()
 
-	// Put a preserved biome into the file directly: the provider has no API
-	// for minting one, since it only ever arrives from a file it cannot
-	// resolve.
+	// Plant the biome in the file directly: the provider has no API for
+	// creating one.
 	wf, err := LoadWorldFiles(dir, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -601,8 +587,8 @@ func TestMovePreservesUnknownBiomes(t *testing.T) {
 	if df == nil || len(df.Columns) == 0 {
 		t.Fatal("no columns loaded")
 	}
-	// Preservation only re-emits where the runtime fallback is still in
-	// place, so the section has to hold it.
+	// A preserved biome is only written back where the section still holds the
+	// fallback.
 	plains := uint32(1)
 	if b, ok := world.BiomeByName("plains"); ok {
 		plains = uint32(b.EncodeBiome())
@@ -644,9 +630,7 @@ func TestMovePreservesUnknownBiomes(t *testing.T) {
 }
 
 // airPlaceholderRegistry hides minecraft:info_update, so an unresolved block
-// state decodes as air with only its sidecar entry to mark it. Any code that
-// tests for air before consulting that sidecar loses the state, and this is the
-// registry where the two cases are indistinguishable.
+// state decodes as air and only its sidecar entry marks it.
 type airPlaceholderRegistry struct {
 	world.BlockRegistry
 }
@@ -658,9 +642,9 @@ func (r airPlaceholderRegistry) StateToRuntimeID(name string, props map[string]a
 	return r.BlockRegistry.StateToRuntimeID(name, props)
 }
 
-// TestMoveKeepsUnknownBlocksWithAirPlaceholder: the mover reads a position,
-// finds air, and would move on. The sidecar is the only record that the
-// position holds a preserved state, so it has to be consulted first.
+// TestMoveKeepsUnknownBlocksWithAirPlaceholder: the mover must consult the
+// sidecar before skipping air, because it is the only record of the preserved
+// state.
 func TestMoveKeepsUnknownBlocksWithAirPlaceholder(t *testing.T) {
 	base := testRegistry(t)
 	reg := airPlaceholderRegistry{base}
@@ -710,14 +694,9 @@ func TestMoveKeepsUnknownBlocksWithAirPlaceholder(t *testing.T) {
 	}
 }
 
-// TestMoveRefusesUserData: user data is an opaque blob, so pile cannot find a
-// coordinate in one, let alone translate it. Moving the blocks and copying the
-// blob through leaves every spawn point and region the application stored
-// pointing at whatever now occupies its old position, and nothing reports it.
-//
-// The refusal is what makes that visible. It is also why the check runs before
-// the dry run returns: --dry-run promising a move that would in fact be refused
-// is the same silent failure one step earlier.
+// TestMoveRefusesUserData: user data is opaque, so pile cannot translate
+// coordinates inside it. A move refuses it unless KeepUserData is set, rather
+// than leave them pointing at the old positions.
 func TestMoveRefusesUserData(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range []struct {
@@ -760,15 +739,13 @@ func TestMoveRefusesUserData(t *testing.T) {
 			if got := worldFingerprint(t, dir); !maps.Equal(got, before) {
 				t.Fatal("a refused move changed the world")
 			}
-			// A dry run refuses too: it exists to report what a real move would
-			// do, and "it would be refused" is that report.
+			// A dry run has to report the refusal too.
 			dry := opt
 			dry.DryRun = true
 			if _, err := MoveWorld(dir, dry); !errors.Is(err, ErrUnmovableUserData) {
 				t.Fatalf("a dry run reported %v, want ErrUnmovableUserData", err)
 			}
 
-			// And KeepUserData is the way through.
 			keep := opt
 			keep.KeepUserData = true
 			if _, err := MoveWorld(dir, keep); err != nil {

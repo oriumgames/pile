@@ -11,19 +11,15 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// TestUnknownDefaultBiomePreserved: the default biome can itself be a name no
-// registry resolves, and its sections are elided from the file. Without a
-// sidecar entry for them the name survives in the bytes but not through a read
-// and rewrite.
+// TestUnknownDefaultBiomePreserved proves that a default biome no registry resolves
+// survives a read and rewrite, although its sections are elided from the file.
 func TestUnknownDefaultBiomePreserved(t *testing.T) {
 	reg := testRegistry(t)
 	ch := chunk.New(reg, cube.Range{-64, 319})
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
 	ch.SetBlock(0, -64, 0, 0, stone)
-	// The sidecar only re-substitutes where the reader's fallback biome is
-	// still in place, so every section has to hold that fallback. Marking all
-	// of them makes the unresolved name the most common one, which is what
-	// puts it in the header as the default and elides every section.
+	// The sidecar only re-substitutes over the reader's fallback biome, so every section
+	// holds it. That also makes the unresolved name the header default and elides them all.
 	plains := uint32(1)
 	if b, ok := world.BiomeByName(plainsBiomeName()); ok {
 		plains = uint32(b.EncodeBiome())
@@ -60,10 +56,8 @@ func TestUnknownDefaultBiomePreserved(t *testing.T) {
 	}
 }
 
-// TestBiomeNamesAreNamespaced: biome names are fully qualified on the wire.
-// Dragonfly names vanilla biomes bare, but a bare name is not a stable
-// identifier outside its own registry, and accepting both spellings would give
-// one biome two encodings.
+// TestBiomeNamesAreNamespaced: biome names are fully qualified on the wire. Accepting
+// Dragonfly's bare vanilla names too would give one biome two encodings.
 func TestBiomeNamesAreNamespaced(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
@@ -75,10 +69,8 @@ func TestBiomeNamesAreNamespaced(t *testing.T) {
 		t.Fatal("the biome palette still carries a bare name")
 	}
 
-	// A bare name is not a second spelling of the same biome; it is invalid.
-	// The palette is built here rather than patched in place: overwriting a
-	// name with a shorter one desynchronises the stream, and the file is then
-	// rejected for corruption without the namespace rule ever running.
+	// A bare name is invalid. The palette is built here because patching a shorter name
+	// in place desynchronises the stream and rejects the file for corruption instead.
 	palette := func(name string) []byte {
 		w := &writer{}
 		w.uvarint(1)
@@ -96,10 +88,8 @@ func TestBiomeNamesAreNamespaced(t *testing.T) {
 		t.Errorf("rejected by %v, not by the namespace rule", err)
 	}
 
-	// The writer half. A bare name reaches the palette builder from a caller
-	// that supplies its own biome registry, and the builder has to refuse it:
-	// nothing above drives that, so without this the writer's check could be
-	// deleted and the suite stayed green.
+	// The writer half: a caller's own biome registry can hand the palette builder a bare
+	// name, and nothing above drives that.
 	b := newBiomePaletteBuilder()
 	b.addName("ocean")
 	if _, _, err := b.finalize(); err == nil {
@@ -114,10 +104,8 @@ func TestBiomeNamesAreNamespaced(t *testing.T) {
 	}
 }
 
-// TestAbsentBiomeFallbackIsVersionStable: a file that names no default biome
-// still has to decode the same way on every game version, so the fallback for
-// an absent section is a name resolved at run time, not a numeric id. Id 0 is
-// a registry index whose meaning is a version property; today it is ocean.
+// TestAbsentBiomeFallbackIsVersionStable: the fallback for an absent section in a file
+// with no default biome is resolved by name, since numeric id 0 depends on the version.
 func TestAbsentBiomeFallbackIsVersionStable(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -144,11 +132,8 @@ func TestAbsentBiomeFallbackIsVersionStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The expectation is resolved from the name, independently of the function
-	// under test. Taking it from fallbackBiomeID made the assertion move with
-	// whatever that function returned, and biomeName was no help either: it
-	// answers "minecraft:plains" for any id no biome has, so a fallback that
-	// resolved to nothing at all still looked like plains.
+	// Resolve the expectation from the name. fallbackBiomeID would move with the code under
+	// test, and biomeName answers "minecraft:plains" for any unknown id.
 	plains, ok := world.BiomeByName(strings.TrimPrefix(plainsBiomeName(), "minecraft:"))
 	if !ok {
 		t.Fatalf("this runtime does not know %s", plainsBiomeName())
@@ -159,8 +144,8 @@ func TestAbsentBiomeFallbackIsVersionStable(t *testing.T) {
 		t.Fatalf("absent biome decoded as id %d, want %d, the id this runtime gives %s",
 			id, want, plainsBiomeName())
 	}
-	// And that id names a biome this runtime actually has, resolved through
-	// the registry rather than through the helper that falls back to plains.
+	// The id must name a real biome, checked through the registry rather than the helper
+	// that falls back to plains.
 	back, ok := world.BiomeByID(int(id))
 	if !ok {
 		t.Fatalf("the absent-biome fallback decoded to id %d, which names no biome", id)
@@ -170,9 +155,8 @@ func TestAbsentBiomeFallbackIsVersionStable(t *testing.T) {
 	}
 }
 
-// TestPositionalUnknownBiomes: a preserved biome names a position, not a
-// palette slot. Renaming the slot gives one name to every position sharing it,
-// and a uniform section has no indices to consult at all.
+// TestPositionalUnknownBiomes: a preserved biome names a position, not a palette slot,
+// and a uniform section has no indices to consult.
 func TestPositionalUnknownBiomes(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -240,9 +224,8 @@ func TestMalformedBiomeSidecarErrors(t *testing.T) {
 	}
 }
 
-// TestBiomeAliasCountsOneAppearance: a registry may number one biome twice.
-// Counting slots rather than appearances lets the choice of alias reorder the
-// biome palette and change which biome the header names as the default.
+// TestBiomeAliasCountsOneAppearance: a registry may number one biome twice. Counting
+// slots would let the alias chosen reorder the palette and change the header default.
 func TestBiomeAliasCountsOneAppearance(t *testing.T) {
 	reg := testRegistry(t)
 	// Two ids that resolve to the same name: an id the registry does not know
@@ -279,9 +262,8 @@ func TestBiomeAliasCountsOneAppearance(t *testing.T) {
 	}
 }
 
-// TestBiomeAdmissionIgnoresBlockCapacity: the block and biome palettes have
-// separate limits and separate references, so a biome must not be refused
-// because the block palette is full.
+// TestBiomeAdmissionIgnoresBlockCapacity: the block and biome palettes have separate
+// limits, so a full block palette must not refuse a biome.
 func TestBiomeAdmissionIgnoresBlockCapacity(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -299,9 +281,8 @@ func TestBiomeAdmissionIgnoresBlockCapacity(t *testing.T) {
 	}
 }
 
-// TestDefaultBiomeFlagIsSet: setting the flag is required, not an
-// optimisation. A round-trip assertion cannot see a writer that stores every
-// uniform section explicitly instead.
+// TestDefaultBiomeFlagIsSet: setting the flag is required. A round trip cannot see a
+// writer that stores every uniform section explicitly.
 func TestDefaultBiomeFlagIsSet(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -335,9 +316,8 @@ func TestDefaultBiomeFlagIsSet(t *testing.T) {
 	}
 }
 
-// TestBiomeCountsPrecedeElision: counts are taken over every section before
-// elision removes any, which is what stops the two being circular. A fixture
-// with one biome name cannot tell the orders apart.
+// TestBiomeCountsPrecedeElision: counts are taken over every section before elision,
+// which avoids a circular definition. One biome name cannot tell the orders apart.
 func TestBiomeCountsPrecedeElision(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -375,9 +355,8 @@ func TestBiomeCountsPrecedeElision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Whatever the default is, every section has to come back as it went in:
-	// counting after elision would pick a different default and elide a
-	// different set.
+	// Every section must come back as written; counting after elision would pick another
+	// default and elide a different set.
 	for _, sec := range []int{0, 1, 2, 3} {
 		y := int16(-64 + sec*16)
 		if got, want := back.Columns[0].Col.Chunk.Biome(15, y, 15), ch.Biome(15, y, 15); got != want {
@@ -412,13 +391,8 @@ func TestBiomePaletteOrder(t *testing.T) {
 	}
 }
 
-// TestRejectsStoredDefaultBiomeSection: §4.7 requires a section whose biomes
-// are uniformly the file's default to be omitted from biomePresence, and the
-// rule was filed as a writer's obligation on the strength of an argument that
-// covers the neighbouring rule instead. Whether a writer should have set the
-// flag is indeed unknowable from a file that did not; whether a file that did
-// set it then stored a section it promised to omit is plain on the wire. A
-// stored one is a second encoding of a chunk that already has one.
+// TestRejectsStoredDefaultBiomeSection: §4.7 requires a section uniformly of the default
+// biome to be omitted from biomePresence, so a stored one is a second encoding.
 func TestRejectsStoredDefaultBiomeSection(t *testing.T) {
 	reg := testRegistry(t)
 	// Two biomes, so a present section can be uniformly the one that is not

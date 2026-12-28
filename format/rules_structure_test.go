@@ -10,9 +10,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// TestStructureOriginExtremes: the paste anchor is an int32 and must be
-// representable across its whole domain, since the decoder now refuses to
-// narrow anything wider.
+// TestStructureOriginExtremes: the paste anchor round trips across the whole int32 domain.
 func TestStructureOriginExtremes(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := NewStructureData([3]int32{16, 16, 16})
@@ -63,10 +61,7 @@ func TestStructureInternalAirLayerSurvives(t *testing.T) {
 		t.Fatalf("water left layer 1 (found %d there)", rid)
 	}
 
-	// And the flip side, for cells rather than sections: a trailing all-air
-	// layer says nothing, so it must not reach the file. Only the golden
-	// structure caught this before, which reports "the wire format changed"
-	// rather than which rule went.
+	// For cells as for sections, a trailing all-air layer must not reach the file.
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
 	cellFile := func(pad bool) []byte {
 		s, err := NewStructureData([3]int32{16, 16, 16})
@@ -76,8 +71,7 @@ func TestStructureInternalAirLayerSurvives(t *testing.T) {
 		c := chunk.NewSubChunk(air)
 		c.SetBlock(0, 0, 0, 0, stone)
 		if pad {
-			// Setting air on an unallocated layer is a no-op, so layers 1..2
-			// are brought into existence and then cleared.
+			// Setting air on an unallocated layer is a no-op, so allocate layers 1..2 then clear.
 			c.SetBlock(0, 0, 0, 2, stone)
 			c.SetBlock(0, 0, 0, 2, air)
 		}
@@ -93,11 +87,9 @@ func TestStructureInternalAirLayerSurvives(t *testing.T) {
 	}
 }
 
-// TestStructurePaddingSidecarDropped: positions outside the declared box are
-// cleared to air, but a preserved-state entry naming one would be reinjected
-// afterwards and put a state back there. On a registry whose placeholder
-// resolves to air the clearing cannot be told apart from the injection, so the
-// entries have to go by position.
+// TestStructurePaddingSidecarDropped: preserved-state entries outside the declared box
+// must be dropped by position, or they are reinjected after clearing. With an
+// air-resolving placeholder the two cannot be told apart otherwise.
 func TestStructurePaddingSidecarDropped(t *testing.T) {
 	reg := testRegistry(t)
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -135,9 +127,8 @@ func TestStructurePaddingSidecarDropped(t *testing.T) {
 	}
 }
 
-// TestStructureUnknownStateInEmptyCell: whether a caller left a cell nil or
-// handed over an empty sub chunk must not decide whether its preserved states
-// survive.
+// TestStructureUnknownStateInEmptyCell: a nil cell and an empty sub chunk must preserve
+// states alike.
 func TestStructureUnknownStateInEmptyCell(t *testing.T) {
 	reg := newNoPlaceholderRegistry(testRegistry(t))
 	build := func(explicit bool) []byte {
@@ -200,15 +191,11 @@ func TestStructureUnknownStateAboveAllocatedLayers(t *testing.T) {
 	}
 }
 
-// TestRejectsLayerCountInCells is the structure half of the layer ceiling: the
-// record half cannot detect a cell parser that stops consulting the bound.
+// TestRejectsLayerCountInCells is the structure half of the layer ceiling.
 func TestRejectsLayerCountInCells(t *testing.T) {
 	reg := testRegistry(t)
-	// The body is assembled by hand and every declared layer has a reference
-	// behind it. The earlier version of this test patched a written file's
-	// layerN to 256 without adding the 255 references that count now promises,
-	// so the read ran out of bytes and the ceiling was never consulted: it
-	// stayed green with the bound deleted.
+	// Every declared layer has a reference behind it, or the read would run out of bytes
+	// before the ceiling was consulted.
 	file := func(layerN uint64) []byte {
 		var noMeta [2][]byte
 		body := &writer{}
@@ -248,12 +235,9 @@ func TestRejectsLayerCountInCells(t *testing.T) {
 	}
 }
 
-// TestRejectsStructureCellOverflow: the cell grid is ceil(size/16) per axis and
-// their product, and both have to be computed in 64 bits and checked before
-// anything is allocated. Each axis alone may reach 1048576, so a legal-looking
-// size can carry a product that a 32-bit multiply truncates to a small number
-// or to zero, which turns an impossible structure into a tiny allocation that
-// then disagrees with the presence bitset.
+// TestRejectsStructureCellOverflow: ceil(size/16) per axis and their product must be
+// computed in 64 bits and checked before allocating. A 32-bit product can truncate to
+// a tiny or zero cell count.
 func TestRejectsStructureCellOverflow(t *testing.T) {
 	reg := testRegistry(t)
 	file := func(size [3]uint64, presence int) []byte {
@@ -272,8 +256,7 @@ func TestRejectsStructureCellOverflow(t *testing.T) {
 			w.uvarint(0)                  // entities
 		}))
 	}
-	// 128 x 128 x 64 cells is exactly the ceiling, so the bound is on the
-	// product and not on whatever a reader happens to survive.
+	// 128 x 128 x 64 cells is exactly the ceiling, so the bound is on the product.
 	if _, err := ReadStructure(file([3]uint64{2048, 2048, 1024}, maxStructureCells/8), reg); err != nil {
 		t.Fatalf("a structure with exactly %d cells was rejected: %v", maxStructureCells, err)
 	}
@@ -282,11 +265,9 @@ func TestRejectsStructureCellOverflow(t *testing.T) {
 		size [3]uint64
 	}{
 		{"one cell past the ceiling", [3]uint64{2064, 2048, 1024}},
-		// 65536 x 65536 x 1 cells is 2^32: a 32-bit product is exactly zero,
-		// so a reader that truncates allocates nothing and reads on.
+		// 65536 x 65536 x 1 cells is 2^32, which a 32-bit product truncates to zero.
 		{"a product that truncates to zero", [3]uint64{maxStructureSize, maxStructureSize, 16}},
-		// And a cube at the per-axis ceiling, where every axis is legal and
-		// the product is 2^48.
+		// Every axis legal, product 2^48.
 		{"a cube at the per-axis ceiling", [3]uint64{maxStructureSize, maxStructureSize, maxStructureSize}},
 	} {
 		if _, err := ReadStructure(file(c.size, 0), reg); err == nil {
@@ -295,8 +276,7 @@ func TestRejectsStructureCellOverflow(t *testing.T) {
 	}
 }
 
-// TestRejectsStructureEnvelopeViolations: a structure has exactly one valid
-// envelope. Round-tripping a legal one cannot show the rejections going.
+// TestRejectsStructureEnvelopeViolations: a structure has exactly one valid envelope.
 func TestRejectsStructureEnvelopeViolations(t *testing.T) {
 	reg := testRegistry(t)
 	var noMeta [2][]byte
@@ -349,9 +329,7 @@ func TestRejectsStructureEnvelopeViolations(t *testing.T) {
 		t.Error("a structure carrying settings was accepted")
 	}
 
-	// The size components. Zero and anything past the ceiling are refused, and
-	// the ceiling itself is legal, so the bound is on the value and not on
-	// whatever the allocation happens to survive.
+	// Size components: zero and past the ceiling are refused, the ceiling is legal.
 	for _, c := range []struct {
 		name string
 		size [3]uint64
@@ -364,8 +342,7 @@ func TestRejectsStructureEnvelopeViolations(t *testing.T) {
 		{"zero on Z", [3]uint64{1, 1, 0}, false},
 		{"one past the ceiling", [3]uint64{maxStructureSize + 1, 1, 1}, false},
 	} {
-		// A size of 1048576 on one axis is 65536 cells, so its presence
-		// bitset is 8192 bytes rather than the single byte a unit box needs.
+		// 1048576 on one axis is 65536 cells, so the presence bitset is 8192 bytes.
 		cells := int(((c.size[0]+15)/16)*((c.size[1]+15)/16)*((c.size[2]+15)/16)) + 7
 		if c.size[0] == 0 || c.size[1] == 0 || c.size[2] == 0 {
 			cells = 8
@@ -389,9 +366,7 @@ func TestRejectsStructureEnvelopeViolations(t *testing.T) {
 		}
 	}
 
-	// The origin components. The paste anchor is an int32, and an svarint that
-	// does not fit one would be narrowed silently, so two byte sequences would
-	// decode to one structure.
+	// The origin is int32; a wider svarint would narrow silently, giving two encodings.
 	for _, c := range []struct {
 		name   string
 		origin [3]int64
@@ -414,15 +389,11 @@ func TestRejectsStructureEnvelopeViolations(t *testing.T) {
 	}
 }
 
-// TestStructureRejectsBlockEntityOutsideBox: a structure's block entities are
-// subject to §4.8's key rule and must additionally lie inside the declared
-// box, which is the only part of that sentence a structure reader can check
-// on its own coordinates. A coordinate at or past a size component is both
-// outside the structure and an int32 conversion waiting to wrap.
+// TestStructureRejectsBlockEntityOutsideBox: §4.8's block entities must also lie inside
+// the declared box. A coordinate past it could also wrap in the int32 conversion.
 func TestStructureRejectsBlockEntityOutsideBox(t *testing.T) {
 	reg := testRegistry(t)
-	// A 2x2x2 box, so a coordinate of 1 is the last legal one and 2 is past
-	// the end on every axis.
+	// A 2x2x2 box: coordinate 1 is the last legal one.
 	file := func(pos [3]uint64) []byte {
 		var noMeta [2][]byte
 		return structureFile(FlagUncompressed, structBody(noMeta, func(w *writer) {
@@ -454,10 +425,7 @@ func TestStructureRejectsBlockEntityOutsideBox(t *testing.T) {
 		}
 	}
 
-	// The writer half. §4.8 puts the rule on writers too, and a writer that
-	// emits one produces a file the loop above refuses to read back. Only the
-	// root package covered this, which the invariant table cannot name: it
-	// resolves test names against this directory alone.
+	// The writer half: §4.8 binds writers too.
 	write := func(pos [3]int32) error {
 		s, err := NewStructureData([3]int32{2, 2, 2})
 		if err != nil {
@@ -480,11 +448,8 @@ func TestStructureRejectsBlockEntityOutsideBox(t *testing.T) {
 	}
 }
 
-// TestStructureWriterRefusesDuplicateBlockEntities: the writer half of §4.8's
-// uniqueness rule. The reader's half is driven by TestDecodersAgreeOnValidity,
-// and it is the reason this one has to exist: a writer that emits two entries
-// at one position produces a file this package refuses to read back, which is
-// worse than either rejecting it or accepting both.
+// TestStructureWriterRefusesDuplicateBlockEntities is the writer half of §4.8's
+// uniqueness rule; the reader half is in TestDecodersAgreeOnValidity.
 func TestStructureWriterRefusesDuplicateBlockEntities(t *testing.T) {
 	reg := testRegistry(t)
 	write := func(second [3]int32) error {
@@ -510,18 +475,9 @@ func TestStructureWriterRefusesDuplicateBlockEntities(t *testing.T) {
 	}
 }
 
-// TestRejectsStructureOriginOutsideInt32 drives §6's origin range rule.
-//
-// The origin is three svarints, so the wire can express values a structure's
-// own int32 fields cannot hold. A reader that truncates one hands its caller a
-// paste anchor the caller's coordinate type cannot address, and — because two
-// wire values would then fold onto one origin — gives one anchor two
-// encodings.
-//
-// TestStructureOriginExtremes covers the other half by round-tripping
-// MinInt32 and MaxInt32, which must stay accepted: the rule is a range, and a
-// test that only proved rejection would be satisfied by a decoder that refused
-// every origin.
+// TestRejectsStructureOriginOutsideInt32 drives §6's origin range rule. The origin
+// svarints can express values the int32 fields cannot; truncating gives one anchor two
+// encodings. TestStructureOriginExtremes covers that the extremes stay legal.
 func TestRejectsStructureOriginOutsideInt32(t *testing.T) {
 	reg := testRegistry(t)
 	file := func(origin [3]int64) []byte {

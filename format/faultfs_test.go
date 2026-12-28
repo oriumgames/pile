@@ -7,28 +7,16 @@ import (
 	"slices"
 )
 
-// An injectable filesystem for the durability suite.
-//
-// §5.6 claims that a torn write leaves a file that opens at either the old
-// checkpoint or the new one, never something in between and never something
-// unopenable. Nothing about a real filesystem lets a test fail or truncate a
-// chosen write, so the claim could only ever be checked against hand-built
-// fixtures. These two models close that:
-//
-//   - crashFile is a write-through wrapper that lets the first n bytes of a
-//     chosen write reach the disk and then refuses every further write, sync
-//     and truncate, which is what a process dying mid-write leaves behind.
-//   - a recorded trace (recordFile) plus replayImage synthesises the other
-//     half of a crash: writes issued since the last successful fsync may reach
-//     the platter in any subset, or not at all. That is the model the
-//     "fsync before the footer" ordering exists to defend against, and a
-//     prefix model cannot express it.
+// Injectable filesystem faults for the durability suite (§5.6):
+//   - crashFile lets a prefix of a chosen write reach disk, then refuses all further
+//     writes, syncs and truncates, as a process dying mid-write does.
+//   - recordFile's trace plus replayImage models losing any subset of the writes
+//     since the last fsync, which a prefix model cannot express.
 
 var errCrash = errors.New("faultfs: simulated crash")
 
-// fsOp is one mutating filesystem operation. Reads and Stat are not recorded:
-// they never change the file, and counting them would make the operation index
-// depend on how a decoder happens to read.
+// fsOp is one mutating operation. Reads are not recorded, so operation indices do
+// not depend on how a decoder reads.
 type fsOp struct {
 	kind string // "write", "writeat", "sync", "truncate"
 	off  int64
@@ -48,14 +36,8 @@ func (o fsOp) String() string {
 
 // crashFile wraps a real file and stops it dead at a chosen operation.
 //
-// crashAt is an index into the sequence of mutating operations. When the
-// counter reaches it, `partial` bytes of that write land and everything
-// afterwards — including the truncate that appendFrame attempts on a short
-// write — is refused, because a process that has died does not get to tidy up.
-// When transient is set the process does not die: the one operation fails and
-// everything afterwards works, which is the other thing a filesystem does (a
-// full disk, an I/O error on one sector) and the case the writer's own
-// clean-up is supposed to handle.
+// When the operation counter reaches crashAt, `partial` bytes land and everything
+// after is refused. With transient set only that one operation fails.
 type crashFile struct {
 	f         *os.File
 	crashAt   int // -1 to record without crashing
@@ -142,8 +124,7 @@ func (c *crashFile) Truncate(size int64) error {
 	return c.f.Truncate(size)
 }
 
-// ReadAt and Stat are not faulted: a crash model is about what reaches the
-// disk, and a read that fails is a different (already covered) story.
+// ReadAt and Stat are not faulted: the model is about what reaches disk.
 func (c *crashFile) ReadAt(p []byte, off int64) (int, error) { return c.f.ReadAt(p, off) }
 func (c *crashFile) Stat() (os.FileInfo, error)              { return c.f.Stat() }
 
@@ -162,13 +143,8 @@ func (c *crashFile) writeOps() []int {
 	return out
 }
 
-// replayImage builds the file image a crash would leave when the writes named
-// by keep are the only ones that reached the disk.
-//
-// A dropped write is not a hole in a shorter file: a later write at a higher
-// offset extends the file and the gap reads as zeros, which is what a
-// filesystem gives back for a sparse region. Modelling it any other way would
-// make the test kinder than reality.
+// replayImage builds the image left when only the writes in keep reached disk. A
+// later write past a dropped one extends the file with zeros, as on a filesystem.
 func replayImage(base []byte, ops []fsOp, keep func(i int) bool) []byte {
 	img := slices.Clone(base)
 	for i, op := range ops {
@@ -194,10 +170,8 @@ func replayImage(base []byte, ops []fsOp, keep func(i int) bool) []byte {
 	return img
 }
 
-// syncGroups splits a recorded trace into the runs of writes that were in
-// flight together: everything issued after one successful fsync and before the
-// next. A crash may lose any subset of a group, and never anything from an
-// earlier one.
+// syncGroups splits a trace into the writes in flight between successful fsyncs; a
+// crash may lose any subset of one group and nothing earlier.
 func syncGroups(ops []fsOp) [][]int {
 	var groups [][]int
 	cur := []int{}

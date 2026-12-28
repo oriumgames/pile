@@ -1,24 +1,14 @@
-// Package lru holds the bounded least-recently-used map used by both the
-// provider's column and metadata caches and the format package's shared zstd
-// dictionary codecs.
-//
-// It lives under internal/ rather than in either package because format is
-// imported by pile, so a type defined in pile cannot be reached from format,
-// and a second implementation is exactly what one bounded map wants least.
+// Package lru holds the bounded least-recently-used map shared by the pile and
+// format packages. It is a package of its own because pile imports format.
 package lru
 
 import "container/list"
 
-// Cache is a bounded least-recently-used map. A nil *Cache is a disabled
-// cache: every store is dropped and every lookup misses, so callers need no
-// nil check.
+// Cache is a bounded least-recently-used map. A nil *Cache is a disabled cache:
+// every store is dropped and every lookup misses.
 //
-// Entries are bounded by count, and optionally by weight as well when a size
-// function is supplied. Weight matters where one entry can be enormous on its
-// own: a chunk's user data blob may be 16 MiB, a preserved-state sidecar holds
-// up to one entry per block position, and a zstd dictionary carried by a file
-// may be 1 MiB, so a count alone would bound the number of entries without
-// bounding the memory.
+// Entries are bounded by count, and also by weight when a size function is
+// supplied, for values where a single one can be many megabytes.
 //
 // Cache is not safe for concurrent use; callers hold their own lock.
 type Cache[K comparable, V any] struct {
@@ -37,8 +27,7 @@ type entry[K comparable, V any] struct {
 }
 
 // New builds a cache bounded at capacity entries and, when size is non-nil, at
-// maxSize total weight. A capacity of zero or less returns nil: a disabled
-// cache.
+// maxSize total weight. A capacity of zero or less returns nil, a disabled cache.
 func New[K comparable, V any](capacity, maxSize int, size func(V) int) *Cache[K, V] {
 	if capacity <= 0 {
 		return nil
@@ -85,13 +74,11 @@ func (c *Cache[K, V]) Put(key K, val V) {
 	c.evict()
 }
 
-// evict drops the least recently used entries until both bounds hold. The
-// entry just stored is never the one dropped, so a single oversized value is
-// held rather than refused: callers ask for what they put in.
+// evict drops the least recently used entries until both bounds hold. The entry
+// just stored is never dropped, so a single oversized value is held.
 //
-// Eviction unlinks; it never closes or frees. A value handed out by Get stays
-// valid for as long as its holder keeps the reference, which is what makes it
-// safe to evict a codec another goroutine is decompressing through.
+// Eviction only unlinks and never closes or frees: another goroutine may still
+// be using a value it got from Get, such as a codec.
 func (c *Cache[K, V]) evict() {
 	for c.ll.Len() > c.cap || (c.maxSize > 0 && c.weight > c.maxSize && c.ll.Len() > 1) {
 		oldest := c.ll.Back()
@@ -141,7 +128,7 @@ func (c *Cache[K, V]) Weight() int {
 }
 
 // Values returns the cached values, most recently used first. It exists for
-// tests that need to ask whether a particular entry is still held.
+// tests.
 func (c *Cache[K, V]) Values() []V {
 	if c == nil {
 		return nil

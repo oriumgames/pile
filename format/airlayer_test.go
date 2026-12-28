@@ -2,19 +2,9 @@ package format
 
 import "testing"
 
-// TestAirOnlyLayerSeesEveryEntry.
-//
-// The trim that enforces §4.3's "writers MUST drop trailing all-air layers"
-// asked whether the layer's palette was one entry long and that entry was air.
-// A storage may hold air in more than one slot -- Bedrock writes one when an
-// edit removes the last non-air block without rebuilding the palette -- and
-// such a layer was called content, survived the trim, folded to a single air
-// entry during global resolution, and went out as a uniform-air layer that this
-// package's own reader refuses.
-//
-// One chunk in a converted 1 806-chunk skyblock lobby had it, which made the
-// whole world unreadable: pile convert reported success and every command after
-// it failed.
+// TestAirOnlyLayerSeesEveryEntry: §4.3's trailing all-air trim must treat a storage
+// holding air in several palette slots as air, else the writer emits a file its own
+// reader refuses.
 func TestAirOnlyLayerSeesEveryEntry(t *testing.T) {
 	const air, stone = uint32(0), uint32(1)
 	for _, c := range []struct {
@@ -29,11 +19,7 @@ func TestAirOnlyLayerSeesEveryEntry(t *testing.T) {
 		{"air then stone", rawBlockSec{rids: []uint32{air, stone}}, false},
 		{"stone then air", rawBlockSec{rids: []uint32{stone, air}}, false},
 
-		// A preserved unresolved state stands in the palette as its
-		// placeholder, which may itself be air. Dropping the layer would
-		// discard the state it was preserving, so it is content wherever it
-		// sits -- including in a slot that is not the first, which the
-		// one-slot test could not have looked at.
+		// A preserved state's placeholder may be air, so it is content in any slot.
 		{"air with a preserved state in slot 0",
 			rawBlockSec{rids: []uint32{air}, states: []int32{0}}, false},
 		{"air with a preserved state in slot 1",

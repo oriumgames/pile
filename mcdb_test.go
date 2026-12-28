@@ -12,11 +12,7 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// TestMCDBRoundTrip drives the conversion both ways through the library API.
-//
-// It exists because the conversion used to live in package main, where the
-// library's own suite could not reach it: the CLI had a test, and the code a
-// caller would use had none because there was no code a caller could use.
+// TestMCDBRoundTrip converts a world to mcdb and back through the library API.
 func TestMCDBRoundTrip(t *testing.T) {
 	reg := testRegistry(t)
 
@@ -86,9 +82,8 @@ func TestMCDBRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Both directions refuse to write into an existing world of their own kind,
-	// because a conversion that merged two worlds would leave no way to tell
-	// which columns came from where.
+	// Both directions refuse to write into an existing world, because the
+	// columns of two merged worlds could not be told apart.
 	if _, err := ExportMCDB(src, db, Registry(reg)); err == nil {
 		t.Error("ExportMCDB wrote into an existing mcdb world")
 	}
@@ -97,21 +92,13 @@ func TestMCDBRoundTrip(t *testing.T) {
 	}
 }
 
-// TestImportMCDBLeavesNothingOnFailure: a conversion that fails part way must
-// leave no world at all.
-//
-// It used to leave a partial one. The error paths closed the provider to
-// release it, Provider.Close saves, and so a source that failed on its fifth
-// chunk produced a four-chunk pile world -- which opens, renders and reports
-// its chunk count exactly like a finished one. The only sign anything was
-// wrong was the error text, and by then the file on disk looked fine.
+// TestImportMCDBLeavesNothingOnFailure: a conversion that fails part way leaves
+// no world. A partial one would open and look like a finished one.
 func TestImportMCDBLeavesNothingOnFailure(t *testing.T) {
 	reg := testRegistry(t)
 
-	// A source whose columns are fine to leveldb and refused by pile's writer:
-	// a block entity outside the column it is stored in, which folds onto a
-	// different position on the wire. Several columns import before the bad one
-	// is reached, so the partial world is real rather than empty.
+	// A block entity outside its column, which pile's writer refuses. The
+	// columns before it import, so a partial world would not be empty.
 	src := t.TempDir()
 	db, err := mcdb.Open(src)
 	if err != nil {
@@ -142,8 +129,8 @@ func TestImportMCDBLeavesNothingOnFailure(t *testing.T) {
 	}
 }
 
-// TestImportFailureLeavesTheDestinationAlone: a failed import used to remove
-// the whole destination, whatever else was in it.
+// TestImportFailureLeavesTheDestinationAlone: a failed import removes nothing
+// that was already in the destination.
 func TestImportFailureLeavesTheDestinationAlone(t *testing.T) {
 	reg := testRegistry(t)
 	src := t.TempDir()
@@ -151,8 +138,7 @@ func TestImportFailureLeavesTheDestinationAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Stored in a chunk its block entity does not belong to, which pile's
-	// writer refuses.
+	// Its block entity belongs to another chunk, which pile's writer refuses.
 	if err := db.StoreColumn(world.ChunkPos{9, 9}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
 		t.Fatal(err)
 	}
@@ -225,8 +211,7 @@ func (exportDim) Range() cube.Range { return cube.Range{0, 63} }
 func (exportDim) String() string { return "pile export test" }
 
 // TestExportKeepsUnknownStatesAndDimensions: states the registry does not know
-// used to be exported as info_update, and custom dimensions not at all, both
-// with a nil error.
+// keep their names in an export, and custom dimensions are included.
 func TestExportKeepsUnknownStatesAndDimensions(t *testing.T) {
 	reg := testRegistry(t)
 	custom := exportDim{world.Overworld}
@@ -296,8 +281,8 @@ func TestExportKeepsUnknownStatesAndDimensions(t *testing.T) {
 	}
 }
 
-// TestExportRefusesAnUnknownBiome: there is no number to write for it, and a
-// failed export leaves nothing behind that looks like a world.
+// TestExportRefusesAnUnknownBiome: mcdb stores biomes as numbers and an unknown
+// one has none. The failed export leaves nothing that looks like a world.
 func TestExportRefusesAnUnknownBiome(t *testing.T) {
 	reg := testRegistry(t)
 	src, parent := t.TempDir(), t.TempDir()

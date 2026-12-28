@@ -10,9 +10,8 @@ import (
 	"testing"
 )
 
-// TestIndexedRejectsSolidOnlyFlags: indexed mode has nowhere to put a stats
-// compound and no section to elide a default biome from, so a file claiming
-// either makes a promise its layout cannot keep.
+// TestIndexedRejectsSolidOnlyFlags: indexed mode has no stats compound and elides no
+// default biome, so it must refuse both flags.
 func TestIndexedRejectsSolidOnlyFlags(t *testing.T) {
 	reg := testRegistry(t)
 	for _, flag := range []uint32{FlagStats, FlagDefaultBiome} {
@@ -32,9 +31,7 @@ func TestIndexedRejectsSolidOnlyFlags(t *testing.T) {
 		if !patchDirectoryFlags(t, path, flag) {
 			t.Skip("could not locate the directory prologue")
 		}
-		// A file always has an earlier checkpoint to fall back to, so the
-		// claim is refused either by failing to open or by rejecting that
-		// checkpoint and recovering to the one before it.
+		// Refused either by failing to open or by recovering to an earlier checkpoint.
 		v, err := OpenIndexed(path, reg, true)
 		if err != nil {
 			continue
@@ -47,9 +44,8 @@ func TestIndexedRejectsSolidOnlyFlags(t *testing.T) {
 	}
 }
 
-// TestIndexedRejectsReservedFlags: the flag rules have an indexed half, where
-// the directory prologue is the authority. A solid-only test cannot see that
-// half go.
+// TestIndexedRejectsReservedFlags: the indexed half of the flag rules, where the
+// directory prologue is the authority.
 func TestIndexedRejectsReservedFlags(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range []struct {
@@ -64,19 +60,15 @@ func TestIndexedRejectsReservedFlags(t *testing.T) {
 		opened, recovered := indexedWithPatchedPrologue(t, reg, func(dir []byte) {
 			binary.LittleEndian.PutUint32(dir[2:6], binary.LittleEndian.Uint32(dir[2:6])|c.bit)
 		})
-		// Every file has an earlier checkpoint to fall back to, so the claim
-		// is refused either by failing to open or by recovering past it.
+		// Refused either by failing to open or by recovering past it.
 		if opened && !recovered {
 			t.Errorf("%s was accepted in a directory prologue", c.name)
 		}
 	}
 }
 
-// TestIndexedRejectsUnsupportedVersion: the version is the one header field an
-// indexed reader has to trust, because everything after it is interpreted by
-// the rules of that version. It is checked before the directory is consulted,
-// so the recovery that repairs a damaged kind or mode does not apply, and the
-// solid reader's own version check says nothing about this path.
+// TestIndexedRejectsUnsupportedVersion: an indexed reader trusts the header version, as
+// it governs how everything else is read, so directory recovery does not apply.
 func TestIndexedRejectsUnsupportedVersion(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -94,10 +86,8 @@ func TestIndexedRejectsUnsupportedVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The checkpoint hash is not touched. Its preimage falls back to the
-	// header the directory prologue implies, which always carries the version
-	// this package writes, so a patched version byte leaves every checkpoint
-	// verifiable and the version check is the only thing that can refuse it.
+	// The checkpoint hash preimage uses the version this package writes, so every
+	// checkpoint still verifies and only the version check can refuse the file.
 	binary.LittleEndian.PutUint16(file[4:6], Version+1)
 	if err := os.WriteFile(path, file, 0o644); err != nil {
 		t.Fatal(err)
@@ -112,9 +102,8 @@ func TestIndexedRejectsUnsupportedVersion(t *testing.T) {
 	}
 }
 
-// TestIndexedRejectsStructureKindInDirectory: the solid parser refuses every
-// indexed mode before any pair-specific rule runs, so the kind/mode pairing has
-// to be driven through the directory that actually carries it.
+// TestIndexedRejectsStructureKindInDirectory: the solid parser refuses indexed mode
+// first, so the kind/mode pairing is driven through the directory.
 func TestIndexedRejectsStructureKindInDirectory(t *testing.T) {
 	reg := testRegistry(t)
 	opened, recovered := indexedWithPatchedPrologue(t, reg, func(dir []byte) {
@@ -125,9 +114,8 @@ func TestIndexedRejectsStructureKindInDirectory(t *testing.T) {
 	}
 }
 
-// TestIndexedRejectsDictionaryWhenUncompressed: a dictionary means nothing to a
-// file stored raw, so carrying one is a second way to say the same thing, and
-// the second one cannot be read.
+// TestIndexedRejectsDictionaryWhenUncompressed: an uncompressed file cannot use a
+// dictionary, so carrying one is refused.
 func TestIndexedRejectsDictionaryWhenUncompressed(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -138,10 +126,8 @@ func TestIndexedRejectsDictionaryWhenUncompressed(t *testing.T) {
 	if err := w.Store(buildTestColumn(t, reg, 0, 0)); err != nil {
 		t.Fatal(err)
 	}
-	// A dictionary this reader can actually load, written raw because the file
-	// is uncompressed. Pointing the reference at arbitrary bytes instead left
-	// the rule with no input: the frame checksum or the dictionary decoder
-	// refused the file first, so the test passed with the rule deleted.
+	// A loadable dictionary, written raw as the file is uncompressed, so no frame or
+	// dictionary decode error refuses it before the rule does.
 	samples := make([][]byte, 64)
 	for i := range samples {
 		var s []byte
@@ -178,11 +164,8 @@ func TestIndexedRejectsDictionaryWhenUncompressed(t *testing.T) {
 	}
 }
 
-// TestRejectsMalformedDictionaryReference is the neighbouring case: a
-// dictionary reference whose frame does not hash to what it claims. It is kept
-// apart from the rule above because it is a different check reached at a
-// different point, and folding them together is what made that one
-// unfalsifiable.
+// TestRejectsMalformedDictionaryReference: a dictionary reference whose frame does not
+// hash to what it claims. A different check from the rule above.
 func TestRejectsMalformedDictionaryReference(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -210,10 +193,8 @@ func TestRejectsMalformedDictionaryReference(t *testing.T) {
 	}
 }
 
-// TestRejectsDirectoryStorageMismatch: the prologue inside a directory frame
-// says how the frame is stored and is the authority. Guessing the form and
-// accepting whichever decodes would let one directory be written two ways, and
-// a reader that trusted the flag would reject what this one accepted.
+// TestRejectsDirectoryStorageMismatch: the directory prologue is the authority on how
+// its frame is stored; guessing would allow two encodings.
 func TestRejectsDirectoryStorageMismatch(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -248,9 +229,7 @@ func TestRejectsDirectoryStorageMismatch(t *testing.T) {
 	if err := os.WriteFile(path, file, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// The file always has an earlier checkpoint to fall back to, so the
-	// contradiction is refused either by failing to open or by rejecting that
-	// checkpoint and recovering to the one before it.
+	// Refused either by failing to open or by recovering to the earlier checkpoint.
 	v, err := OpenIndexed(path, reg, true)
 	if err != nil {
 		return
@@ -262,10 +241,8 @@ func TestRejectsDirectoryStorageMismatch(t *testing.T) {
 	}
 }
 
-// TestRejectsOversizedFrameLength: a directory's frame length is carried in a
-// 32-bit field, and a larger value would wrap into a small one. Checking after
-// the narrowing would accept a file a conforming reader rejects, and read it as
-// a different file.
+// TestRejectsOversizedFrameLength: the frame length is a 32-bit field, so it is checked
+// before narrowing, or a large value wraps into a small one.
 func TestRejectsOversizedFrameLength(t *testing.T) {
 	ref := func(off, length uint64) []byte {
 		w := &writer{}
@@ -296,14 +273,11 @@ func TestRejectsOversizedFrameLength(t *testing.T) {
 	}
 }
 
-// TestRejectsMalformedFrameReference: an absent reference is all three fields
-// zero. A non-zero offset or hash with a zero length is a second spelling of
-// absence, and the rule has to be reached after authentication rather than
-// before it.
+// TestRejectsMalformedFrameReference: an absent reference is all zero fields, checked
+// after authentication.
 func TestRejectsMalformedFrameReference(t *testing.T) {
 	reg := testRegistry(t)
-	// The meta reference follows the ten-byte prologue and is absent in a
-	// freshly written file: two zero varints and eight zero bytes.
+	// The meta reference follows the ten-byte prologue: two zero varints, eight zero bytes.
 	opened, recovered := indexedWithPatchedPrologue(t, reg, func(dir []byte) {
 		const prologue = 10
 		dir[prologue] = headerSize // non-zero offset, still zero length
@@ -313,13 +287,8 @@ func TestRejectsMalformedFrameReference(t *testing.T) {
 	}
 }
 
-// TestRejectsDuplicateSegmentReference: repeating a palette segment reference
-// multiplies its entries into the cumulative palette from a tiny file, which
-// is why the rule exists. The test that used to be named for it exercised
-// neither the duplicate nor the cumulative half. What refuses a repeat now is
-// the strict ascent of the segment order, since two references to one frame
-// share an offset; the ordering half has its own fixture below, because
-// descending distinct offsets are an input a duplicate check cannot see.
+// TestRejectsDuplicateSegmentReference: a repeated segment reference multiplies palette
+// entries from a tiny file. The strict ascent of segment offsets refuses it.
 func TestRejectsDuplicateSegmentReference(t *testing.T) {
 	w := &IndexedWorld{end: 1 << 20}
 	// A validator that accepts anything, so the duplicate rule is what decides
@@ -348,11 +317,7 @@ func TestRejectsDuplicateSegmentReference(t *testing.T) {
 		t.Fatal("a segment larger than the file was accepted")
 	}
 
-	// A segment with no entries is pure garbage two writers could differ on,
-	// so a zero-length reference is refused rather than skipped. Nothing else
-	// in this parser reaches a length of zero: the ceiling admits it, the
-	// duplicate set would accept one copy of it, and the running total is
-	// unmoved by it.
+	// A zero-length reference is refused; no other check in this parser catches it.
 	empty := &writer{}
 	empty.uvarint(1)
 	empty.uvarint(headerSize) // offset
@@ -363,12 +328,9 @@ func TestRejectsDuplicateSegmentReference(t *testing.T) {
 	}
 }
 
-// TestRejectsUnorderedSegmentReferences: §5.3 requires the directory to list
-// segments in the order they were written, because palette entry indices are
-// cumulative across segments and reordering the list renumbers every palette
-// reference in the file -- a silent reinterpretation of the whole world, not a
-// decode failure. Frames are only appended, so write order is ascending offset
-// and a reader can check it, which nothing did.
+// TestRejectsUnorderedSegmentReferences: §5.3 requires write order, as palette indices
+// are cumulative and reordering silently renumbers every reference. Frames are only
+// appended, so that is ascending offset.
 func TestRejectsUnorderedSegmentReferences(t *testing.T) {
 	w := &IndexedWorld{end: 1 << 20}
 	ok := func(frameRef, string) error { return nil }
@@ -390,12 +352,8 @@ func TestRejectsUnorderedSegmentReferences(t *testing.T) {
 	}
 }
 
-// TestRejectsEmptyPaletteSegment: §5.3 says a segment holding no entries is
-// never written and decoders must reject one. Nothing did. The invariant
-// claiming the rule named a test for duplicate segment references, which is a
-// different sentence about a different amplifier, so the claim was green and
-// the rule unenforced. Both segment kinds have their own decoder and their own
-// loop, so each needs a fixture.
+// TestRejectsEmptyPaletteSegment: §5.3 forbids empty segments. Block and biome segments
+// have separate decoders, so each is tested.
 func TestRejectsEmptyPaletteSegment(t *testing.T) {
 	reg := testRegistry(t)
 	blockSeg := func(names ...string) []byte {
@@ -427,8 +385,7 @@ func TestRejectsEmptyPaletteSegment(t *testing.T) {
 	if err := open([][]byte{blockSeg("minecraft:stone")}, [][]byte{biomeSeg("minecraft:plains")}); err != nil {
 		t.Fatalf("segments carrying one entry each were rejected: %v", err)
 	}
-	// A file with no segments at all is a freshly created one, which §5.3
-	// separates from an empty segment in as many words.
+	// No segments at all is a fresh file, which §5.3 allows.
 	if err := open(nil, nil); err != nil {
 		t.Fatalf("a directory naming no segments was rejected: %v", err)
 	}
@@ -444,17 +401,9 @@ func TestRejectsEmptyPaletteSegment(t *testing.T) {
 // segments, not per segment. Two segments individually legal and jointly past
 // the limit are what distinguish the rule.
 func TestRejectsCumulativePaletteOverflow(t *testing.T) {
-	// The entry ceiling itself needs a segment carrying more than a million
-	// palette entries to reach, which no fixture builds; the fuzz targets are
-	// what cover it, and the invariant says so. What is reachable here is the
-	// other half of the same guard: a segment list whose frames cannot fit the
-	// file is refused before any of them is read, which is the bound that
-	// stops a tiny file from claiming an enormous palette.
-	//
-	// The offsets ascend, or §5.3's segment-order rule refuses the list first
-	// and this watches that check instead: the fixture used to name one offset
-	// twice, so it stayed green with the byte bound deleted. The assertion
-	// names the bound for the same reason.
+	// Reaching the entry ceiling needs over a million entries, so the fuzz targets cover
+	// it. Here: segments whose frames cannot fit the file are refused before any read.
+	// Offsets ascend, or §5.3's order rule refuses first; the assertion names the bound.
 	w := &IndexedWorld{end: 8}
 	bw := &writer{}
 	bw.uvarint(2)
@@ -472,29 +421,16 @@ func TestRejectsCumulativePaletteOverflow(t *testing.T) {
 	}
 }
 
-// TestRejectsWrappingDirectoryOffset: a directory entry's frame offset is a
-// delta chain like its position, and the position chain was range-checked while
-// the offset chain was not. The bounds test the offsets did have adds the
-// entry's length to the offset before comparing against the end of the file, so
-// an offset near the top of int64 wraps that sum negative and sails through.
-//
-// This one does not change which files open -- adopting a checkpoint verifies
-// every record it names, and a frame at that offset cannot be read whatever the
-// directory says. What it changes is what happens first: verifyRecords sizes a
-// buffer from the entry's length before it reads, so a wrapped comparison hands
-// a hundred-byte file a four-gigabyte allocation. The assertion is therefore on
-// which check refuses the file, in the manner of the section-span fixture; a
-// verdict-only assertion here would pass with the bound deleted.
+// TestRejectsWrappingDirectoryOffset: an offset near MaxInt64 must not wrap offset+length
+// past the end-of-file check, as verifyRecords sizes a buffer from the length. The
+// file is refused either way, so the assertion is on which check refuses it.
 func TestRejectsWrappingDirectoryOffset(t *testing.T) {
 	reg := testRegistry(t)
-	// A sentinel meaning "wherever the frame actually landed", for the case
-	// that has to be accepted.
+	// Sentinel: use wherever the frame actually landed.
 	const keepOffset = int64(-1)
 	open := func(off int64, length uint64) error {
 		path := handIndexed{entries: func(w *writer, frame func([]byte) (int64, uint64)) {
-			// A real two-byte record frame, so the entry that must be accepted
-			// has a hash that checks out and its offset is all that is in
-			// question.
+			// A real record frame, so the accepted entry's hash checks out.
 			realOff, hash := frame([]byte{0, 0})
 			if off == keepOffset {
 				off = realOff
@@ -515,10 +451,7 @@ func TestRejectsWrappingDirectoryOffset(t *testing.T) {
 	if err := open(keepOffset, 2); err != nil {
 		t.Fatalf("a directory entry pointing at a real frame was rejected: %v", err)
 	}
-	// MaxInt64-1 plus any length at all wraps the sum to the bottom of int64,
-	// which is below the end of every file there can be. A megabyte rather
-	// than the four gigabytes that make the point, so that running this with
-	// the bound disabled costs a megabyte and not the machine.
+	// Any length wraps the sum. 1 MiB keeps a run with the bound disabled cheap.
 	err := open(math.MaxInt64-1, 1<<20)
 	if err == nil {
 		t.Fatal("a directory entry whose offset plus length wraps int64 was accepted")
@@ -528,14 +461,9 @@ func TestRejectsWrappingDirectoryOffset(t *testing.T) {
 	}
 }
 
-// TestRejectsTrailingBytesInFrames: §5.1 says a frame's content ends where its
-// structure ends. The record and directory frames checked; the meta frame and
-// both kinds of palette segment did not, so a frame padded with anything at
-// all decoded to exactly what the unpadded one did while carrying its own
-// length and hash in the directory -- a second encoding of the same content,
-// which is the one thing an indexed frame is not allowed to be. Every frame
-// kind that has a structure needs its own fixture: they are read by four
-// different functions and none of them shares this check with another.
+// TestRejectsTrailingBytesInFrames: §5.1 ends a frame's content where its structure
+// ends, else one content has two encodings. Each frame kind is read by its own
+// function, so each needs a fixture.
 func TestRejectsTrailingBytesInFrames(t *testing.T) {
 	reg := testRegistry(t)
 	pad := func(b []byte, n int) []byte {
@@ -566,8 +494,7 @@ func TestRejectsTrailingBytesInFrames(t *testing.T) {
 		w.str("minecraft:plains")
 		return w.bytes()
 	}
-	// An empty chunk record: a one-section span with nothing present. §5.2
-	// stores blobs inline, so it names no blob table and needs no palette.
+	// An empty chunk record: one-section span, nothing present, no blob table or palette.
 	record := func() []byte {
 		w := &writer{}
 		w.svarint(0) // minSection
@@ -595,8 +522,7 @@ func TestRejectsTrailingBytesInFrames(t *testing.T) {
 	for _, c := range []struct {
 		frame string
 		build func(n int) handIndexed
-		// read is what has to be driven for the frame to be parsed at all: a
-		// record frame is not touched until its column is asked for.
+		// A record frame is only parsed when its column is read.
 		read func(*IndexedWorld) error
 	}{
 		{frame: "meta", build: func(n int) handIndexed { return handIndexed{meta: pad(meta(), n)} }},
@@ -632,9 +558,8 @@ func TestRejectsTrailingBytesInFrames(t *testing.T) {
 	}
 }
 
-// TestBoundsCheckpointChain: the backward scan caps itself, the chain walk did
-// not. Every link costs a read and a hash of a whole directory frame, and a
-// hostile file can carry as many forged footers as fit in it.
+// TestBoundsCheckpointChain: the chain walk is capped, since each link costs a read and
+// a hash and a hostile file can forge many footers.
 func TestBoundsCheckpointChain(t *testing.T) {
 	if maxCheckpointChain <= 0 {
 		t.Fatal("the checkpoint chain has no ceiling")
@@ -667,10 +592,8 @@ func TestBoundsCheckpointChain(t *testing.T) {
 	}
 }
 
-// TestRejectsOversizedDictionary: a decoder retains a dictionary's whole
-// content, outside the window ceiling, and pins the backing array it is given.
-// The frame ceiling would otherwise let a file pin 64 MiB per open handle in
-// both an encoder and a decoder, to carry a dictionary training caps at 16 KiB.
+// TestRejectsOversizedDictionary: a decoder pins a dictionary's whole content outside
+// the window ceiling, so it needs a much lower bound than a frame.
 func TestRejectsOversizedDictionary(t *testing.T) {
 	if maxDictLen >= maxDecodedFrame {
 		t.Fatal("the dictionary ceiling is no tighter than the frame ceiling")
@@ -693,8 +616,7 @@ func TestRejectsOversizedDictionary(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// A trained dictionary is orders of magnitude under the ceiling, so a
-	// compacted world still opens.
+	// A trained dictionary is far under the ceiling, so a compacted world still opens.
 	v, err := OpenIndexed(path, reg, true)
 	if err != nil {
 		t.Fatalf("a compacted world was refused: %v", err)
@@ -705,10 +627,8 @@ func TestRejectsOversizedDictionary(t *testing.T) {
 	}
 }
 
-// TestDictionarySamplingIsBounded: the dictionary is capped at a few
-// kilobytes, so training cannot need every record in the world. Holding them
-// all was hundreds of gigabytes on a large world, on a path Close runs by
-// itself.
+// TestDictionarySamplingIsBounded: training must not hold every record, since Close
+// runs it on its own.
 func TestDictionarySamplingIsBounded(t *testing.T) {
 	if dictMaxSamples <= 0 || dictMaxSampleBytes <= 0 {
 		t.Fatal("dictionary sampling has no ceiling")

@@ -4,16 +4,13 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Rotate returns a copy of the structure rotated clockwise (viewed from
-// above) by quarters*90 degrees around the Y axis. Positions of blocks, block
-// entities and entities rotate exactly; the paste anchor resets to zero.
+// Rotate returns the structure rotated clockwise (viewed from above) by
+// quarters*90 degrees around the Y axis, with the paste anchor reset to zero. A
+// multiple of four quarters returns s itself, not a copy.
 //
-// Block state rotation is best effort: the common Bedrock direction
-// properties (facing_direction, direction, weirdo_direction, pillar_axis,
-// ground_sign_direction, minecraft:cardinal_direction and string facing
-// properties) rotate correctly, which covers stairs, logs, signs, doors,
-// furnaces, chests and most other rotatable blocks. Exotic properties (rail
-// curves and similar) keep their state and may need manual fixing.
+// Block state rotation is best effort: the common Bedrock direction properties
+// rotate, which covers stairs, logs, signs, doors, furnaces and chests. Others,
+// such as rail curves, keep their state and may need manual fixing.
 func (s *Structure) Rotate(quarters int) *Structure {
 	quarters = ((quarters % 4) + 4) % 4
 	out := s
@@ -36,7 +33,7 @@ func (s *Structure) rotateOnce() *Structure {
 	out.data.UserData = append([]byte(nil), s.data.UserData...)
 	out.data.UnknownStates = append([]format.BlockState(nil), s.data.UnknownStates...)
 
-	// Preserved unknown states, keyed by their source cell/layer/index.
+	// Preserved unknown states, keyed by their source cell, layer and index.
 	type cellKey struct {
 		cell  int32
 		layer uint8
@@ -136,8 +133,8 @@ func (s *Structure) cellRid(x, y, z int32, layer uint8) uint32 {
 }
 
 // rotateRid rotates a block state's direction properties one quarter turn
-// clockwise, resolving through the registry. Unrotatable or unresolvable
-// states pass through unchanged. cache memoises per source runtime ID.
+// clockwise. States that do not rotate or resolve pass through unchanged. cache
+// memoises per source runtime ID.
 func (s *Structure) rotateRid(rid uint32, cache map[uint32]uint32) uint32 {
 	if out, ok := cache[rid]; ok {
 		return out

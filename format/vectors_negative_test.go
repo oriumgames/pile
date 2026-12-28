@@ -1,22 +1,11 @@
 package format
 
-// Negative conformance vectors: files a conforming reader must reject, and the
-// rule each one breaks.
+// Negative conformance vectors: checked-in files a reader must reject, each a named
+// mutation of a positive vector with its hash repaired so it fails for its own rule
+// (the checksum vector alone leaves it stale).
 //
-// A second implementation needs to know what to refuse as much as what to
-// accept — most of this project's recent correctness work has been about rules
-// readers were failing to enforce, and a rule nobody checks is a rule that
-// quietly stops holding. Each vector here is a named mutation of a positive
-// vector, checked in as bytes, with its checkpoint hash repaired so it fails
-// for the rule it is named after and not for a checksum. The one exception is
-// the checksum vector itself, which deliberately leaves the hash stale.
-//
-// Every case asserts three things: the mutated bytes are exactly the ones
-// checked in, this package's reader rejects them with an error naming the
-// rule, and (unless the rule lies outside what the walker models) the
-// independent walker of vectorwalk_test.go rejects them too. The last is what
-// stops a negative vector from testing this reader's idiosyncrasies rather
-// than the specification.
+// Each case checks the exact bytes, this reader's error, and, unless walkerBlind,
+// that the independent walker rejects them too.
 
 import (
 	"bytes"
@@ -38,9 +27,8 @@ import (
 // Byte surgery
 // ---------------------------------------------------------------------------
 
-// vecEdit replaces remove bytes at off with insert. Offsets are absolute file
-// offsets, taken from the independent walker's vecField spans, so every mutation
-// is located by the specification's own vecField names rather than by searching
+// vecEdit replaces remove bytes at off (absolute) with insert. Offsets come from the
+// walker's named spans.
 // for a byte pattern.
 type vecEdit struct {
 	off    int
@@ -63,9 +51,7 @@ func vecSpanOf(t *testing.T, l *vecLayout, path string) (off, size int) {
 	return s.off, s.size
 }
 
-// vecApply applies non-overlapping edits to a copy of base and repairs the
-// footer's §2.4 checkpoint hash, so the file fails for the rule under test
-// rather than for the integrity check that would otherwise mask it.
+// vecApply applies non-overlapping edits to a copy of base and repairs the §2.4 hash.
 func vecApply(base []byte, edits ...vecEdit) []byte {
 	return vecApplyKeepingHash(base, false, edits...)
 }
@@ -120,9 +106,7 @@ func vecBlobBytes(b []byte) []byte {
 	return append(vecUvarint(uint64(len(b))), b...)
 }
 
-// Hand-built NBT, used for the metadata vectors: the package's own encoder
-// sorts keys and refuses the wrong tags, which is exactly what these vectors
-// have to violate.
+// Hand-built NBT: the package encoder refuses what these vectors must violate.
 func vecNBTName(s string) []byte {
 	b := []byte{byte(len(s)), byte(len(s) >> 8)}
 	return append(b, s...)
@@ -156,31 +140,17 @@ func vecNBTI64(v int64) []byte {
 // Indexed bases (§5)
 // ---------------------------------------------------------------------------
 
-// An indexed base is built rather than mutated out of a positive vector,
-// because the walker of vectorwalk_test.go models a solid body and an indexed
-// file has none: its content is a set of frames located by a directory. Two
-// things about §5 shape everything below.
+// Indexed bases (§5) are built, not mutated from positive vectors, which the walker
+// models as solid bodies.
 //
-// A file records more than one checkpoint. CreateIndexed takes one before any
-// column exists and Close takes another, and §5.6 says a reader that cannot
-// adopt the newest falls back to an older one. A mutation applied only to the
-// newest checkpoint therefore does not produce a file a reader rejects; it
-// produces a file that opens at the previous generation, which is a different
-// claim and one indexed_torn already makes. vecIndexedBase blanks the
-// creation-time footer so exactly one checkpoint remains, and opens the result
-// to prove the blanking alone leaves a valid file. Without that the cases
-// below could "reject" a base that was already broken.
+// A reader falls back to an older checkpoint (§5.6), so vecIndexedBase blanks the
+// creation-time footer to leave exactly one, and opens the result to prove it valid.
 //
-// The mutations are all in the directory's prologue or its frame references,
-// never in the header. That is §5.5: the prologue is the authority over the
-// header, so a rule about what an indexed file may contain has to be enforced
-// on the prologue's copy for it to be enforced at all. Leaving the physical
-// header intact is what makes these vectors say so — a reader that took its
-// answer from the header would accept every one of them.
+// Mutations hit only the directory prologue and frame references: §5.5 makes the
+// prologue authoritative, so the intact header shows a reader does not rely on it.
 
-// vecIndexedBase writes the smallest indexed world that carries a directory
-// prologue, a block palette segment and a biome palette segment, then reduces
-// it to a single checkpoint. Frames are stored raw, so the directory can be
+// vecIndexedBase writes a minimal indexed world with palette segments and a single
+// checkpoint, with raw frames so the directory can be edited in place.
 // edited in place.
 func vecIndexedBase(t *testing.T, reg world.BlockRegistry) []byte {
 	t.Helper()
@@ -221,20 +191,16 @@ func vecIndexedDir(file []byte) (off, length int) {
 	return int(binary.LittleEndian.Uint64(f[8:16])), int(binary.LittleEndian.Uint64(f[16:24]))
 }
 
-// vecIndexedRehash repairs the §2.4 checkpoint hash after the directory frame
-// has been edited. The preimage is the physical header, the stored directory
-// bytes and the footer's control words; every mutation below leaves the
-// directory's length alone, so the footer's own offset and length still hold.
+// vecIndexedRehash repairs the §2.4 hash after a directory edit; no mutation changes
+// the directory's length, so the footer's offset and length still hold.
 func vecIndexedRehash(file []byte) {
 	off, length := vecIndexedDir(file)
 	f := file[len(file)-footerSize:]
 	binary.LittleEndian.PutUint64(f[:8], checkpointHash(file[:headerSize], file[off:off+length], f[8:]))
 }
 
-// vecIndexedBlockSeg locates the first block palette segment: the file offset
-// of the frame itself, and the offsets within the file of its reference's
-// length and hash fields. It walks the directory exactly as loadDirectory
-// does, so a case cannot patch the wrong field when the layout moves.
+// vecIndexedBlockSeg locates the first block palette segment frame and its
+// reference's length and hash, walking the directory as loadDirectory does.
 func vecIndexedBlockSeg(t *testing.T, file []byte) (segOff, lenAt, hashAt int) {
 	t.Helper()
 	dOff, dLen := vecIndexedDir(file)
@@ -308,20 +274,14 @@ type negCase struct {
 	// mutate produces the invalid bytes. l is the independent walk of the base
 	// vector, so mutations are located by vecField name.
 	mutate func(t *testing.T, l *vecLayout, base []byte) []byte
-	// wantErr is a substring the rejection must contain. Without it a vector
-	// rejected for the wrong reason — a length that no longer adds up, say —
-	// would look like a passing test.
+	// wantErr is a substring of the rejection, so a vector cannot pass for the wrong reason.
 	wantErr string
-	// walkerBlind marks a rule the independent walker does not model, so only
-	// this package's reader is required to reject the file. Every such case
-	// names why in vectors.md.
+	// walkerBlind marks a rule the walker does not model; vectors.md says why.
 	walkerBlind bool
 	// structure selects the reader the case is driven through.
 	structure bool
-	// indexed marks a §5 case: its base is vecIndexedBase rather than a
-	// positive vector, it is driven through OpenIndexed, and it is never
-	// offered to the walker, which models a solid body. mutate receives a nil
-	// layout, so an indexed case locates its edits with the helpers above.
+	// indexed marks a §5 case on vecIndexedBase, driven through OpenIndexed and never
+	// walked; mutate receives a nil layout.
 	indexed bool
 }
 
@@ -418,8 +378,7 @@ func negCases() []negCase {
 			name: "checkpoint_hash", base: "world_minimal", rule: "§2.4: the footer hash covers the header, the stored payload and the footer's control words",
 			wantErr: "checksum",
 			mutate: func(t *testing.T, l *vecLayout, b []byte) []byte {
-				// One flipped payload byte, hash left stale: this is the only
-				// vector here that is meant to fail the integrity check.
+				// One flipped byte, hash left stale.
 				off, _ := vecSpanOf(t, l, "chunkN")
 				return vecApplyKeepingHash(b, true, vecEdit{off: off, remove: 1, insert: []byte{b[off] ^ 0x01}})
 			},
@@ -495,11 +454,8 @@ func negCases() []negCase {
 			rule:    "§3.1: the override indices strictly ascend, and a delta whose running sum wraps descends onto an index a bounds test cannot see is wrong",
 			wantErr: "wraps",
 			mutate: func(t *testing.T, l *vecLayout, b []byte) []byte {
-				// The base vector's first override is at index 0, which nothing
-				// can step back from, so move it to the last entry first. Both
-				// indices stay legal; what is illegal is the descent between
-				// them. The second delta is the modular representative of
-				// -(n-1), so the running sum wraps and lands back on index 0.
+				// Move the first override to the last entry, so a second delta of -(n-1) wraps the
+				// sum back to index 0: both indices legal, the descent not.
 				n := uint64(len(l.blockPalette))
 				if n < 2 {
 					t.Fatalf("the base vector's block palette holds %d entries; a wrap needs two indices", n)
@@ -721,9 +677,7 @@ func negCases() []negCase {
 					vecEdit{off: last + lastSize, insert: vecUvarint(air.val)},
 				)
 			},
-			// The walker reports the same file as a trailing all-air layer only
-			// by resolving the blob to a palette entry named air, which it does
-			// not do: it models the wire, not the block registry.
+			// The walker does not resolve palette entries, so cannot tell the layer is air.
 			walkerBlind: true,
 		},
 		{
@@ -744,8 +698,7 @@ func negCases() []negCase {
 					vecEdit{off: r1, remove: r1s},
 				)
 			},
-			// As with the trailing-air vector, telling air from any other block
-			// means resolving a palette entry, which the walker does not do.
+			// Telling air apart needs palette resolution, which the walker lacks.
 			walkerBlind: true,
 		},
 		{
@@ -970,14 +923,9 @@ func negCases() []negCase {
 			name: "indexed_empty_palette_segment", rule: "§5.3: a palette segment with no entries is never written",
 			wantErr: "has no entries", indexed: true, walkerBlind: true,
 			mutate: func(t *testing.T, _ *vecLayout, b []byte) []byte {
-				// The segment frame is shrunk in place to a §3.1 palette of
-				// zero entries and zero overrides -- six bytes after its i32
-				// version. Its reference's length and hash move with it; the
-				// bytes past the new end stay in the file and are simply no
-				// longer part of any frame, which is what garbage from an
-				// overwrite looks like anyway. Shrinking rather than blanking
-				// keeps the frame ending where its content ends, so §5.1
-				// cannot refuse the file before §5.3 does.
+				// Shrink the segment frame to an empty §3.1 palette, updating its reference's length
+				// and hash. Shrinking rather than blanking keeps the frame ending with its content,
+				// so §5.1 does not refuse before §5.3.
 				b = bytes.Clone(b)
 				segOff, lenAt, hashAt := vecIndexedBlockSeg(t, b)
 				const emptySeg = 6
@@ -1131,9 +1079,8 @@ func TestConformanceVectorsNegative(t *testing.T) {
 	}
 }
 
-// vectorBase rebuilds the positive vector a negative case mutates. It is built
-// rather than read: test files run in file order, so reading would make the
-// negative suite depend on the positive suite having already regenerated.
+// vectorBase rebuilds the positive vector rather than reading it, so this suite does
+// not depend on the positive one having regenerated first.
 func vectorBase(t *testing.T, reg world.BlockRegistry, name string) []byte {
 	t.Helper()
 	for _, v := range vectorCases() {

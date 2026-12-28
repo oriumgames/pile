@@ -12,9 +12,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// aliasRegistry gives one block state two runtime IDs, which a custom registry
-// is free to do. The palette holds one entry per unique state, so both IDs must
-// collapse to a single entry and any section using both must come out uniform.
+// aliasRegistry gives one block state two runtime IDs, which a custom registry may do.
 type aliasRegistry struct {
 	world.BlockRegistry
 	alias uint32 // the extra ID, a duplicate of alias-1's state
@@ -33,9 +31,8 @@ func newAliasRegistry(base world.BlockRegistry) *aliasRegistry {
 	return &aliasRegistry{BlockRegistry: base, alias: uint32(base.BlockCount())}
 }
 
-// patchDirectoryFlags rewrites the flags word in an uncompressed indexed
-// file's directory prologue and refreshes the checkpoint hash, so the file
-// makes the claim rather than merely having a damaged header.
+// patchDirectoryFlags sets the flags in an uncompressed indexed file's directory
+// prologue and rehashes, so the file makes the claim rather than being damaged.
 func patchDirectoryFlags(t *testing.T, path string, set uint32) bool {
 	t.Helper()
 	return patchDirectory(t, path, func(_, dir []byte) bool {
@@ -45,17 +42,14 @@ func patchDirectoryFlags(t *testing.T, path string, set uint32) bool {
 	})
 }
 
-// patchDirectoryDict points the directory's dictionary reference at a frame,
-// keeping every varint one byte wide so no offset moves. The reference carries
-// the frame's true hash: a wrong one is refused by the frame checksum, which
-// runs before the rule this is built to reach, and left that rule with no
-// input at all.
+// patchDirectoryDict points the directory's dictionary reference at a frame, keeping
+// varints one byte so nothing moves. It carries the true hash, or the frame checksum
+// would refuse it before the rule under test.
 func patchDirectoryDict(t *testing.T, path string) bool {
 	t.Helper()
 	return patchDirectory(t, path, func(file, dir []byte) bool {
-		// prologue: kind, mode, flags, blockVersion = 10 bytes, then the meta
-		// reference. Both references are absent in a freshly written file, so
-		// each is two zero varints and an eight-byte hash.
+		// Prologue is kind, mode, flags, blockVersion (10 bytes), then the meta reference. An
+		// absent reference is two zero varints and an eight-byte hash.
 		const prologue, refLen = 10, 2 + 8
 		dict := prologue + refLen
 		if len(dir) < dict+refLen || dir[dict] != 0 || dir[dict+1] != 0 {
@@ -134,8 +128,7 @@ func recordBody(f recordFields) []byte {
 // solidFile wraps a body in a header and an authenticated footer.
 func solidFile(body []byte) []byte { return solidFileFlags(body, FlagUncompressed) }
 
-// solidFileFlags is solidFile with the header flags chosen by the caller, for
-// tests that need the flags and the body to disagree.
+// solidFileFlags is solidFile with caller-chosen header flags.
 func solidFileFlags(body []byte, flags uint32) []byte {
 	hdr := &writer{}
 	hdr.raw(headerMagic[:])
@@ -156,10 +149,8 @@ func solidFileFlags(body []byte, flags uint32) []byte {
 	return append(append(hdr.bytes(), body...), ftr.bytes()...)
 }
 
-// indexedWithPatchedPrologue builds a valid indexed world, rewrites its
-// directory prologue and refreshes the checkpoint hash, then reports whether
-// the result still opens. Round 21 showed that mutating an authenticated
-// structure without rehashing tests the checksum rather than the rule.
+// indexedWithPatchedPrologue patches a valid indexed world's directory prologue, rehashes
+// the checkpoint and reports whether it opens. Rehashing tests the rule, not the checksum.
 func indexedWithPatchedPrologue(t *testing.T, reg world.BlockRegistry, edit func(dir []byte)) (opened, recovered bool) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -184,8 +175,7 @@ func indexedWithPatchedPrologue(t *testing.T, reg world.BlockRegistry, edit func
 	return true, v.Recovered()
 }
 
-// structureFile wraps a structure body in a header and an authenticated
-// footer, the way solidFile does for a world.
+// structureFile wraps a structure body in a header and an authenticated footer.
 func structureFile(flags uint32, body []byte) []byte {
 	hdr := &writer{}
 	hdr.raw(headerMagic[:])
@@ -206,10 +196,8 @@ func structureFile(flags uint32, body []byte) []byte {
 	return append(append(hdr.bytes(), body...), ftr.bytes()...)
 }
 
-// structBody prefixes what the caller writes with the part of a structure body
-// that precedes the biome palette: the metadata blobs, an empty block palette
-// and no version overrides. meta supplies the blobs, so a test that needs one
-// non-empty can say so.
+// structBody prefixes rest with the metadata blobs, an empty block palette and no
+// version overrides.
 func structBody(meta [2][]byte, rest func(*writer)) []byte {
 	w := &writer{}
 	for _, b := range meta {
@@ -221,9 +209,8 @@ func structBody(meta [2][]byte, rest func(*writer)) []byte {
 	return w.bytes()
 }
 
-// oneRecordBody wraps a record body in the smallest solid world body that can
-// carry it: four empty metadata blobs, empty palettes and blob table, and one
-// record at chunk (0,0).
+// oneRecordBody wraps a record in the smallest solid world body: empty metadata,
+// palettes and blob table, one record at chunk (0,0).
 func oneRecordBody(rec []byte) []byte {
 	w := &writer{}
 	w.blob(nil)  // settings
@@ -239,9 +226,8 @@ func oneRecordBody(rec []byte) []byte {
 	return w.bytes()
 }
 
-// collectionBody assembles a solid world body whose one record carries the
-// given block entities and scheduled updates and nothing else. The block
-// palette holds one entry so a scheduled update has a reference to name.
+// collectionBody is a solid world body whose one record holds only the given block
+// entities and scheduled updates. The one-entry palette gives updates a reference.
 func collectionBody(bes, ticks []func(*writer)) []byte {
 	w := &writer{}
 	w.blob(nil) // settings
@@ -275,8 +261,7 @@ func collectionBody(bes, ticks []func(*writer)) []byte {
 	return w.bytes()
 }
 
-// blockEntityAt and scheduledAt write one collection entry in the record
-// layout of §4. Callers keep Y inside the record's declared span of 0..15.
+// blockEntityAt and scheduledAt write one §4 collection entry. Keep Y within 0..15.
 func blockEntityAt(packedXZ uint8, y int64) func(*writer) {
 	return func(w *writer) { w.u8(packedXZ); w.svarint(y); w.blob(emptyCompound()) }
 }
@@ -288,21 +273,15 @@ func scheduledAt(packedXZ uint8, y int64, ref uint64, at int64) func(*writer) {
 // emptyCompound is a canonical unnamed empty NBT compound.
 func emptyCompound() []byte { return []byte{0x0a, 0, 0, 0x00} }
 
-// handIndexed assembles an indexed file by hand: a header, the frames named
-// below stored uncompressed, a directory naming them, and an authenticated
-// footer. Building one rather than patching a written file is what makes some
-// of these shapes reachable at all -- the writer never emits an empty palette
-// segment or a padded frame, so there is nothing to patch.
+// handIndexed assembles an indexed file by hand (uncompressed frames, directory, footer),
+// reaching shapes the writer never emits, such as empty segments or padded frames.
 type handIndexed struct {
 	meta      []byte   // meta frame body, nil for a directory that names none
 	blockSegs [][]byte // one frame each
 	biomeSegs [][]byte
-	// entries writes the chunk entry table, count included, so a test can put
-	// an entry on the wire that no writer would produce. It is handed an
-	// appender for record frames, because adopting a checkpoint validates the
-	// hash of every frame the directory names: an entry pointing at nothing
-	// fails on that long before it reaches whatever the test is about. nil
-	// means no chunks, which §5.3 says is legal.
+	// entries writes the chunk entry table, count included. frame appends a record frame,
+	// since adopting a checkpoint verifies every named frame's hash. nil means no chunks,
+	// which §5.3 allows.
 	entries func(w *writer, frame func(body []byte) (off int64, hash uint64))
 	// dirPad appends bytes to the directory frame past its own content.
 	dirPad int
@@ -385,8 +364,8 @@ func (h handIndexed) build(t *testing.T) string {
 	return path
 }
 
-// oneBlobWorld is a single column of sections sections that all share one
-// two-entry blob. With unknown set the entries resolve to nothing.
+// oneBlobWorld is one column of the given number of sections sharing one two-entry blob.
+// With unknown set the entries resolve to nothing.
 func oneBlobWorld(t *testing.T, sections int, unknown bool) []byte {
 	t.Helper()
 	reg := testRegistry(t)

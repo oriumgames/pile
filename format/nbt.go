@@ -8,11 +8,9 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/nbt"
 )
 
-// Pile stores NBT blobs in little-endian (Bedrock disk) encoding. Decoding
-// uses gophertunnel's decoder. Encoding uses the deterministic encoder below:
-// gophertunnel encodes Go maps in iteration order, which is random, and the
-// pile format guarantees byte-identical output for identical content, so
-// compound keys must be emitted in sorted order.
+// Pile stores NBT blobs in little-endian (Bedrock disk) encoding. Decoding uses
+// gophertunnel. Encoding uses the encoder below, because gophertunnel emits map
+// keys in random order and pile guarantees deterministic output.
 
 // NBT tag types (shared by all NBT encodings).
 const (
@@ -31,19 +29,19 @@ const (
 	tagLongArray = 12
 )
 
-// MarshalNBT encodes a compound deterministically in little-endian NBT: keys
-// are emitted in sorted order, so identical content yields identical bytes.
-// It accepts the Go types produced by UnmarshalNBT plus bool and int for
-// convenience when maps are built in code.
+// MarshalNBT encodes a compound in little-endian NBT with keys in sorted order,
+// so identical content yields identical bytes. It accepts the Go types produced
+// by UnmarshalNBT, plus bool and int for maps built in code. It returns an
+// error for content UnmarshalNBT would refuse.
 func MarshalNBT(m map[string]any) ([]byte, error) { return marshalNBT(m) }
 
-// UnmarshalNBT decodes a little-endian NBT compound.
+// UnmarshalNBT decodes a little-endian NBT compound. It is safe on untrusted
+// input and returns an error wrapping ErrCorrupt for a malformed or
+// non-canonical blob.
 func UnmarshalNBT(b []byte) (map[string]any, error) { return unmarshalNBT(b) }
 
-// marshalNBT encodes a compound deterministically in little-endian NBT with an
-// empty root name. It accepts the Go types produced by gophertunnel's decoder
-// (so decode → encode round trips preserve tag types exactly) plus bool and
-// int for convenience when maps are built in code.
+// marshalNBT encodes a compound in little-endian NBT with an empty root name.
+// Decoding and encoding again preserves tag types exactly.
 func marshalNBT(m map[string]any) ([]byte, error) {
 	w := &writer{b: make([]byte, 0, 128)}
 	w.u8(tagCompound)
@@ -53,8 +51,8 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 		return nil, err
 	}
 	if n.leaks >= maxDecoderDepth-maxNBTDepth-1 {
-		// Close enough to the decoder's limit that where the lists sit decides
-		// it, so ask the decoder rather than model it.
+		// This close to the limit, where the lists sit decides the outcome, so
+		// ask the decoder rather than model it.
 		if _, err := unmarshalNBT(w.bytes()); err != nil {
 			return nil, fmt.Errorf("pile: nbt holds %d byte, int or long lists, more than this release can read back: %w", n.leaks, err)
 		}
@@ -62,23 +60,15 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 	return w.bytes(), nil
 }
 
-// maxDecoderDepth is the nesting depth gophertunnel's decoder stops at.
-//
-// Its counter goes up for every list and does not come back down for a list of
-// bytes, ints or longs, so what it really limits is nesting plus the number of
-// such lists read so far. A flat compound holding 511 of them is refused as
-// nested too deep. The writer has to refuse it first: once saved, one such
-// block entity makes its whole dimension unreadable.
+// maxDecoderDepth is the nesting depth gophertunnel's decoder stops at. Its
+// counter is not decremented after a list of bytes, ints or longs, so it really
+// limits nesting plus the number of such lists read so far. The writer must
+// refuse first: one such block entity makes its whole dimension unreadable.
 const maxDecoderDepth = 512
 
 // nbtBudget counts the containers a value encodes into, so the writer refuses
-// what the reader refuses. §8 requires writers to reject content their own
-// readers would, and the container ceiling was the one place that was left to
-// the reader alone: the metadata blobs are re-validated after marshalling, but
-// a block entity's or an entity's NBT went to the wire unchecked, so a runtime
-// value carrying more than the ceiling produced a file this same release
-// cannot read back. The accounting matches nbtvalidate.go exactly — every
-// container nested inside another is charged one, the root is not.
+// what the reader refuses (§8). The accounting must match nbtvalidate.go: every
+// nested container is charged one, the root is not.
 type nbtBudget struct {
 	n int
 	// leaks counts the lists gophertunnel's decoder never closes; see
@@ -110,10 +100,10 @@ func (b *nbtBudget) charge(n int) error {
 	return nil
 }
 
-// unmarshalNBT decodes a little-endian NBT compound. The blob is structurally
-// validated first (bounded lengths and nesting, see nbtvalidate.go) because
-// gophertunnel's decoder allocates from declared lengths before reading and
-// recurses per nesting level; the recover is a second line of defence.
+// unmarshalNBT decodes a little-endian NBT compound. It validates the blob
+// first because gophertunnel's decoder allocates from declared lengths before
+// reading and recurses per nesting level. The recover is a second line of
+// defence.
 func unmarshalNBT(b []byte) (m map[string]any, err error) {
 	if err := validateNBT(b); err != nil {
 		return nil, err
@@ -129,20 +119,9 @@ func unmarshalNBT(b []byte) (m map[string]any, err error) {
 	return m, nil
 }
 
-// maxNBTStringWrite bounds an NBT string this writer will emit.
-//
-// §1 says NBT string lengths are a `u16` and §8 puts the ceiling at 65,535,
-// and the decoder does not agree: gophertunnel's little-endian reader takes the
-// length as a *signed* int16, so every length from 32,768 up arrives negative
-// and the blob is refused ("unexpected buffer end during op: 'String'").
-// unmarshalNBT is what every block entity and entity blob is read back through,
-// so a writer that emitted one produced a file ReadWorld refuses — a 69,780-byte
-// block entity blob was enough.
-//
-// The bound is on the *writer* only. Widening the reader to the stated 65,535
-// would change which files are accepted, which after the freeze is a version
-// bump. §1 of the specification states the reachable ceiling rather than the
-// expressible one for exactly this reason.
+// maxNBTStringWrite is the longest NBT string or key, for writing and for
+// reading. The length field is a u16, but Bedrock NBT readers take it as a
+// signed int16, so a longer one fails to parse (§1).
 const maxNBTStringWrite = 1<<15 - 1
 
 // nbtString writes an NBT string: uint16 length + bytes.
@@ -176,15 +155,15 @@ func nbtTagType(v any) (byte, error) {
 		return tagCompound, nil
 	case []any, []string, []float32, []float64, []int16, []map[string]any,
 		[]byte, []int32, []int64:
-		// Slices encode as lists and fixed-size arrays as NBT arrays, exactly
-		// as gophertunnel does, so pile and dragonfly's own mcdb provider
-		// write identical NBT for the same decoded value.
+		// Slices encode as lists and fixed-size arrays as NBT arrays, as in
+		// gophertunnel, so pile and dragonfly's mcdb provider write identical
+		// NBT.
 		return tagList, nil
 	case nil:
 		return 0, fmt.Errorf("pile: cannot encode nil nbt value")
 	default:
-		// gophertunnel decodes NBT byte/int/long arrays into fixed-size Go
-		// arrays ([N]byte, [N]int32, [N]int64; entity UUIDs are [4]int32).
+		// gophertunnel decodes NBT arrays into fixed-size Go arrays; entity
+		// UUIDs are [4]int32.
 		if t, ok := arrayTagType(v); ok {
 			return t, nil
 		}
@@ -211,9 +190,8 @@ func arrayTagType(v any) (byte, bool) {
 
 // nbtPayload writes the payload of a value (no tag type, no name).
 func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
-	// The check lives here rather than only in nbtCompound: a chain of nested
-	// lists never reaches a compound, so it slipped past the limit and
-	// produced a file this same release refuses to read.
+	// Checked here as well as in nbtCompound, because a chain of nested lists
+	// never reaches a compound.
 	if depth > maxNBTDepth {
 		return fmt.Errorf("pile: nbt nested deeper than %d", maxNBTDepth)
 	}
@@ -316,8 +294,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	case []map[string]any:
 		w.u8(emptyListType(len(x), tagCompound))
 		w.i32(int32(len(x)))
-		// Every element is a compound and therefore a map, which is what the
-		// reader charges for a list of compounds.
+		// Every element is a container, as the reader counts them.
 		if err := n.charge(len(x)); err != nil {
 			return err
 		}
@@ -343,8 +320,8 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 		}
 		w.u8(et)
 		w.i32(int32(len(x)))
-		// A list of compounds or of lists decodes into one container per
-		// element; a list of scalars decodes into one slice and costs nothing.
+		// Each compound or list element is a container; scalars share one
+		// slice.
 		if et == tagCompound || et == tagList {
 			if err := n.charge(len(x)); err != nil {
 				return err
@@ -392,9 +369,9 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	return nil
 }
 
-// emptyListType returns the element type byte for a list: an empty list is
-// always TAG_End, because a decoded empty list loses its element type and any
-// other choice would make encode/decode/encode change the bytes.
+// emptyListType returns the element type byte for a list. An empty list is
+// always TAG_End: a decoded one loses its element type, so any other choice
+// would not round trip.
 func emptyListType(n int, elem byte) byte {
 	if n == 0 {
 		return tagEnd
@@ -404,8 +381,7 @@ func emptyListType(n int, elem byte) byte {
 
 // nbtCompound writes a compound payload with keys in sorted order.
 func nbtCompound(w *writer, m map[string]any, depth int, n *nbtBudget) error {
-	// The decoder refuses input nested deeper than maxNBTDepth, so refuse to
-	// write it: the value would be unreadable by this same release.
+	// The decoder refuses deeper nesting, so this would be unreadable.
 	if depth > maxNBTDepth {
 		return fmt.Errorf("pile: nbt nested deeper than %d", maxNBTDepth)
 	}
@@ -419,9 +395,8 @@ func nbtCompound(w *writer, m map[string]any, depth int, n *nbtBudget) error {
 		if err != nil {
 			return fmt.Errorf("%w (key %q)", err, k)
 		}
-		// A compound or list field is a container of its own, charged the same
-		// as an element of a list of compounds. The root compound is not
-		// charged: it is the blob rather than something nested in it.
+		// A compound or list field is a nested container (§8). The root is not
+		// charged.
 		if t == tagCompound || t == tagList {
 			if err := n.charge(1); err != nil {
 				return err

@@ -1,27 +1,11 @@
 package format
 
-// The hostile-input matrix.
+// The hostile-input matrix for readers: no allocation sized from unvalidated input,
+// no integer wrap before a bounds check, no unbounded loop. Every case asserts no
+// panic, no hang, an error wrapping ErrCorrupt where one is due, and bounded allocation.
 //
-// This file is the exit criterion for three properties at once. The first is
-// that no allocation is sized from unvalidated input, proved by truncation at
-// every field boundary and every count at 0, 1, max and max+1, driven through
-// ReadWorld, ReadStructure, ReadMeta and OpenIndexed. The other two — no
-// integer computation wraps before its bounds check, and no input causes an
-// unbounded loop — are exercised by the same inputs, since a wrap and a
-// runaway loop both show up here as a panic or as a decode that never returns.
-//
-// The lesson this file is designed around: the bounds discipline was real but
-// bounded the wrong thing. Checking a count against
-// the bytes that remain is necessary and not sufficient, because several
-// values a file declares cost far more to decode than to write. So the matrix
-// is not only "does it reject the file": TestHostileAllocationCeilings
-// measures how many bytes a decode allocates for a file of a few kilobytes and
-// fails when the ratio is wrong. Every ceiling in it was over-run before the
-// fix it guards, and each ceiling names its measured before at its own case.
-//
-// Nothing here may change which files are accepted. Every case therefore
-// asserts on behaviour a conforming reader already had: no panic, no hang,
-// an error that wraps ErrCorrupt where one is due, and a bounded allocation.
+// A count check against the remaining bytes is not sufficient, since some declared
+// values cost far more to decode than to write; TestHostileAllocationCeilings covers that.
 
 import (
 	"bytes"
@@ -47,10 +31,8 @@ import (
 // hostileBlockVersion is a non-zero blockVersion, which §2.1 requires.
 const hostileBlockVersion = 17959425
 
-// hostileSeal wraps a body in a header and an authenticated footer. compress
-// selects whether the body is stored as a zstd frame, which is what makes a
-// large body reachable from a small file and is therefore the whole point of
-// the allocation cases.
+// hostileSeal wraps a body in a header and authenticated footer. compress stores
+// the body as a zstd frame, so a large body can come from a small file.
 func hostileSeal(kind uint8, body []byte, compress bool) []byte {
 	flags := uint32(FlagUncompressed)
 	stored := body
@@ -80,10 +62,8 @@ func hostileSeal(kind uint8, body []byte, compress bool) []byte {
 	return append(out, ftr.bytes()...)
 }
 
-// hostileWorldBody returns the uncompressed body of a small but complete world
-// file: two columns, several block states, biomes, a block entity, an entity,
-// a scheduled update and per-chunk user data, so that every field the format
-// defines for a solid world is present somewhere in it.
+// hostileWorldBody returns the uncompressed body of a small world carrying every
+// field the format defines for a solid world.
 func hostileWorldBody(t testing.TB, reg world.BlockRegistry) []byte {
 	t.Helper()
 	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
@@ -159,21 +139,13 @@ func mustNBT(t testing.TB, m map[string]any) []byte {
 // Truncation
 // ---------------------------------------------------------------------------
 
-// TestHostileTruncation cuts a complete body at every byte offset, re-seals the
-// file so the cut is what the reader meets rather than the checkpoint hash, and
-// drives every solid entry point over it. Cutting at every offset covers every
-// field boundary by construction, and also every offset inside a field, which
-// is where a length read half-way through is most likely to be believed.
-//
-// The requirement is only that the reader returns: no panic, no hang, and an
-// error rather than a truncated success for every prefix but the whole body.
+// TestHostileTruncation cuts a complete body at every byte offset, re-seals it so
+// the hash does not mask the cut, and drives every solid entry point over it: each
+// must return without panic or hang, and refuse every proper prefix.
 func TestHostileTruncation(t *testing.T) {
 	reg := testRegistry(t)
-	// whole says the reader consumes the entire body, so every proper prefix
-	// of it must be refused. ReadMeta stops after the meta block and
-	// UnresolvedStates after the block palette, both by design (§9), so a cut
-	// past what they read is legitimately accepted and only the clean-return
-	// requirement applies to them.
+	// whole means the reader consumes the entire body, so every proper prefix must be
+	// refused. ReadMeta and UnresolvedStates stop early by design (§9).
 	cases := []struct {
 		name  string
 		kind  uint8
@@ -240,18 +212,16 @@ func requireCleanRejection(t *testing.T, what string, err error) {
 		errors.Is(err, ErrUnsupportedVersion) {
 		return
 	}
-	// gophertunnel's NBT decoder and the block upgrader return their own error
-	// types; those are still clean returns. What must never appear is a
-	// runtime error, which is what a bad index or a wrapped size produces.
+	// NBT decoder and block upgrader errors are still clean returns; a runtime error
+	// (bad index, wrapped size) is not.
 	if strings.HasPrefix(err.Error(), "runtime error") {
 		t.Fatalf("%s: rejected by the runtime, not by the decoder: %v", what, err)
 	}
 }
 
-// TestHostileIndexedTruncation truncates a real indexed file at every byte
-// offset. §5.6 recovery means most prefixes must still open (from an earlier
-// checkpoint or not at all), so the requirement is that OpenIndexed returns,
-// and that whatever it opens can be read to the end without panicking.
+// TestHostileIndexedTruncation truncates an indexed file at every byte offset. §5.6
+// recovery lets most prefixes open, so OpenIndexed only has to return and whatever
+// opens must read to the end without panicking.
 func TestHostileIndexedTruncation(t *testing.T) {
 	reg := testRegistry(t)
 	full := hostileIndexedFile(t, reg)
@@ -312,12 +282,8 @@ func hostileIndexedFile(t testing.TB, reg world.BlockRegistry) []byte {
 // Counts at 0, 1, max and max+1
 // ---------------------------------------------------------------------------
 
-// hostileCount is one count field of the format, driven at its boundaries. The
-// builder writes a body whose count field carries v and whose remaining bytes
-// are whatever the builder chooses; the assertion is that the decoder returns
-// cleanly for every v, and rejects max+1 specifically for exceeding its limit
-// rather than by running out of input, which is the difference between a limit
-// that is enforced and one that happens to be unreachable.
+// hostileCount is one count field driven at its boundaries. The decoder must return
+// cleanly for every value and reject max+1 for the limit, not for running out of input.
 type hostileCount struct {
 	name string
 	max  uint64
@@ -569,16 +535,12 @@ func hostilePerChunkBody(which int) func(uint64) []byte {
 	}
 }
 
-// hostileIndexedCounts is the same idea for the two counts that live inside a
-// directory frame, which is the only place OpenIndexed reads a count from. A
-// directory frame is not a body: it carries its own prologue and is
-// authenticated by the footer, so the bodies are built and sealed separately.
+// hostileIndexedCounts covers the counts inside a directory frame, which carries its
+// own prologue and is authenticated by the footer.
 type hostileIndexedCount struct {
 	name string
 	max  uint64
-	// complete says a body built with a count of zero is a whole valid
-	// directory rather than a truncated one, which is what an empty world's
-	// directory is, so that case must open instead of being refused.
+	// complete says a zero count makes a whole valid directory (an empty world), which must open.
 	complete bool
 	body     func(v uint64) []byte
 }
@@ -619,10 +581,8 @@ func hostileIndexedCounts() []hostileIndexedCount {
 	}
 }
 
-// TestHostileIndexedCountBoundaries drives OpenIndexed over the same
-// boundaries. A directory that does not parse leaves no valid checkpoint, so
-// every case here must fail the open; what matters is that it fails by
-// returning, having allocated nothing the directory did not pay for.
+// TestHostileIndexedCountBoundaries drives OpenIndexed over the same boundaries. A
+// directory that does not parse leaves no checkpoint, so each must fail by returning.
 func TestHostileIndexedCountBoundaries(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -676,11 +636,8 @@ func hostileSealDirectory(dirBody []byte) []byte {
 	return append(buf, f.bytes()...)
 }
 
-// TestHostileCountBoundaries drives every count the format defines at 0, 1,
-// its documented maximum and one past it. The bodies are deliberately
-// truncated right after the count, so what is under test is what the decoder
-// does with the number before it has any of the bytes the number promises:
-// that is where an allocation sized from unvalidated input shows up.
+// TestHostileCountBoundaries drives every count at 0, 1, max and max+1. Bodies are
+// cut right after the count, exposing allocation sized before the bytes exist.
 func TestHostileCountBoundaries(t *testing.T) {
 	reg := testRegistry(t)
 	for _, c := range hostileCounts() {
@@ -705,10 +662,8 @@ func TestHostileCountBoundaries(t *testing.T) {
 // Allocation ceilings
 // ---------------------------------------------------------------------------
 
-// hostileAlloc runs fn and returns the bytes it allocated. Cumulative
-// allocation rather than retained heap: it is deterministic, it does not depend
-// on when the collector runs, and it is exactly the quantity a count-sized
-// allocation inflates.
+// hostileAlloc runs fn and returns the bytes it allocated. Cumulative allocation is
+// deterministic and is what a count-sized allocation inflates.
 func hostileAlloc(fn func()) uint64 {
 	runtime.GC()
 	var before, after runtime.MemStats
@@ -718,14 +673,9 @@ func hostileAlloc(fn func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
-// TestHostileAllocationCeilings is the part of the matrix that catches the
-// shape a count check does not: a value that is within its limit and within
-// the bytes that remain, and still costs far more to decode than to write.
-//
-// Each case names a file of a few kilobytes, the ceiling its decode must stay
-// under, and what the same input allocated before the guard it exercises. The
-// ceilings are generous — several times what the fixed code uses — because the
-// failure being guarded against is two orders of magnitude, not ten per cent.
+// TestHostileAllocationCeilings catches values within their limit and the remaining
+// bytes that still cost far more to decode than to write. Ceilings are generous: the
+// failure guarded against is orders of magnitude.
 func TestHostileAllocationCeilings(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocates tens of megabytes")
@@ -740,9 +690,7 @@ func TestHostileAllocationCeilings(t *testing.T) {
 		run     func(file []byte)
 	}{
 		{
-			// blob.go sized three containers from the blob-table count: a
-			// []decBlob at 56 bytes an entry, a map[uint64][]int and a
-			// [][2]int. Three bytes of input reserved about a hundred.
+			// Three containers are sized from the blob-table count.
 			name:    "solid/blob table count",
 			file:    hostileBlobTableFile(1 << 22),
 			ceiling: 48 << 20,
@@ -750,9 +698,7 @@ func TestHostileAllocationCeilings(t *testing.T) {
 			run:     func(f []byte) { _, _ = ReadWorld(f, reg) },
 		},
 		{
-			// palette.go sized []parsedState from the palette count, and each
-			// entry carries a property map, so two bytes of input reserved
-			// eighty.
+			// Each parsed palette entry carries a property map.
 			name:    "solid/block palette count",
 			file:    hostileBlockPaletteFile(1 << 20),
 			ceiling: 16 << 20,
@@ -760,7 +706,7 @@ func TestHostileAllocationCeilings(t *testing.T) {
 			run:     func(f []byte) { _, _ = ReadWorld(f, reg) },
 		},
 		{
-			// The biome palette sized two slices and a map the same way.
+			// The biome palette sizes two slices and a map from its count.
 			name:    "solid/biome palette count",
 			file:    hostileBiomePaletteFile(1 << 20),
 			ceiling: 16 << 20,
@@ -768,9 +714,7 @@ func TestHostileAllocationCeilings(t *testing.T) {
 			run:     func(f []byte) { _, _ = ReadWorld(f, reg) },
 		},
 		{
-			// structure.go allocated the cell grid, eight bytes a cell, from
-			// three uvarints — before reading the presence bitset that a file
-			// describing that many cells has to carry.
+			// The cell grid must not be allocated before the presence bitset is read.
 			name:    "structure/cell grid",
 			file:    hostileStructureCellFile(1<<20, 256, 16),
 			ceiling: 1 << 20,
@@ -778,8 +722,7 @@ func TestHostileAllocationCeilings(t *testing.T) {
 			run:     func(f []byte) { _, _ = ReadStructure(f, reg) },
 		},
 		{
-			// The directory's palette-segment list sized a []frameRef from the
-			// segment count, before any reference had been read or found.
+			// The segment list must not be sized before any reference is read.
 			name:    "indexed/palette segment count",
 			file:    hostileSegmentCountFile(1 << 20),
 			ceiling: 8 << 20,
@@ -809,10 +752,8 @@ func TestHostileAllocationCeilings(t *testing.T) {
 	}
 }
 
-// hostileBlobTableFile declares n blob-table entries and supplies exactly the
-// three bytes an entry needs, so the count passes its input bound. The bytes
-// are zero, so the first blob is refused; what is measured is what was
-// allocated before that happened.
+// hostileBlobTableFile declares n blob-table entries with the three zero bytes each
+// needs, so the count passes its input bound and the first blob is refused.
 func hostileBlobTableFile(n int) []byte {
 	w := &writer{}
 	hostileMetaPrefix(w)
@@ -859,9 +800,8 @@ func hostileStructureCellFile(x, y, z uint64) []byte {
 	return hostileSeal(KindStructure, w.bytes(), true)
 }
 
-// hostileSegmentCountFile builds an indexed file whose directory declares n
-// palette segments and supplies the two bytes each needs to pass the input
-// bound, and nothing that could be a real reference.
+// hostileSegmentCountFile declares n palette segments with two bytes each, enough to
+// pass the input bound, and no real reference.
 func hostileSegmentCountFile(n int) []byte {
 	d := &writer{}
 	d.u8(KindWorld)
@@ -882,13 +822,9 @@ func hostileSegmentCountFile(n int) []byte {
 // Concurrency
 // ---------------------------------------------------------------------------
 
-// TestUnresolvedStatesHoldsTheLock drives UnresolvedStates against Compact,
-// which replaces the file handle, the compression state and the dictionary
-// codec while it rewrites the file. Reading the palette segments outside the
-// lock raced all three, and readFrame does not re-check a frame's hash, so
-// offsets taken from the old directory were decoded against the new file.
-// Under -race this fails without the lock; without -race it can still return
-// states that were never in either file.
+// TestUnresolvedStatesHoldsTheLock races UnresolvedStates against Compact, which
+// replaces the file handle and codec; offsets from the old directory must never be
+// decoded against the new file. Run with -race.
 func TestUnresolvedStatesHoldsTheLock(t *testing.T) {
 	reg := testRegistry(t)
 	p := filepath.Join(t.TempDir(), "w.pile")
@@ -928,8 +864,7 @@ func TestUnresolvedStatesHoldsTheLock(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// And after Close it reports the handle is closed rather than reading a
-	// file descriptor the handle no longer owns.
+	// After Close it reports the handle closed.
 	if _, err := w.UnresolvedStates(); err == nil {
 		t.Fatal("UnresolvedStates succeeded on a closed world")
 	}
@@ -939,13 +874,9 @@ func TestUnresolvedStatesHoldsTheLock(t *testing.T) {
 // Recovery work
 // ---------------------------------------------------------------------------
 
-// TestHostileCheckpointReplay records what a file of a few kilobytes can make
-// recovery do below the total-work bound. Every footer candidate whose
-// directory parses is loaded in full and has every record it names verified,
-// and the candidate list runs to maxCheckpointChain, so the cost is the product
-// of two limits §8 used to state separately. What this test holds is the shape:
-// linear in the candidate count, and the open terminates. The product itself is
-// bounded by TestRecoveryWorkIsBounded.
+// TestHostileCheckpointReplay holds that recovery over a small file forging many
+// candidates terminates and is linear in the candidate count. The product with the
+// directory size is bounded by TestRecoveryWorkIsBounded.
 func TestHostileCheckpointReplay(t *testing.T) {
 	reg := testRegistry(t)
 	const entries = 1 << 14
@@ -965,30 +896,16 @@ func TestHostileCheckpointReplay(t *testing.T) {
 		}
 		t.Logf("%d footers over a %d-entry directory: %d-byte file, open allocated %d bytes",
 			footers, entries, len(file), got)
-		// The cost per candidate is the directory: decompress it, parse every
-		// entry and build the map. verifyRecords stops at the first record
-		// whose hash is wrong, so it is not what multiplies here.
+		// Per candidate the cost is the directory; verifyRecords stops at the first bad hash.
 		if ceiling := uint64(footers) * 32 << 20; got > ceiling {
 			t.Fatalf("opening %d bytes allocated %d, over %d", len(file), got, ceiling)
 		}
 	}
 }
 
-// TestRecoveryWorkIsBounded enforces the §8 total-work limit. §8 used to bound
-// the candidate chain at 256 and a directory at 4,194,304 entries and leave
-// their product — a billion entries, measured at roughly fourteen minutes and
-// 186 GB of churn from a file of about 20 KB — unbounded. Forging candidates is
-// free, since the footer hash is xxHash64 over bytes the attacker wrote.
-//
-// The budget is spent across candidates rather than per candidate, which is the
-// whole point: bounding either factor alone leaves the product where it was.
-//
-// The production budget is 2^24 entries and cannot be reached in a test without
-// parsing sixteen million of them, so the file below is opened at a lowered
-// budget by the same path OpenIndexed takes. The shipped value is pinned by
-// TestRejectsOverLimitCounts, and the second half of this test shows that at
-// the shipped value the same file is refused for its records rather than for
-// its cost — a world this size never meets the limit at all.
+// TestRecoveryWorkIsBounded enforces the §8 total recovery work limit, spent across
+// candidates since forging them is free. The shipped budget is too large to reach
+// here, so it opens at a lowered one; TestRejectsOverLimitCounts pins the value.
 func TestRecoveryWorkIsBounded(t *testing.T) {
 	reg := testRegistry(t)
 	const entries = 1 << 14
@@ -997,11 +914,8 @@ func TestRecoveryWorkIsBounded(t *testing.T) {
 	if err := os.WriteFile(p, hostileReplayFile(entries, footers), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Three candidates' worth, so the fourth is the one that cannot be paid
-	// for. Every candidate here names the same directory, which is the case
-	// memoising by directory reference would have collapsed; the budget does
-	// not care, because an attacker pays about 200 bytes for a distinct frame
-	// and memoising would then buy a number rather than a bound.
+	// Three candidates' worth, so the fourth cannot be paid for. All name one directory:
+	// memoising by reference would not bound an attacker who makes distinct frames.
 	err := hostileOpenWithBudget(p, reg, 3*entries+1)
 	if err == nil {
 		t.Fatal("a file whose every record fails its hash was opened")
@@ -1009,8 +923,7 @@ func TestRecoveryWorkIsBounded(t *testing.T) {
 	if !errors.Is(err, errRecoveryBudget) {
 		t.Fatalf("recovery ran past its work limit: %v", err)
 	}
-	// The control: one more entry of budget than four candidates need, and the
-	// open reaches the end of the chain and fails on the records instead.
+	// Control: a budget covering four candidates reaches the record check instead.
 	err = hostileOpenWithBudget(p, reg, footers*entries)
 	if err == nil {
 		t.Fatal("a file whose every record fails its hash was opened")
@@ -1018,33 +931,15 @@ func TestRecoveryWorkIsBounded(t *testing.T) {
 	if !errors.Is(err, ErrChecksum) {
 		t.Fatalf("a chain that fits its budget was cut short anyway: %v", err)
 	}
-	// And at the shipped budget: 256 candidates over a 65,536-entry directory
-	// is exactly 2^24, so no world of 65,536 chunks or fewer can be refused by
-	// this limit, and this one is a quarter of that.
+	// At the shipped budget this file is refused for its records, not its cost.
 	if _, err := OpenIndexed(p, reg, true); !errors.Is(err, ErrChecksum) {
 		t.Fatalf("the shipped budget bound a %d-entry world over %d candidates: %v", entries, footers, err)
 	}
 }
 
-// hostileOpenWithBudget is OpenIndexed with the recovery budget lowered. It
-// mirrors openIndexedOn rather than calling it, because the budget has to be
-// set between construction and load.
-// TestHealthyOpenIsExemptFromTheRecoveryBudget holds the other half of the
-// recovery bound: the budget pays for the fallback walk, and never for the
-// newest checkpoint.
-//
-// maxRecoveryEntries was sized as four directories back when a directory held
-// at most 2^22 entries. maxChunks is 2^26 now, so the same constant is a
-// quarter of one directory, and a budget charged from the first candidate
-// would refuse to open any world above 16.7 million columns -- turning a limit
-// on hostile work into a second, lower ceiling on how large a world may be,
-// which is exactly what raising maxChunks was meant to remove.
-//
-// A world of 2^26 columns is far too large to build here, so this drives the
-// distinction directly instead: at a budget of one entry, a file whose newest
-// checkpoint is intact must still open, and the same file with that checkpoint
-// broken -- so the walk falls back -- must be refused for the budget. One
-// input, two outcomes, and the exemption is the only thing between them.
+// TestHealthyOpenIsExemptFromTheRecoveryBudget holds that the budget pays for the
+// fallback walk and never for the newest checkpoint, else it would cap world size.
+// At a budget of one entry an intact file opens and a forged one is refused.
 func TestHealthyOpenIsExemptFromTheRecoveryBudget(t *testing.T) {
 	reg := testRegistry(t)
 	const entries = 1 << 10
@@ -1053,17 +948,13 @@ func TestHealthyOpenIsExemptFromTheRecoveryBudget(t *testing.T) {
 	if err := os.WriteFile(healthy, hostileReplayFile(entries, 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A budget of one entry is far below this directory, so an open that
-	// charges the first candidate cannot survive it.
+	// Far below this directory, so charging the first candidate would fail.
 	err := hostileOpenWithBudget(healthy, reg, 1)
 	if errors.Is(err, errRecoveryBudget) {
 		t.Fatalf("a file with an intact checkpoint was refused for the recovery budget: %v", err)
 	}
 
-	// hostileReplayFile forges every candidate, so nothing here opens on its
-	// newest checkpoint and the walk must fall back -- which is what the
-	// budget is for. It has to be refused for the budget specifically, not for
-	// whatever else a forged file fails on first.
+	// Every candidate is forged, so the walk must fall back and hit the budget.
 	forged := filepath.Join(t.TempDir(), "forged.pile")
 	if err := os.WriteFile(forged, hostileReplayFile(entries, 8), 0o644); err != nil {
 		t.Fatal(err)
@@ -1073,6 +964,8 @@ func TestHealthyOpenIsExemptFromTheRecoveryBudget(t *testing.T) {
 	}
 }
 
+// hostileOpenWithBudget is OpenIndexed with the recovery budget lowered; the budget
+// must be set between construction and load.
 func hostileOpenWithBudget(path string, reg world.BlockRegistry, budget int) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1091,16 +984,8 @@ func hostileOpenWithBudget(path string, reg world.BlockRegistry, budget int) err
 // Decoded columns
 // ---------------------------------------------------------------------------
 
-// TestHostileDecodedColumnCeiling enforces §8's ceiling on the columns a file
-// decodes into. §8 bounded decoded storages, NBT containers and the recovery
-// chain and left columns to the width of the count field, 2^32-1, which bounds
-// nothing: a chunk record can be eleven bytes and declare no section present,
-// so a legal 1,161-byte file decoded into 1,048,576 columns and 1.04 GiB
-// retained, and the ceiling permitted forty-eight thousand times that before
-// the 512 MiB body limit bound instead.
-//
-// The ceiling is now 4,194,304 in both modes. It is checked before any of the
-// record bytes are read, so a file naming more than it costs nothing to refuse.
+// TestHostileDecodedColumnCeiling enforces the §8 ceiling on decoded columns, which
+// is checked before any record bytes are read.
 func TestHostileDecodedColumnCeiling(t *testing.T) {
 	reg := testRegistry(t)
 	body := func(n uint64) []byte {
@@ -1125,9 +1010,7 @@ func TestHostileDecodedColumnCeiling(t *testing.T) {
 	if got > 1<<20 {
 		t.Fatalf("refusing %d columns allocated %d bytes; the count is being spent before it is checked", maxChunks+1, got)
 	}
-	// The control: one fewer column is under the ceiling, so the same file is
-	// refused for running out of records instead. Without it this test would
-	// pass just as well against a reader that refused every chunk count.
+	// Control: one column fewer is refused for running out of records instead.
 	if _, err := ReadWorld(body(maxChunks), reg); err == nil {
 		t.Fatal("a truncated body was accepted")
 	} else if strings.Contains(err.Error(), "exceeds limit") {
@@ -1135,11 +1018,8 @@ func TestHostileDecodedColumnCeiling(t *testing.T) {
 	}
 }
 
-// TestIndexedVerifyReusesOneBuffer covers the other half of recovery: when the
-// records a directory names are intact, verifyRecords reads all of them.
-// Allocating a buffer per record made opening a world cost its whole live size
-// in garbage, four million times over on a directory at the §8 ceiling, and
-// recovery repeats that for every checkpoint candidate it tries.
+// TestIndexedVerifyReusesOneBuffer requires verifyRecords to reuse its buffer across
+// records, so opening does not cost the whole live size in garbage.
 func TestIndexedVerifyReusesOneBuffer(t *testing.T) {
 	reg := testRegistry(t)
 	const entries = 1 << 14
@@ -1160,9 +1040,7 @@ func TestIndexedVerifyReusesOneBuffer(t *testing.T) {
 	}
 	t.Logf("%d entries of %d bytes: %d-byte file, open allocated %d bytes",
 		entries, hostileReplayRecordLen, len(file), got)
-	// The directory itself is about 12 bytes an entry and the map that holds
-	// it a few times that. A buffer per record adds the record size on top,
-	// which at 4 KiB an entry is an order of magnitude more.
+	// Directory and map are tens of bytes an entry; a buffer per record adds 4 KiB each.
 	if ceiling := uint64(entries) * 512; got > ceiling {
 		t.Fatalf("opening %d bytes allocated %d, over %d: verifyRecords is allocating per record rather than reusing one buffer",
 			len(file), got, ceiling)
@@ -1176,24 +1054,17 @@ func hostileVerifyFile(entries int) []byte {
 	return hostileIndexedDirFile(entries, true, 1)
 }
 
-// hostileReplayRecordLen is the length every entry in the replay directory
-// claims. It is what makes the per-record allocation visible: at one byte a
-// record the buffer is rounded up to the allocator's smallest size class and
-// the difference hides.
+// hostileReplayRecordLen is large enough to make a per-record allocation visible.
 const hostileReplayRecordLen = 4096
 
-// hostileReplayFile builds an indexed file with one directory frame naming
-// `entries` records whose hash never matches, and `footers` checkpoint footers
-// all naming that directory, chained newest to oldest, so recovery tries every
-// one of them.
+// hostileReplayFile has one directory of entries with wrong hashes and `footers`
+// chained footers naming it, so recovery tries every one.
 func hostileReplayFile(entries, footers int) []byte {
 	return hostileIndexedDirFile(entries, false, footers)
 }
 
-// hostileIndexedDirFile assembles an indexed file by hand: one shared record
-// span, one directory frame naming `entries` entries over it, and `footers`
-// chained checkpoint footers. intact selects whether the entries carry the
-// record's real hash.
+// hostileIndexedDirFile hand-builds an indexed file: one shared record span, one
+// directory of `entries` over it, `footers` chained footers. intact uses the real hash.
 func hostileIndexedDirFile(entries int, intact bool, footers int) []byte {
 	h := &writer{}
 	h.raw(headerMagic[:])
@@ -1205,10 +1076,7 @@ func hostileIndexedDirFile(entries int, intact bool, footers int) []byte {
 	buf := h.bytes()
 	hdr := append([]byte(nil), buf...)
 
-	// One run of record bytes that every entry points at. Overlapping records
-	// are legal — the directory bounds each entry against the file and nothing
-	// says two may not name the same span — so a four-kilobyte run backs
-	// however many entries the directory declares.
+	// Entries may legally share one span, so a small run backs any number of them.
 	recOff := int64(len(buf))
 	rec := make([]byte, hostileReplayRecordLen)
 	buf = append(buf, rec...)
@@ -1269,18 +1137,9 @@ func hostileIndexedDirFile(entries int, intact bool, footers int) []byte {
 // NBT
 // ---------------------------------------------------------------------------
 
-// TestHostileNBTContainerBudget enforces the §8 container budget, which charges
-// every container nested inside another: a list's compound or list elements,
-// and a compound's compound or list fields. It used to charge only the first,
-// so a blob of sibling compounds decoded into as many containers as it liked —
-// 2,097,152 of them, twice the ceiling, from 14,680,068 bytes inside the 16 MiB
-// blob limit, at 461 MiB allocated and 265 MiB retained. The ceiling was stated
-// and the accounting did not implement it.
-//
-// The root compound is not charged: it is the blob rather than something nested
-// in it. A top-level list therefore costs one container of its own plus one per
-// element, which is why the list at the ceiling below is built one element
-// short of it.
+// TestHostileNBTContainerBudget enforces the §8 container budget: every nested list
+// element or compound field that is a container counts, siblings included. The root
+// compound is not charged, so a top-level list of n compounds costs n+1.
 func TestHostileNBTContainerBudget(t *testing.T) {
 	// A list is itself a container, so a list of n compounds is n+1.
 	atLimit := hostileNBTListOfCompounds(maxNBTElements - 1)
@@ -1291,7 +1150,7 @@ func TestHostileNBTContainerBudget(t *testing.T) {
 	if err := validateNBT(overLimit); err == nil {
 		t.Fatalf("a blob of %d containers was accepted", maxNBTElements+1)
 	}
-	// Sibling compounds, which used to be free. One per field of the root.
+	// Sibling compounds, one per field of the root.
 	if err := validateNBT(hostileNBTSiblingCompounds(maxNBTElements)); err != nil {
 		t.Fatalf("a blob of exactly %d sibling compounds was refused: %v", maxNBTElements, err)
 	}
@@ -1302,7 +1161,7 @@ func TestHostileNBTContainerBudget(t *testing.T) {
 	if !strings.Contains(err.Error(), "values") {
 		t.Fatalf("rejected for the wrong reason: %v", err)
 	}
-	// The measured case: twice the ceiling, inside the blob limit.
+	// Twice the ceiling, still inside the blob limit.
 	over := hostileNBTSiblingCompounds(2 * maxNBTElements)
 	if len(over) > maxBlobLen {
 		t.Fatalf("the sibling-compound case is %d bytes, past the %d-byte blob limit, so it is not a legal blob", len(over), maxBlobLen)
@@ -1312,12 +1171,8 @@ func TestHostileNBTContainerBudget(t *testing.T) {
 	}
 }
 
-// TestNBTWriterHoldsTheContainerBudget is the other half of the rule. §8
-// requires a writer to refuse content its own reader would, and the container
-// ceiling was the one place that was left to the reader alone: the metadata
-// blobs are revalidated after marshalling, but a block entity's or an entity's
-// NBT went to the wire unchecked. Without this the tightening above would
-// refuse a file this library can write.
+// TestNBTWriterHoldsTheContainerBudget: §8 requires a writer to refuse what its own
+// reader would, including block entity and entity NBT.
 func TestNBTWriterHoldsTheContainerBudget(t *testing.T) {
 	// One list field of the root, holding n compounds: n+1 containers.
 	build := func(n int) map[string]any {
@@ -1337,7 +1192,7 @@ func TestNBTWriterHoldsTheContainerBudget(t *testing.T) {
 	if _, err := marshalNBT(build(maxNBTElements)); err == nil {
 		t.Fatalf("the writer emitted a value of %d containers, which its reader refuses", maxNBTElements+1)
 	}
-	// And the shape the reader used not to charge: sibling compounds.
+	// Sibling compounds.
 	sib := make(map[string]any, maxNBTElements+1)
 	for i := range maxNBTElements + 1 {
 		sib[fmt.Sprintf("%06d", i)] = map[string]any{}
@@ -1347,29 +1202,9 @@ func TestNBTWriterHoldsTheContainerBudget(t *testing.T) {
 	}
 }
 
-// TestHostileOverrideDeltaWraps enforces §3.1's ascent rule against the one
-// integer computation in the decode paths that wraps before its bounds check.
-//
-// §3.1's version-override table carries index deltas as uvarints and the
-// decoder accumulates them in a uint64: `idx := prev + delta`. The bounds test
-// that follows catches an index past the palette, so nothing here was ever
-// memory-unsafe, but the sum is modular and a uvarint can express the modular
-// representative of a negative step. A delta of 2^64-2 after index 5 lands on
-// index 3, which is a descent where §3.1 says the indices strictly ascend, and
-// 3 is in range so the bounds test says nothing. The decoder used to enforce
-// the ascent only through "a later delta MUST be non-zero", which is sufficient
-// exactly as long as the sum cannot wrap.
-//
-// This is a second encoding of one palette, which is the thing the canonical
-// form exists to prevent. It went unpinned for as long as it did because the
-// ascent was a layout-table annotation rather than a MUST sentence, so
-// TestEveryRuleIsClaimed had nothing to claim; it is a normative sentence now.
-//
-// The other two delta chains in the format — a record's chunk position and a
-// directory entry's frame offset — accumulate in an int64 and range-check each
-// step, and there the modular representative of a wrap lands next to the
-// bottom of int64, nowhere near a legal value. This one is unsigned, which is
-// the whole of the difference.
+// TestHostileOverrideDeltaWraps enforces §3.1's ascent rule against uvarint deltas
+// that wrap the uint64 index sum: 2^64-2 after index 5 lands on 3, which is in range
+// but a descent, and so a second encoding of one palette.
 func TestHostileOverrideDeltaWraps(t *testing.T) {
 	reg := testRegistry(t)
 	build := func(delta uint64) []byte {
@@ -1399,9 +1234,7 @@ func TestHostileOverrideDeltaWraps(t *testing.T) {
 	if !strings.Contains(err.Error(), "wraps") {
 		t.Fatalf("rejected for the wrong reason: %v", err)
 	}
-	// The negative control for the control: an ascending chain over the same
-	// bytes still opens, so the check above is refusing the wrap and not the
-	// override table.
+	// Control: an ascending chain over the same bytes still opens.
 	if _, err := ReadWorld(build(1), reg); err != nil {
 		t.Fatalf("an ascending override chain was refused: %v", err)
 	}

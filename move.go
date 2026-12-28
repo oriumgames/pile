@@ -17,13 +17,9 @@ var ErrWouldClip = errors.New("pile: move would clip content outside the world's
 // ErrUnmovableUserData is returned by MoveWorld when the world carries
 // application metadata and MoveOptions.KeepUserData is false.
 //
-// User data is opaque to pile: whatever coordinates it holds -- spawn points,
-// regions, NPC positions -- cannot be found, let alone translated. Moving the
-// blocks and leaving them behind is a silent failure, and the coordinates go
-// on resolving to whatever now occupies their old positions, so it is one that
-// surfaces long after the move as a map that is subtly wrong rather than as an
-// error. The move refuses instead, and KeepUserData is how a caller says it
-// will re-anchor the data itself.
+// User data is opaque to pile, so coordinates inside it cannot be translated and
+// would silently point at the wrong places after the move. Set KeepUserData and
+// translate the data yourself.
 var ErrUnmovableUserData = errors.New("pile: world carries user data, which pile cannot translate")
 
 // MoveOptions configures MoveWorld.
@@ -37,15 +33,14 @@ type MoveOptions struct {
 	DryRun bool
 	// Backup copies the current files into snapshots/pre-move before writing.
 	Backup bool
-	// KeepUserData permits moving a world that carries application metadata,
-	// which pile copies through untranslated. Without it such a move fails
-	// with ErrUnmovableUserData.
+	// KeepUserData permits moving a world that carries user data, which is
+	// copied untranslated. Without it such a move fails with
+	// ErrUnmovableUserData.
 	KeepUserData bool
 	// Registry used for block resolution; nil uses world.DefaultBlockRegistry.
 	Registry world.BlockRegistry
-	// MaxDecoded bounds the live decoded state the world's files may produce,
-	// in bytes, as MaxDecodedBytes does for a provider. 0 is the format's own
-	// ceiling.
+	// MaxDecoded bounds the decoded state of the world's files in bytes, as
+	// MaxDecodedBytes does for a provider. 0 is the format's own ceiling.
 	MaxDecoded int64
 }
 
@@ -71,14 +66,12 @@ func (r *MoveReport) ClippedTotal() int {
 }
 
 // MoveWorld translates a pile world on disk: all blocks, biomes, entities,
-// block entities, scheduled ticks and the spawn position. Files keep their
-// mode (solid or indexed) and are replaced atomically. The move is
-// all-or-nothing across dimensions.
+// block entities, scheduled ticks and the spawn position. Files keep their mode
+// (solid or indexed) and are written back as WorldFiles.Write does. An error
+// before that leaves the world untouched.
 //
-// What it does not translate is user data, world-level or per-chunk, because
-// the format stores it as an opaque blob and has no way to find a coordinate
-// inside one. A world carrying any is refused unless MoveOptions.KeepUserData
-// says the caller will re-anchor it: see ErrUnmovableUserData.
+// User data, world-level or per-chunk, is not translated. A world carrying any
+// is refused with ErrUnmovableUserData unless MoveOptions.KeepUserData is set.
 func MoveWorld(dir string, opt MoveOptions) (*MoveReport, error) {
 	reg := opt.Registry
 	if reg == nil {
@@ -92,7 +85,6 @@ func MoveWorld(dir string, opt MoveOptions) (*MoveReport, error) {
 		return nil, err
 	}
 
-	// Translate all dimensions.
 	for i := range wf.Dims {
 		out, err := translateColumns(wf.Dims[i].Columns, reg, opt.Offset, report)
 		if err != nil {
@@ -104,8 +96,7 @@ func MoveWorld(dir string, opt MoveOptions) (*MoveReport, error) {
 	if report.ClippedTotal() > 0 && !opt.Clip {
 		return report, ErrWouldClip
 	}
-	// Checked before the dry run returns, so --dry-run reports the refusal
-	// rather than promising a move that would not happen.
+	// Checked before the dry run returns, so that a dry run reports the refusal.
 	if !opt.KeepUserData && hasUserData(wf) {
 		return report, ErrUnmovableUserData
 	}
@@ -113,13 +104,11 @@ func MoveWorld(dir string, opt MoveOptions) (*MoveReport, error) {
 		return report, nil
 	}
 
-	// Translate metadata. Only the spawn: everything else pile can find a
-	// coordinate in has already moved with its column.
+	// Only the spawn is left to translate; everything else moved with its column.
 	if wf.Settings, err = moveSettings(wf.Settings, opt.Offset); err != nil {
 		return nil, err
 	}
 
-	// Backup, then write every file back atomically in its original mode.
 	if opt.Backup {
 		if err := wf.Backup(dir, "pre-move"); err != nil {
 			return nil, err
@@ -137,16 +126,13 @@ func maxSourceLayers(ch *chunk.Chunk) uint8 {
 			n = l
 		}
 	}
-	// The format carries 255 layers, and dragonfly cannot address a 256th.
-	// Capping lower here would silently drop everything above the cap during a
-	// move: the blocks are read layer by layer, so a layer never visited is a
-	// layer never written.
+	// Not capped below the format's limit: a layer never visited is silently
+	// dropped from the move.
 	return uint8(min(n, format.MaxLayers))
 }
 
-// sidecarLayers returns how many layers a column's preserved-state entries
-// reach. On a registry whose placeholder resolves to air such a layer has no
-// storage of its own, so the allocated count alone would not find it.
+// sidecarLayers returns how many layers a column's preserved states reach. Where
+// the placeholder resolves to air, such a layer may have no storage of its own.
 func sidecarLayers(unknown []format.UnknownBlock) uint8 {
 	n := uint8(0)
 	for _, u := range unknown {
@@ -176,11 +162,9 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 		out := make([]format.Column, len(cols))
 		for i, c := range cols {
 			moveColumnExtras(c.Col, off, report)
-			// Unknown block entries are keyed by section and section-local
-			// index, both unchanged by a chunk-aligned offset with no vertical
-			// component. Unknown ticks are keyed by absolute position, so they
-			// have to move with the updates they describe or the next save
-			// writes the placeholder in place of the preserved state.
+			// Unknown blocks are keyed by section and index, which a chunk-aligned
+			// offset does not change. Unknown ticks are keyed by absolute position
+			// and must move with their updates, or the next save loses the state.
 			ticks := make([]format.UnknownTick, len(c.UnknownTicks))
 			for j, ut := range c.UnknownTicks {
 				ut.Pos = [3]int32{
@@ -213,14 +197,12 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 	for _, c := range cols {
 		ch := c.Col.Chunk
 		r := ch.Range()
-		// A preserved state can name a layer the runtime never allocated, so
-		// the traversal ceiling is whatever the sidecar reaches as well.
+		// A preserved state can name a layer the chunk never allocated.
 		layerN := max(maxSourceLayers(ch), sidecarLayers(c.Unknown))
 
-		// Preserved unknown states, keyed by their source position so they
-		// can be re-anchored at the destination. Each destination column
-		// receives this source column's state table once; stateBase gives the
-		// offset its references must be shifted by.
+		// Preserved unknown states, keyed by source position. Each destination
+		// column receives this column's state table once; stateBase is the offset
+		// its references are shifted by.
 		type srcKey struct {
 			sec   int32
 			layer uint8
@@ -247,9 +229,8 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 			return base
 		}
 
-		// The same treatment for preserved biome names. Without it a move
-		// rewrites an unresolved biome as the runtime's fallback, which is a
-		// rename the mover was never asked for.
+		// The same for preserved biome names, or the move would rewrite an
+		// unresolved biome as the runtime's fallback.
 		srcBiome := make(map[bioSrcKey]uint32, len(c.UnknownBiomes))
 		uniformBiome := make(map[int32]uint32, len(c.UnknownBiomes))
 		for _, u := range c.UnknownBiomes {
@@ -317,11 +298,8 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 						if !ok {
 							state, ok = uniform[srcKey{sec: srcSec, layer: layer}]
 						}
-						// The sidecar is consulted before the air test, not
-						// after: on a registry that resolves neither the state
-						// nor the placeholder, an unresolved block reads as
-						// air, and skipping air first would drop exactly the
-						// positions the sidecar exists to preserve.
+						// Consult the sidecar before the air test: where the placeholder
+						// resolves to air, an unresolved block reads as air.
 						if !ok && rid == air {
 							continue
 						}
@@ -339,8 +317,6 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 			}
 		}
 
-		// Entities, block entities and scheduled ticks land in the chunk
-		// containing their translated position.
 		r0, r1 := r[0], r[1]
 		for _, be := range c.Col.BlockEntities {
 			pos := be.Pos.Add(off)
@@ -356,9 +332,8 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 		for _, e := range c.Col.Entities {
 			pos, ok := entityPos(e.Data)
 			if !ok {
-				// An entity whose Pos cannot be read cannot be translated,
-				// but dropping it would lose data: keep it, untouched, in the
-				// column its source chunk maps to.
+				// Without a readable Pos the entity cannot be translated. Keep it
+				// unchanged, in the column its source chunk maps to.
 				t := target(int32((int(c.X)*16+off.X())>>4), int32((int(c.Z)*16+off.Z())>>4), r)
 				t.Col.Entities = append(t.Col.Entities, chunk.Entity{ID: e.ID, Data: deepCopyCompound(e.Data)})
 				continue
@@ -402,12 +377,11 @@ func translateColumns(cols []format.Column, reg world.BlockRegistry, off cube.Po
 			})
 		}
 		if len(c.UserData) > 0 {
-			// Chunk metadata follows the chunk containing the translated
-			// minimum corner (unique per source chunk).
+			// Chunk metadata and the column tick follow the chunk containing the
+			// translated minimum corner, which is unique per source chunk.
 			t := target(int32((int(c.X)*16+off.X())>>4), int32((int(c.Z)*16+off.Z())>>4), r)
 			t.UserData = cloneBytes(c.UserData)
 		}
-		// Column tick follows the same rule.
 		if c.Col.Tick != 0 {
 			t := target(int32((int(c.X)*16+off.X())>>4), int32((int(c.Z)*16+off.Z())>>4), r)
 			t.Col.Tick = c.Col.Tick

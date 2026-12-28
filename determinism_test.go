@@ -11,9 +11,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// Tests for the format's determinism guarantee: identical world content must
-// produce identical bytes, whatever order the caller supplies collections in.
-
+// TestDeterministicCollectionOrder: identical world content gives identical
+// bytes, whatever order the caller supplies collections in (§4.8).
 func TestDeterministicCollectionOrder(t *testing.T) {
 	reg := testRegistry(t)
 	mk := func(reverse bool) []byte {
@@ -58,6 +57,3 @@ func TestDeterministicCollectionOrder(t *testing.T) {
 		t.Fatalf("collection order changed the output: %d vs %d bytes", len(a), len(b))
 	}
 }
-
-// TestBuilderEntityIDsUnique: an automatic ID must never repeat one the
-// caller supplied explicitly.

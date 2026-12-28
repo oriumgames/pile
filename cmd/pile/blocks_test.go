@@ -12,9 +12,8 @@ import (
 )
 
 // TestScanPalettesReadsARealWorld drives the palette walker against bytes
-// dragonfly wrote, rather than against a fixture built by the same
-// understanding of the layout that the walker has. A hand-built sub-chunk would
-// pass a walker that had the format wrong in the same way.
+// dragonfly wrote. A hand-built fixture could share the walker's own misreading
+// of the layout.
 func TestScanPalettesReadsARealWorld(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -47,9 +46,8 @@ func TestScanPalettesReadsARealWorld(t *testing.T) {
 			t.Errorf("%s is in the world and not in the scan; got %d identifiers", want, len(states))
 		}
 	}
-	// Every identifier found must be vanilla: nothing here registered anything
-	// else, so a non-minecraft: name would mean the walker is reading garbage
-	// and calling it a block.
+	// Nothing here registers a custom block, so any other name means a
+	// misparse.
 	for name := range states {
 		if !strings.HasPrefix(name, "minecraft:") {
 			t.Errorf("scan reported %q, which nothing in this world uses", name)
@@ -57,12 +55,9 @@ func TestScanPalettesReadsARealWorld(t *testing.T) {
 	}
 }
 
-// TestScanPalettesNeedsNoRegistry is the property the command exists for: it
-// reads worlds whose blocks the running binary cannot resolve, which is exactly
-// when you need to know what they are.
-//
-// It is asserted structurally rather than by fixture, because building a world
-// with unregisterable blocks would mean registering them.
+// TestScanPalettesNeedsNoRegistry: scanning takes no registry, and a world with
+// no palettes is an error. The first is shown by the signature alone, because a
+// fixture with unregistered blocks would have to register them.
 func TestScanPalettesNeedsNoRegistry(t *testing.T) {
 	dir := t.TempDir()
 	db, err := mcdb.Open(dir)
@@ -72,9 +67,7 @@ func TestScanPalettesNeedsNoRegistry(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// An empty world has no palettes at all, and that is an error rather than
-	// an empty answer: silence would look the same as a world of nothing but
-	// vanilla blocks.
+	// An empty answer would look the same as a world of only vanilla blocks.
 	if _, err := scanPalettes(dir); err == nil {
 		t.Error("scanning a world with no chunks returned no error")
 	}

@@ -53,11 +53,8 @@ func TestUnresolvedStates(t *testing.T) {
 	}
 }
 
-// TestBlockStatesNeedsNoRegistry: the palette is names and properties, so
-// listing it must not depend on resolving any of them. That is the whole point
-// of the function -- a world whose blocks come from a behaviour pack cannot be
-// read by a program that does not implement the pack, and its palette is
-// exactly what tells you what to implement.
+// TestBlockStatesNeedsNoRegistry: listing the palette must not depend on resolving
+// it, since it tells a caller which blocks to implement.
 func TestBlockStatesNeedsNoRegistry(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)

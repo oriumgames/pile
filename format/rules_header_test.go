@@ -23,15 +23,13 @@ func TestRejectsReservedFlags(t *testing.T) {
 	file := buf.Bytes()
 	setFlags := func(b []byte, flags uint32) {
 		binary.LittleEndian.PutUint32(b[8:12], flags)
-		// Rehash, or the checksum rejects the file and the flag rule is never
-		// reached: the test would pass with the rule deleted.
+		// Rehash, or the checksum rejects the file before the flag rule is reached.
 		rehashSolid(b)
 	}
 	base := binary.LittleEndian.Uint32(file[8:12])
 
-	// Bit 2 is reserved, bits 5-7 are reserved (they carried the dimension
-	// field until it was removed), bits 8-15 are reserved, and the high half is
-	// the default-biome reference, meaningless without its flag.
+	// Bit 2, bits 5-7 and bits 8-15 are reserved. The high half is the default-biome
+	// reference, meaningless without its flag.
 	for _, bit := range []uint32{1 << 2, 1 << 5, 1 << 6, 1 << 7, 1 << 8, 1 << 15, 1 << 16} {
 		bad := bytes.Clone(file)
 		setFlags(bad, base|bit)
@@ -48,18 +46,9 @@ func TestRejectsReservedFlags(t *testing.T) {
 	}
 }
 
-// Consolidation pass rules.
-
-// TestRejectsRetiredDimensionBits: bits 5-7 of the header flags held a
-// dimension field until it was removed before the freeze. They are reserved
-// now, and every one of the seven non-zero values must be refused by both
-// readers rather than ignored, or the bits are spent: an old reader that
-// ignores a bit cannot tell that a future file using it needs something the
-// reader lacks.
-//
-// Both readers, because a structure and a world reach the flag check by
-// different paths, and this rule was previously enforced for structures by a
-// test of its own that a world-only fixture would not have covered.
+// TestRejectsRetiredDimensionBits: header flag bits 5-7 are reserved, and both readers
+// must refuse all seven non-zero values. An ignored bit cannot be assigned later.
+// Worlds and structures reach the flag check by different paths.
 func TestRejectsRetiredDimensionBits(t *testing.T) {
 	reg := testRegistry(t)
 
@@ -96,8 +85,7 @@ func TestRejectsRetiredDimensionBits(t *testing.T) {
 		} {
 			bad := bytes.Clone(c.file)
 			binary.LittleEndian.PutUint32(bad[8:12], binary.LittleEndian.Uint32(bad[8:12])|v<<5)
-			// Rehash, or the checkpoint hash refuses the file first and the
-			// flag rule is never reached.
+			// Rehash, or the checkpoint hash refuses the file first.
 			rehashSolid(bad)
 			if err := c.read(bad, reg); err == nil {
 				t.Errorf("%s: retired dimension bits %03b were accepted", c.name, v)
@@ -106,8 +94,7 @@ func TestRejectsRetiredDimensionBits(t *testing.T) {
 	}
 }
 
-// TestRejectsUndefinedKind: kind names a layout, and only two exist. A reader
-// that passes an unknown one through reports a file type nothing defines.
+// TestRejectsUndefinedKind: only two kinds exist, and an unknown one must be refused.
 func TestRejectsUndefinedKind(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
@@ -121,9 +108,8 @@ func TestRejectsUndefinedKind(t *testing.T) {
 	}
 }
 
-// TestRejectsIndexedStructureKind: a structure is always solid, so the
-// kind/mode pair naming an indexed structure has no layout and must be refused
-// rather than half-interpreted.
+// TestRejectsIndexedStructureKind: a structure is always solid, so an indexed structure
+// has no layout and must be refused.
 func TestRejectsIndexedStructureKind(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := NewStructureData([3]int32{16, 16, 16})
@@ -145,11 +131,8 @@ func TestRejectsIndexedStructureKind(t *testing.T) {
 	}
 }
 
-// TestVersionZeroRoundTrips: a decoder gives a preserved state an explicit
-// version, so a later save at a different runtime version still says what the
-// state was expressed at. When that version is the writer's own, it means the
-// same thing as zero and must not become an override, or a round trip that
-// changed nothing grows the file.
+// TestVersionZeroRoundTrips: a preserved state at the writer's own block version means
+// the same as version zero and must not become an override.
 func TestVersionZeroRoundTrips(t *testing.T) {
 	reg := testRegistry(t)
 	ch := chunk.New(reg, cube.Range{-64, 319})
@@ -170,15 +153,12 @@ func TestVersionZeroRoundTrips(t *testing.T) {
 	}
 }
 
-// TestRejectsZeroBlockVersion: §2.1 requires blockVersion to be non-zero,
-// because zero is already spoken for -- it is what a palette entry's version
-// override uses to mean "the palette's own version". The field has two
-// readers, the physical header and the directory prologue that is authoritative
-// over it, and a fixture for one says nothing about the other.
+// TestRejectsZeroBlockVersion: §2.1 requires a non-zero blockVersion, since zero means
+// "the palette's own version" in an override. Both the header and the authoritative
+// directory prologue carry the field.
 func TestRejectsZeroBlockVersion(t *testing.T) {
 	reg := testRegistry(t)
-	// A world with no chunks at all, so nothing but the header field decides
-	// whether the file is accepted.
+	// No chunks, so only the header field decides acceptance.
 	empty := func() []byte {
 		w := &writer{}
 		for range 2 {
@@ -217,8 +197,7 @@ func TestRejectsZeroBlockVersion(t *testing.T) {
 		t.Error("a solid file declaring block version zero was accepted")
 	}
 
-	// The indexed half. The prologue is the authority over the semantic header
-	// fields, so a reader that trusts it has to hold it to the same rule.
+	// The indexed half: the prologue is the authority, so it is held to the same rule.
 	opened, recovered := indexedWithPatchedPrologue(t, reg, func(dir []byte) {
 		binary.LittleEndian.PutUint32(dir[6:10], 0)
 	})
@@ -227,10 +206,8 @@ func TestRejectsZeroBlockVersion(t *testing.T) {
 	}
 }
 
-// TestHashSeedIsZero: xxHash64 takes a seed, and nothing else in the format
-// implies which one. An implementation that guesses differently produces files
-// this reader rejects and rejects files it produces, so the value is pinned to
-// published seed-0 vectors rather than to whatever the library defaults to.
+// TestHashSeedIsZero: the xxHash64 seed is part of the format, so it is pinned to
+// published seed-0 vectors rather than the library's default.
 func TestHashSeedIsZero(t *testing.T) {
 	for _, c := range []struct {
 		in   string
@@ -248,17 +225,15 @@ func TestHashSeedIsZero(t *testing.T) {
 	}
 }
 
-// TestHashSeedIsUsedInProduction: the seed matters because every reader
-// verifies a checkpoint hash with it. Testing the dependency's default proves
-// nothing about the path that authenticates a file.
+// TestHashSeedIsUsedInProduction: checks the seed on the path that authenticates a
+// file, which testing the dependency does not.
 func TestHashSeedIsUsedInProduction(t *testing.T) {
 	reg := testRegistry(t)
 	file := encode(t, testWorld(t, reg), reg, CompressionNone)
 	if _, err := ReadWorld(file, reg); err != nil {
 		t.Fatalf("a clean file was rejected: %v", err)
 	}
-	// Recompute the footer hash with a non-zero seed. If production hashed
-	// with anything but zero, this is the file it would accept.
+	// Rehash the footer with a non-zero seed; this must be refused.
 	header := file[:headerSize]
 	payload := file[headerSize : len(file)-footerSize]
 	footer := file[len(file)-footerSize:]
@@ -273,9 +248,8 @@ func TestHashSeedIsUsedInProduction(t *testing.T) {
 	}
 }
 
-// TestRejectsOversizedZstdWindow: the decoded-size ceilings bound the output,
-// not the memory needed to produce it, so a small frame can still demand an
-// arbitrary window unless the window itself is bounded.
+// TestRejectsOversizedZstdWindow: the decoded-size ceilings do not bound decoder
+// memory, so the window is bounded too.
 func TestRejectsOversizedZstdWindow(t *testing.T) {
 	// A frame encoded with a window larger than the ceiling.
 	enc, err := zstd.NewWriter(nil, zstd.WithWindowSize(32<<20))
@@ -302,11 +276,8 @@ func TestRejectsOversizedZstdWindow(t *testing.T) {
 		t.Fatalf("a frame within the window ceiling was refused: %v", err)
 	}
 
-	// The other half of the rule, and the one nothing reached: the window
-	// bounds the memory a decode needs, the decoded-size ceiling bounds what
-	// comes out. A frame can sit far inside the window and still decompress
-	// past the ceiling, which is the shape a small file uses to demand a large
-	// buffer. Zeroes, so the frame that carries this is a few hundred bytes.
+	// The other half: a frame well inside the window can still decompress past the
+	// decoded-size ceiling. Zeroes keep the frame at a few hundred bytes.
 	zeros := make([]byte, maxDecodedFrame+1)
 	frame = small.EncodeAll(zeros, nil)
 	if len(frame) > 1<<16 {
@@ -320,14 +291,8 @@ func TestRejectsOversizedZstdWindow(t *testing.T) {
 	}
 }
 
-// TestRejectsTrailingBytesAfterBody: §4 says nothing may follow the last
-// record. A body's length is not a field anywhere -- it is whatever the header
-// and the footer leave between them -- so a padded body decodes to exactly the
-// world an unpadded one does while being different bytes under a different
-// checkpoint hash. That is a second encoding of one world, which is the thing
-// the format does not have. The world reader and the structure reader each
-// carry their own copy of the check and share nothing, so each needs a fixture:
-// deleting one leaves the other's test green.
+// TestRejectsTrailingBytesAfterBody: §4 allows nothing after the last record, else one
+// world has two encodings. World and structure readers check this separately.
 func TestRejectsTrailingBytesAfterBody(t *testing.T) {
 	reg := testRegistry(t)
 
@@ -379,8 +344,7 @@ func TestRejectsTrailingBytesAfterBody(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			// Without this the padded body below could be refused for
-			// anything at all and the case would still pass.
+			// The unpadded body must pass, or the padded one could fail for any reason.
 			if err := c.read(c.body); err != nil {
 				t.Fatalf("a clean body was rejected: %v", err)
 			}

@@ -181,9 +181,7 @@ func compareColumns(t *testing.T, want, got Column) {
 			}
 		}
 	}
-	// nil and empty are the same absence on the wire, so only content is
-	// compared: the decoder allocates some collections eagerly and some
-	// lazily, which is not a format property.
+	// nil and empty are the same absence on the wire.
 	if !bothEmpty(want.Col.BlockEntities, got.Col.BlockEntities) &&
 		!reflect.DeepEqual(want.Col.BlockEntities, got.Col.BlockEntities) {
 		t.Fatalf("column (%d,%d): block entities:\ngot  %#v\nwant %#v",

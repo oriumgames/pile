@@ -18,25 +18,16 @@ import (
 	"github.com/oriumgames/pile"
 )
 
-// editData is everything pile edit puts in front of the editor: a world's
-// metadata, and nothing that would make the file enormous.
-//
-// Chunks are deliberately absent. This is for changing a spawn point or a
-// world's own user data -- the things that are a nuisance to do any other way.
-// Editing blocks as JSON would be a worse tool than the game.
-// Every field is always present, including the empty ones. An editor is the
-// only place a reader finds out what this command can change, and a key that
-// vanishes when it holds nothing teaches that the command cannot change it
-// rather than that this world has none. `null` says the second, which is the
-// true one.
-//
-// UserDataBase64 is the exception: it appears only when the blob is not JSON,
-// because two keys for one value would invite setting both.
+// editData is what pile edit puts in front of the editor: a world's metadata,
+// without chunks. Every field is always present, so the reader can see what can
+// be changed; null means the world has none. UserDataBase64 is the exception:
+// it appears only when the blob is not JSON, because two keys for one value
+// would invite setting both.
 type editData struct {
 	Settings exportSettings `json:"settings"`
 
 	// UserData is the world's metadata blob: inline when it is valid JSON,
-	// base64 otherwise, so an editor shows something readable when it can.
+	// base64 otherwise.
 	UserData       json.RawMessage `json:"userData"`
 	UserDataBase64 string          `json:"userDataBase64,omitempty"`
 }
@@ -54,9 +45,9 @@ func cmdEdit(args []string) error {
 		return errors.New("usage: pile edit [--print] [--apply file.json] [--no-backup] [--max-decoded n] <world>")
 	}
 	dir := fs.Arg(0)
-	// pile.Open on a directory holding no world does not fail -- it is also how
-	// a world is created -- so without this, editing a mistyped path printed a
-	// default world and, with --apply, wrote one there.
+	// pile.Open also creates worlds, so it does not fail on a directory holding
+	// none. Without this check a mistyped path would show, and --apply would
+	// write, a default world.
 	if !pile.IsPile(dir) {
 		return fmt.Errorf("%s holds no pile world (no .pile files)", dir)
 	}
@@ -95,8 +86,7 @@ func cmdEdit(args []string) error {
 	dec := json.NewDecoder(bytes.NewReader(edited))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&after); err != nil {
-		// Keep the edit rather than discarding it: the whole cost of a typo
-		// should be fixing the typo.
+		// Keep the edit, so that a typo costs only fixing the typo.
 		kept := filepath.Join(os.TempDir(), "pile-edit-failed.json")
 		if werr := os.WriteFile(kept, edited, 0o600); werr == nil {
 			return fmt.Errorf("%w\nyour edit was kept at %s; fix it and re-run with --apply %s", err, kept, kept)
@@ -118,23 +108,17 @@ func readEditData(p *pile.Provider) editData {
 		}
 	}
 	if len(d.UserData) == 0 {
-		// Explicit null rather than an omitted key, and rather than {}: an
-		// empty object is a blob whose content is an empty object, which is not
-		// the same as having none, and applying it would store two bytes where
-		// there were none.
+		// Explicit null rather than {}: an empty object is a stored two-byte
+		// blob, not the absence of one.
 		d.UserData = json.RawMessage("null")
 	}
 	return d
 }
 
-// applyEditData writes the edited metadata back. Chunks are never read or
-// rewritten by this: the provider is opened, the metadata replaced, and saved.
+// applyEditData writes the edited metadata back. It does not modify chunks.
 func applyEditData(dir string, d, before editData, noBackup bool, limit decodeLimit) error {
-	// Everything that can be rejected is resolved before the world is opened.
-	// Rejecting afterwards would not undo the fields already applied, and
-	// Close is a save: a malformed userDataBase64 used to write the settings
-	// change and then report failure, which is the one outcome this command
-	// promises cannot happen.
+	// Resolve everything that can be rejected before opening the world: Close
+	// saves, so a later rejection would still write the fields already applied.
 	userData, err := editUserData(d, before)
 	if err != nil {
 		return err
@@ -145,8 +129,8 @@ func applyEditData(dir string, d, before editData, noBackup bool, limit decodeLi
 		return err
 	}
 	if !noBackup {
-		// Metadata is small and easy to get wrong, and an edit that turns out
-		// to be the wrong one has nothing to return to otherwise.
+		// The snapshot is the only way back from an edit that turns out to be
+		// wrong.
 		if err := p.Snapshot("pre-edit"); err != nil {
 			_ = p.Close()
 			return fmt.Errorf("taking the pre-edit snapshot: %w", err)
@@ -158,7 +142,7 @@ func applyEditData(dir string, d, before editData, noBackup bool, limit decodeLi
 	p.SaveSettings(s)
 	p.SetUserData(userData)
 
-	// Close is where the write happens, and where the §7.1 settings schema is
+	// Close is where the write happens and where the settings schema (§7.1) is
 	// checked. A refusal here means nothing was written.
 	if err := p.Close(); err != nil {
 		return fmt.Errorf("the edit was refused and the world is unchanged: %w", err)
@@ -167,13 +151,9 @@ func applyEditData(dir string, d, before editData, noBackup bool, limit decodeLi
 	return nil
 }
 
-// editUserData resolves the edited form's user data to the bytes to store.
-//
-// The base64 field is consulted first, and that ordering is load-bearing. A
-// blob that is not JSON is shown as `"userData": null` plus a base64 string --
-// null is what the empty field renders as, not a statement that the world has
-// no user data -- so testing the JSON field first read the null, stored
-// nothing, and destroyed the blob of every world whose user data was not JSON.
+// editUserData resolves the edited form's user data to the bytes to store. The
+// base64 field must be consulted first: a non-JSON blob is shown as "userData":
+// null plus a base64 string, so testing the JSON field first would erase it.
 func editUserData(d, before editData) ([]byte, error) {
 	if d.UserDataBase64 != "" {
 		b, err := base64.StdEncoding.DecodeString(d.UserDataBase64)
@@ -185,19 +165,15 @@ func editUserData(d, before editData) ([]byte, error) {
 	if isJSONNull(d.UserData) || len(d.UserData) == 0 {
 		return nil, nil
 	}
-	// Write the bytes that were there if the edit did not change them.
-	// MarshalIndent reformats an embedded RawMessage, so a user data blob
-	// makes a round trip through this command as re-indented JSON -- which
-	// would rewrite an application's own bytes, and move the world's
-	// ContentHash, because somebody changed the spawn.
+	// Keep the original bytes if the content did not change: MarshalIndent
+	// reflows the blob, and new bytes would change the world's ContentHash.
 	if sameJSON(before.UserData, d.UserData) {
 		return before.UserData, nil
 	}
 	return d.UserData, nil
 }
 
-// editInEditor writes the JSON to a temporary file, opens it in the user's
-// editor, and returns what came back.
+// editInEditor opens the JSON in the user's editor and returns what came back.
 func editInEditor(content []byte) ([]byte, error) {
 	f, err := os.CreateTemp("", "pile-edit-*.json")
 	if err != nil {
@@ -215,8 +191,8 @@ func editInEditor(content []byte) ([]byte, error) {
 
 	name, args := editorCommand()
 	cmd := exec.Command(name, append(args, path)...)
-	// The editor owns the terminal for as long as it runs, which is what makes
-	// this usable with vi rather than only with editors that open a window.
+	// The editor owns the terminal while it runs, so terminal editors such as
+	// vi work.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("%s: %w (nothing was written)", name, err)
@@ -224,9 +200,9 @@ func editInEditor(content []byte) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// editorCommand picks the editor: VISUAL, then EDITOR, then something that
-// exists. A value may carry arguments, as "code --wait" does, and an editor
-// that returns before the file is saved would silently discard the edit.
+// editorCommand picks the editor: VISUAL, then EDITOR, then one that exists.
+// The value may carry arguments, as "code --wait" does; an editor that returns
+// before the file is saved silently discards the edit.
 func editorCommand() (string, []string) {
 	for _, env := range []string{"VISUAL", "EDITOR"} {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
@@ -245,9 +221,7 @@ func editorCommand() (string, []string) {
 	return "vi", nil
 }
 
-// exportSettingsOf and applyExportSettings convert between world.Settings and
-// the JSON form. They are here rather than in export.go because edit needs both
-// directions and export only ever needed one.
+// exportSettingsOf converts world.Settings to the JSON form.
 func exportSettingsOf(s *world.Settings) exportSettings {
 	gm, _ := world.GameModeID(s.DefaultGameMode)
 	diff, _ := world.DifficultyID(s.Difficulty)
@@ -269,9 +243,8 @@ func exportSettingsOf(s *world.Settings) exportSettings {
 	}
 }
 
-// applyExportSettings is the other direction. A game mode or difficulty the
-// runtime does not know is left alone rather than reset: an unrecognised number
-// in the file should not silently move a world to survival.
+// applyExportSettings applies the JSON form to s. A game mode or difficulty the
+// runtime does not know is left unchanged rather than reset.
 func applyExportSettings(s *world.Settings, es exportSettings) {
 	s.Name = es.Name
 	s.Spawn = cube.Pos{es.Spawn[0], es.Spawn[1], es.Spawn[2]}
@@ -293,8 +266,8 @@ func applyExportSettings(s *world.Settings, es exportSettings) {
 	s.TickRange = es.TickRange
 }
 
-// sameJSON reports whether two JSON documents carry the same content, ignoring
-// the whitespace an editor or a marshaller may have moved around.
+// sameJSON reports whether two JSON documents have the same content, ignoring
+// whitespace.
 func sameJSON(a, b []byte) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return len(a) == len(b)
@@ -306,8 +279,8 @@ func sameJSON(a, b []byte) bool {
 	return bytes.Equal(ca.Bytes(), cb.Bytes())
 }
 
-// isJSONNull reports whether a raw message is the literal null, which is how
-// the editable form says "this world has no user data".
+// isJSONNull reports whether a raw message is the literal null, meaning no user
+// data.
 func isJSONNull(b []byte) bool {
 	return string(bytes.TrimSpace(b)) == "null"
 }

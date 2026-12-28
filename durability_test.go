@@ -12,9 +12,8 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Tests for durability and failure handling: saves, snapshots and closes must
-// either complete or leave a recoverable, self-consistent world behind.
-
+// TestRollbackAtomicity: a rollback restores every dimension of the snapshot
+// and leaves no staging files.
 func TestRollbackAtomicity(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -54,10 +53,8 @@ func TestRollbackAtomicity(t *testing.T) {
 	}
 }
 
-// TestUnknownSurvivesPasteAndImport: pasting a structure that carries
-// preserved unknown states into a world must keep them, so the full
-// export/import round trip is lossless.
-
+// TestCloseIsRetryable: a Close that fails leaves the provider usable, and a
+// second Close saves the world.
 func TestCloseIsRetryable(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -68,8 +65,7 @@ func TestCloseIsRetryable(t *testing.T) {
 	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
 		t.Fatal(err)
 	}
-	// Force the save to fail: the destination path is occupied by a
-	// directory, so the temp-file rename cannot succeed.
+	// A directory at the destination makes the temp-file rename fail.
 	if err := os.MkdirAll(filepath.Join(dir, "overworld.pile"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +89,8 @@ func TestCloseIsRetryable(t *testing.T) {
 	}
 }
 
+// TestSaveAsFailsOnUnreadableRecord: SaveAs reports a corrupt record instead of
+// writing a world without it.
 func TestSaveAsFailsOnUnreadableRecord(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -137,17 +135,16 @@ func TestSaveAsFailsOnUnreadableRecord(t *testing.T) {
 	defer q.Close()
 	out := t.TempDir()
 	if err := q.SaveAs(out); err == nil {
-		// If the flipped byte happened to land outside a record, the world is
-		// still intact; only fail when a column really is unreadable.
+		// The flipped byte may have landed outside this record, leaving the
+		// column intact.
 		if _, rerr := q.LoadColumn(world.ChunkPos{0, 0}, world.Overworld); rerr != nil {
 			t.Fatal("SaveAs succeeded despite an unreadable record")
 		}
 	}
 }
 
-// TestPasteAllAirSkipsColumnCreation: an all-air SkipAir paste must not
-// create chunks (which would suppress terrain generation).
-
+// TestSaveAsMetadataOnly: a world with metadata but no chunks is written and
+// can be reopened.
 func TestSaveAsMetadataOnly(t *testing.T) {
 	p := NewMemory()
 	p.SaveSettings(&world.Settings{Name: "meta-only", TickRange: 6})
@@ -167,8 +164,8 @@ func TestSaveAsMetadataOnly(t *testing.T) {
 	}
 }
 
-// TestDamagedAppendWorldIsNotErased: one flipped byte used to open as an older,
-// usually empty world, and Close then compacted the intact columns away.
+// TestDamagedAppendWorldIsNotErased: a flipped byte must not let the world open
+// as an older one whose Close compacts the intact columns away.
 func TestDamagedAppendWorldIsNotErased(t *testing.T) {
 	dir, path := damagedWorld(t, 25)
 	before, err := os.ReadFile(path)
@@ -196,7 +193,7 @@ func TestDamagedAppendWorldIsNotErased(t *testing.T) {
 }
 
 // TestTornAppendWorldStillOpens: a crash that leaves half a checkpoint at the
-// end of the file is what recovery is for and needs no option.
+// end of the file is recovered without an option.
 func TestTornAppendWorldStillOpens(t *testing.T) {
 	dir := t.TempDir()
 	p := mustOpen(t, dir, AppendMode())
@@ -219,5 +216,3 @@ func TestTornAppendWorldStillOpens(t *testing.T) {
 		t.Fatalf("got %d columns, want 1", got)
 	}
 }
-
-// TestStructureRejectsOutOfBoundsBlockEntity covers both writer and reader.

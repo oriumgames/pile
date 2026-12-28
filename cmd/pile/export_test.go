@@ -12,8 +12,8 @@ import (
 	"github.com/oriumgames/pile"
 )
 
-// jsonEqual compares two JSON documents semantically: exporting reformats
-// inline user data (MarshalIndent), so byte equality is not expected.
+// jsonEqual compares two JSON documents by content, because exporting reformats
+// inline user data.
 func jsonEqual(t *testing.T, a, b []byte) bool {
 	t.Helper()
 	var av, bv any
@@ -46,7 +46,6 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Export.
 	outDir := t.TempDir()
 	if err := cmdExport([]string{srcDir, outDir}); err != nil {
 		t.Fatal(err)
@@ -70,7 +69,6 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("origin = %v, want chunk-aligned -32", data.Origin)
 	}
 
-	// Import into a fresh world.
 	dstDir := filepath.Join(t.TempDir(), "world")
 	if err := cmdImport([]string{outDir, dstDir}); err != nil {
 		t.Fatal(err)

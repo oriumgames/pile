@@ -47,8 +47,7 @@ func baselineHas(recorded, name string) bool {
 }
 
 // TestBenchmarkBaselinesRecorded requires every benchmark in this package to
-// appear in the checked-in baseline, so a benchmark added or renamed without
-// re-recording is a failure rather than a hole in the record.
+// appear in the checked-in baseline.
 func TestBenchmarkBaselinesRecorded(t *testing.T) {
 	b, err := os.ReadFile(baselineFile)
 	if err != nil {

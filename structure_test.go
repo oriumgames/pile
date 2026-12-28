@@ -251,6 +251,8 @@ func TestBuilderFill(t *testing.T) {
 	}
 }
 
+// TestPasteAllAirSkipsColumnCreation: an all-air SkipAir paste creates no
+// chunks, because they would suppress terrain generation.
 func TestPasteAllAirSkipsColumnCreation(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := format.NewStructureData([3]int32{4, 4, 4})
@@ -269,9 +271,8 @@ func TestPasteAllAirSkipsColumnCreation(t *testing.T) {
 	}
 }
 
-// TestPasteClipsEntitiesToRange: entities outside the dimension range must be
-// dropped like out-of-range blocks.
-
+// TestPasteClipsEntitiesToRange: a paste drops entities outside the dimension
+// range, as it does blocks.
 func TestPasteClipsEntitiesToRange(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := format.NewStructureData([3]int32{1, 1, 1})
@@ -297,8 +298,9 @@ func TestPasteClipsEntitiesToRange(t *testing.T) {
 	}
 }
 
-// TestStructureWriterRejectsOversized mirrors the world writer's limits.
-
+// TestPastePreservesUpperLayers: a paste keeps layers beyond 1. The structure
+// carries a full stack, because dragonfly drops air-only layers and shifts the
+// rest down.
 func TestPastePreservesUpperLayers(t *testing.T) {
 	reg := testRegistry(t)
 	stone := reg.BlockRuntimeID(block.Stone{})
@@ -330,6 +332,8 @@ func TestPastePreservesUpperLayers(t *testing.T) {
 	}
 }
 
+// TestExtractCarriesEntityID: an entity whose NBT has no UniqueID keeps its ID
+// through extraction.
 func TestExtractCarriesEntityID(t *testing.T) {
 	reg := testRegistry(t)
 	p := NewMemory()
@@ -355,13 +359,9 @@ func TestExtractCarriesEntityID(t *testing.T) {
 	}
 }
 
-// TestSaveAsMetadataOnly: a world with metadata but no chunks must still be
-// written and reopenable.
-
-// TestExtractKeepsUnknownBlocksWithAirPlaceholder: extraction reads a position,
-// finds air, and would move on. When the registry resolves neither the state
-// nor minecraft:info_update, the sidecar is the only record that the position
-// holds a preserved state.
+// TestExtractKeepsUnknownBlocksWithAirPlaceholder: if the placeholder is air,
+// extraction must consult the sidecar before skipping air, because it is the
+// only record of the preserved state.
 func TestExtractKeepsUnknownBlocksWithAirPlaceholder(t *testing.T) {
 	base := testRegistry(t)
 	reg := airPlaceholderRegistry{base}
@@ -409,10 +409,8 @@ func TestExtractKeepsUnknownBlocksWithAirPlaceholder(t *testing.T) {
 	}
 }
 
-// TestPasteKeepsUnknownStatesAboveAllocatedLayers: extraction and paste are a
-// pair, and each has to reach every layer the sidecar names. A structure whose
-// preserved state lives in a layer no cell allocated would otherwise be pasted
-// without it, which is the extraction defect running the other way.
+// TestPasteKeepsUnknownStatesAboveAllocatedLayers: a paste must reach every
+// layer the structure's sidecar names, even one no cell allocated.
 func TestPasteKeepsUnknownStatesAboveAllocatedLayers(t *testing.T) {
 	base := testRegistry(t)
 	reg := airPlaceholderRegistry{base}

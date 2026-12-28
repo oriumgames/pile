@@ -9,13 +9,12 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// settingsToNBT encodes the complete world.Settings as a deterministic NBT
-// blob for the file's meta block. Keys the running build does not know are
-// carried over from extra, so an older server does not erase settings a newer
-// one wrote.
+// settingsToNBT encodes world.Settings as a deterministic NBT blob (§7.1). Keys
+// in extra that this build does not know are carried over, so it does not erase
+// settings a newer one wrote. It takes the settings' own mutex, so callers must
+// not hold p.mu; see lockWithSettings.
 func settingsToNBT(s *world.Settings, extra map[string]any) ([]byte, error) {
-	// world.Settings embeds a mutex and is mutated by dragonfly's tick loop;
-	// snapshot under the lock.
+	// dragonfly's tick loop mutates the settings.
 	s.Lock()
 	defer s.Unlock()
 	gameMode, _ := world.GameModeID(s.DefaultGameMode)
@@ -51,10 +50,9 @@ func settingsToNBT(s *world.Settings, extra map[string]any) ([]byte, error) {
 	return format.MarshalNBT(m)
 }
 
-// settingsFromNBT decodes a settings blob. Missing fields keep their default
-// values; a nil/empty blob returns defaults.
-// settingsFromNBT decodes a settings blob, also returning the keys this build
-// does not recognise so a later save can preserve them.
+// settingsFromNBT decodes a settings blob. Missing fields keep their defaults.
+// It also returns the keys this build does not know, so a later save can
+// preserve them.
 func settingsFromNBT(b []byte) (*world.Settings, map[string]any, error) {
 	s := defaultSettings()
 	if len(b) == 0 {

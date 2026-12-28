@@ -9,15 +9,8 @@ import (
 	"github.com/oriumgames/pile"
 )
 
-// The snapshot commands exist because the tool already makes snapshots and had
-// no way to use them.
-//
-// move, prune and apply each back the world up to snapshots/pre-<command>
-// before touching it. Until now, recovering from a bad one meant writing a Go
-// program or moving directories by hand -- which is exactly the moment a user
-// is least able to afford either. A safety net the tool opens and cannot reach
-// is barely a safety net.
-
+// cmdSnapshot saves the world's current state as a named snapshot. move, prune,
+// replace, edit and apply also take snapshots, named pre-<command>.
 func cmdSnapshot(args []string) error {
 	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
@@ -51,8 +44,7 @@ func cmdSnapshots(args []string) error {
 		return errors.New("usage: pile snapshots <world>")
 	}
 	dir := fs.Arg(0)
-	// Read-only: listing must not create or save anything, least of all on a
-	// world the user is inspecting because something already went wrong.
+	// Read-only, so that listing cannot create or save anything.
 	p, err := pile.Open(dir, pile.ReadOnly())
 	if err != nil {
 		return err
@@ -86,15 +78,10 @@ func cmdRollback(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Back the current state up before replacing it. A rollback is the one
-	// destructive command whose whole purpose is undoing a mistake, and
-	// discovering it was the wrong snapshot leaves nothing to return to
-	// otherwise.
-	//
-	// The snapshot being restored is looked up before the backup is written,
-	// because writing it can replace one: a mistyped name must not cost the
-	// previous backup, and undoing a rollback with "pile rollback world
-	// pre-rollback" must not overwrite the very state it was asked for.
+	// Back up the current state, so that rolling back to the wrong snapshot can
+	// be undone. Look the requested name up first, because the backup replaces
+	// pre-rollback: a mistyped name must not cost the previous backup, and
+	// restoring pre-rollback itself must not overwrite the state asked for.
 	names, err := p.Snapshots()
 	if err != nil {
 		_ = p.Close()

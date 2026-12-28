@@ -22,14 +22,12 @@ const (
 )
 
 // blockPaletteBuilder accumulates the unique block states referenced by a file
-// and assigns them global palette indices. Entries are collected in
-// first-seen order, then finalized into the canonical order: descending
-// reference count, ties broken by the entry's encoded bytes and then by its
-// state version.
+// and assigns them global palette indices. Entries are collected in first-seen
+// order; finalize puts them in the canonical order of §3.1.
 type blockPaletteBuilder struct {
 	reg   world.BlockRegistry
 	idx   map[uint32]uint32 // runtime ID → build-order index
-	byKey map[string]uint32 // canonical state string → build-order index (unknown states)
+	byKey map[string]uint32 // preservedStateKey → build-order index
 	ent   []blockPaletteEntry
 	// err is the first runtime ID the registry did not know. add sits behind a
 	// callback signature that cannot return one, so it is reported by finalize.
@@ -49,9 +47,8 @@ func newBlockPaletteBuilder(reg world.BlockRegistry) *blockPaletteBuilder {
 	return &blockPaletteBuilder{reg: reg, idx: make(map[uint32]uint32), byKey: make(map[string]uint32)}
 }
 
-// add records one reference to the state with the given runtime ID and
-// returns its build-order index. The index is provisional: encode remaps it
-// through the table returned by finalize.
+// add records one reference to the state with the given runtime ID and returns
+// its provisional build-order index, which finalize's table remaps.
 func (b *blockPaletteBuilder) add(rid uint32) uint32 {
 	if i, ok := b.idx[rid]; ok {
 		b.ent[i].count++
@@ -59,22 +56,16 @@ func (b *blockPaletteBuilder) add(rid uint32) uint32 {
 	}
 	name, props, found := b.reg.RuntimeIDToState(rid)
 	if !found {
-		// A runtime ID outside the registry has no state to store. Storing air
-		// instead loses the block silently, and does worse than that: a section
-		// holding nothing else resolves to uniform air, which §4.3 says an
-		// absent section is, so the reader refuses the record. The same merge
-		// collapses two scheduled updates that differ only in an unknown block
-		// into one wire key, which the reader also refuses. Both were reachable
-		// from a chunk carrying a single bad runtime ID.
+		// An unknown runtime ID has no state to store. Writing air instead
+		// would lose the block silently and could produce a record the reader
+		// refuses, so finalize reports the error.
 		if b.err == nil {
 			b.err = fmt.Errorf("pile: block runtime ID %d is not in the registry", rid)
 		}
 		name, props = "minecraft:air", nil
 	}
-	// A registry may number one state twice. Merging the aliases here rather
-	// than in finalize keeps the reference count honest: the count is the
-	// number of local palettes the state appears in, and two aliases in one
-	// local palette are one appearance.
+	// A registry may number one state twice. Merge aliases here, not only in
+	// finalize, so callers can uncount two aliases in one local palette.
 	key := preservedStateKey(name, props, 0)
 	if i, ok := b.byKey[key]; ok {
 		b.idx[rid] = i
@@ -90,21 +81,16 @@ func (b *blockPaletteBuilder) add(rid uint32) uint32 {
 	return i
 }
 
-// preservedStateKey is the dedup key for a preserved unresolved state. Every
-// place that indexes such a state must build its key the same way, or one path
-// stores under a key another cannot find: the version is normalised here so a
-// state expressed at the writer's own version and one expressed at no version
-// in particular are the same entry, which is what they mean.
+// preservedStateKey is the dedup key of a block state at a version. Every index
+// of such states must build its key here, so that a state at the writer's own
+// version and one at version zero are the same entry.
 func preservedStateKey(name string, props map[string]any, version int32) string {
 	return stateIdentity(name, props) + "@" + strconv.Itoa(int(normaliseStateVersion(version)))
 }
 
-// normaliseStateVersion folds a state version that equals the palette's own
-// into the zero that means exactly that. A decoder hands preserved states an
-// explicit version (the file's, so a later save at a different runtime version
-// still says what the state was expressed at), and without this fold that
-// explicit value would come back as an override the writer did not need,
-// growing the file on a round trip that changed nothing.
+// normaliseStateVersion folds the palette's own version into zero, which means
+// the same. Decoded states carry an explicit version, and without the fold it
+// would come back as an override that §3.1 forbids.
 func normaliseStateVersion(v int32) int32 {
 	if v == writeBlockVersion {
 		return 0
@@ -112,19 +98,16 @@ func normaliseStateVersion(v int32) int32 {
 	return v
 }
 
-// uncount undoes one reference, for a caller that resolved the same state
-// twice within a single local palette: two aliases of one state are one
-// appearance, not two.
+// uncount undoes one reference, for a caller that resolved the same state twice
+// within one local palette. That is one appearance (§3.1).
 func (b *blockPaletteBuilder) uncount(i uint32) {
 	if b.ent[i].count > 1 {
 		b.ent[i].count--
 	}
 }
 
-// addState records one reference to an explicit block state that has no
-// runtime ID (an unknown state being preserved through a save). Unknown
-// states never collide with registry-resolvable ones, so keying by canonical
-// state string is safe.
+// addState records one reference to an explicit block state that has no runtime
+// ID, such as an unknown state being preserved through a save.
 func (b *blockPaletteBuilder) addState(bs BlockState) uint32 {
 	version := normaliseStateVersion(bs.Version)
 	key := preservedStateKey(bs.Name, bs.Properties, bs.Version)
@@ -140,23 +123,15 @@ func (b *blockPaletteBuilder) addState(bs BlockState) uint32 {
 	return i
 }
 
-// finalize sorts entries into canonical order and returns the encoded palette
-// along with a remap table from build-order indices to final indices.
-//
-// The sort key is the entry's own encoded bytes. That is exactly what the
-// file carries, so an implementation in any language reproduces the order
-// without first having to agree on a host-language string form. The readable
-// state key cannot serve: preserved states are keyed with their version and
-// registry states are not, so the two key spaces would be compared against
-// each other and the resulting order would follow neither rule.
+// finalize sorts entries into the order of §3.1 and returns the encoded palette
+// with a remap table from build-order to final indices. It returns an error if
+// a referenced state cannot be stored.
 func (b *blockPaletteBuilder) finalize() (encoded []byte, remap []uint32, err error) {
 	if b.err != nil {
 		return nil, nil, b.err
 	}
-	// Encode every entry once, up front. Entries that encode identically at
-	// the same version are the same state and are merged: leaving both in
-	// would put two indistinguishable entries in the palette whose relative
-	// order nothing could decide.
+	// Entries that encode identically at the same version are the same state.
+	// Merge them, or nothing could decide their relative order.
 	type unique struct {
 		key     []byte
 		version int32
@@ -231,9 +206,8 @@ func (b *blockPaletteBuilder) finalize() (encoded []byte, remap []uint32, err er
 			overrides = append(overrides, override{index: uint64(f), version: e.version})
 		}
 	}
-	// Sparse version overrides: entries whose states are expressed at a
-	// different block version than the palette's own. Empty (one byte) for
-	// every file that holds no preserved unknown states.
+	// Sparse version overrides (§3.1), empty for files with no preserved
+	// states.
 	slices.SortFunc(overrides, func(x, y override) int { return cmp.Compare(x.index, y.index) })
 	w.uvarint(uint64(len(overrides)))
 	var prev uint64
@@ -245,11 +219,8 @@ func (b *blockPaletteBuilder) finalize() (encoded []byte, remap []uint32, err er
 	return w.bytes(), remap, nil
 }
 
-// stateIdentity builds a collision-free identity for a block state: every
-// field is length-prefixed, so no combination of names, keys and values can
-// produce the same bytes as a different state. stateKey (below) is a
-// human-readable form used for build-time dedup and for reporting, never for
-// ordering: the canonical order is defined on the encoded palette entry.
+// stateIdentity builds a collision-free identity for a block state: every field
+// is length-prefixed, so different states never produce the same string.
 func stateIdentity(name string, props map[string]any) string {
 	keys := make([]string, 0, len(props))
 	for k := range props {
@@ -292,8 +263,8 @@ func stateIdentity(name string, props map[string]any) string {
 	return sb.String()
 }
 
-// stateKey builds the readable string form of a block state, used only for
-// deterministic ordering: name[key=value,...] with keys sorted.
+// stateKey builds the readable form of a block state, name[key=value,...] with
+// keys sorted. It is not collision-free and never decides the palette order.
 func stateKey(name string, props map[string]any) string {
 	if len(props) == 0 {
 		return name
@@ -374,10 +345,8 @@ func encodeProps(w *writer, props map[string]any) {
 			w.u8(propByte)
 			w.u8(v)
 		case bool:
-			// Bedrock stores boolean properties as bytes; a custom registry
-			// may present them as Go bools. Without this they would both
-			// serialise to the same placeholder string and collapse into one
-			// state.
+			// A custom registry may present Bedrock's byte booleans as Go bools
+			// (§3.1).
 			w.u8(propByte)
 			if v {
 				w.u8(1)
@@ -391,8 +360,8 @@ func encodeProps(w *writer, props map[string]any) {
 			w.u8(propString)
 			w.str(v)
 		default:
-			// Non-Bedrock property type; store its string form. Should not
-			// occur with dragonfly registries.
+			// Not a Bedrock property type; checkState refuses it before any
+			// caller encodes.
 			w.u8(propString)
 			w.str(stateKey("", map[string]any{k: v}))
 		}
@@ -400,16 +369,15 @@ func encodeProps(w *writer, props map[string]any) {
 }
 
 // BlockState is a block state as stored in a palette: name plus Bedrock
-// properties (byte/int32/string values). Used to preserve states that do not
+// properties (byte, int32 or string values). It preserves states that do not
 // resolve against the runtime registry.
 type BlockState struct {
 	Name       string
 	Properties map[string]any
 	// Version is the Minecraft block version the name and properties are
-	// expressed at. Zero means "the version recorded for the palette that
-	// holds this entry". Preserved unknown states keep the version of the
-	// file they came from, so a later runtime that learns the state upgrades
-	// it from the right starting point instead of the writer's own version.
+	// expressed at. Zero means the version of the palette that holds the entry.
+	// Preserved states keep their file's version, so a later runtime that knows
+	// the state upgrades it from the right starting point.
 	Version int32
 }
 
@@ -420,7 +388,6 @@ type parsedState struct {
 	version int32 // 0 = the palette's own version
 }
 
-// parseStatePalette reads a count-prefixed list of encoded block states.
 // parseStatePalette reads a count-prefixed list of encoded block states
 // followed by the sparse version-override table.
 func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
@@ -428,16 +395,12 @@ func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Each entry consumes at least 2 bytes; a hostile count cannot demand
-	// more memory than the input could possibly describe.
+	// Each entry takes at least 2 bytes, which bounds a hostile count.
 	if n > r.remaining()/2+1 {
 		return nil, corruptf("block palette count %d exceeds input", n)
 	}
-	// Two bytes of input buy a parsedState (32 bytes) and the property map it
-	// carries (another 48), so sizing the slice from the count alone let a
-	// 157-byte file ask for eighty megabytes. Bound the hint and let append
-	// grow: the count is still checked, it just no longer reserves the memory
-	// before the entries that justify it have been read.
+	// The capacity is a capped hint: two bytes of input buy a much larger
+	// parsedState and property map, so the count alone must not reserve memory.
 	entries := make([]parsedState, 0, min(n, maxPrealloc))
 	for range n {
 		name, err := r.str()
@@ -455,10 +418,9 @@ func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
 			if err != nil {
 				return nil, err
 			}
-			// Writers sort property keys, so a reader that accepts any order
-			// accepts many encodings of one state. Duplicates are worse: the
-			// later value silently wins, so two different files decode to the
-			// same state. Same rule as NBT compound keys, for the same reason.
+			// Keys strictly ascend (§3.1). Any order would allow many
+			// encodings, and with a duplicate the later value would silently
+			// win.
 			if !first {
 				if k == prevKey {
 					return nil, corruptf("duplicate state property %q", k)
@@ -511,13 +473,8 @@ func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
 			return nil, corruptf("palette version overrides must be strictly ascending")
 		}
 		idx := prev + delta
-		// The sum is modular and a uvarint can express the modular
-		// representative of a negative step: after an override at index 5, a
-		// delta of 2^64-2 lands on index 3. The bounds test below cannot see
-		// that, because 3 is a legal index, so the chain descends where §3.1
-		// says it ascends and one palette has two encodings. The wrap is the
-		// only way idx can fail to exceed prev here: a zero delta is already
-		// refused above, and the first delta starts from prev == 0.
+		// The sum is modular: after index 5, a delta of 2^64-2 lands on index
+		// 3, which the bounds test below accepts. §3.1 requires the ascent.
 		if idx < prev {
 			return nil, corruptf("palette version override index chain wraps: delta %d after index %d", delta, prev)
 		}
@@ -531,18 +488,16 @@ func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
 		if int32(v) == 0 {
 			return nil, corruptf("palette version override must not be zero")
 		}
-		// An override equal to the palette's own version says nothing, so it
-		// is a second encoding of an entry with no override at all.
+		// An override equal to the palette's own version is a second encoding
+		// of an entry with none.
 		if int32(v) == blockVersion {
 			return nil, corruptf("palette version override equals the palette's own version")
 		}
 		entries[idx].version = int32(v)
 		prev = idx
 	}
-	// One entry per state. The writer merges entries that encode identically
-	// at the same version, so a file carrying both is a second encoding of one
-	// palette, and a section could reference either. Versions are checked
-	// after the override table because that is where they are decided.
+	// One entry per state (§3.1), checked here because the override table
+	// decides the versions.
 	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
 		key := preservedStateKey(e.name, e.props, e.version)
@@ -560,9 +515,8 @@ func resolveState(e parsedState, reg world.BlockRegistry, blockVersion int32) (u
 	if e.version != 0 {
 		blockVersion = e.version // preserved state: upgrade from its own version
 	}
-	// The upgrader edits the map it is given. An entry that does not resolve is
-	// preserved from e.props and written back at its original version, so it has
-	// to stay as the file had it.
+	// The upgrader edits the map it is given, and an unresolved entry is
+	// written back from e.props, so give it a clone.
 	up := blockupgrader.Upgrade(blockupgrader.BlockState{
 		Name: e.name, Properties: maps.Clone(e.props), Version: blockVersion,
 	})
@@ -570,8 +524,8 @@ func resolveState(e parsedState, reg world.BlockRegistry, blockVersion int32) (u
 	if props == nil {
 		props = map[string]any{}
 	}
-	// A state saved before a property existed takes that property's default, as
-	// the game and dragonfly's own decoder do.
+	// A property newer than the saved state takes its default, as in the game
+	// and dragonfly's own decoder.
 	defaults, _ := reg.DefaultProperties(up.Name)
 	for k, v := range defaults {
 		if _, ok := props[k]; !ok {
@@ -582,11 +536,9 @@ func resolveState(e parsedState, reg world.BlockRegistry, blockVersion int32) (u
 	if !ok {
 		return 0, false
 	}
-	// StateToRuntimeID answers a state it does not know with the block's
-	// default state and still reports success. Accepting that turns a stair
-	// around and saves it that way, so the answer is checked against the
-	// question, and a state the registry does not really hold is unresolved
-	// and preserved.
+	// StateToRuntimeID answers an unknown state with the block's default state
+	// and still reports success. Check the answer, or an unknown stair is saved
+	// turned around instead of preserved.
 	_, got, ok := reg.RuntimeIDToState(rid)
 	if !ok || !sameProperties(props, got) {
 		return 0, false
@@ -594,9 +546,8 @@ func resolveState(e parsedState, reg world.BlockRegistry, blockVersion int32) (u
 	return rid, true
 }
 
-// sameProperties reports whether two property maps name one state. Bedrock
-// stores a boolean property as a byte and a block may encode it as either, so
-// the two forms are equal here.
+// sameProperties reports whether two property maps name one state. A boolean
+// property may be a byte or a bool, and the two forms are equal here.
 func sameProperties(a, b map[string]any) bool {
 	if len(a) != len(b) {
 		return false
@@ -628,12 +579,10 @@ func placeholderRid(reg world.BlockRegistry) uint32 {
 	return reg.AirRuntimeID()
 }
 
-// decodeBlockPalette reads the global block palette and resolves every entry
-// to a runtime ID in reg. States from files written against older Minecraft
-// block versions are upgraded once per unique state. Unresolvable states fall
-// back to minecraft:info_update (the Bedrock placeholder block), then air;
-// their original states are returned so callers can preserve them:
-// unknown[i] is -1 for resolved entries, otherwise an index into states.
+// decodeBlockPalette reads the global block palette and resolves every entry to
+// a runtime ID in reg, upgrading older states. Unresolved entries get the
+// placeholder block; unknown[i] is their index into states, which holds the
+// originals, and -1 for resolved entries.
 func decodeBlockPalette(r *reader, reg world.BlockRegistry, blockVersion int32) (rids []uint32, unknown []int32, states []BlockState, err error) {
 	entries, err := parseStatePalette(r, blockVersion)
 	if err != nil {
@@ -659,8 +608,8 @@ func decodeBlockPalette(r *reader, reg world.BlockRegistry, blockVersion int32) 
 	return rids, unknown, states, nil
 }
 
-// biomePaletteBuilder accumulates unique biome names, canonically ordered the
-// same way as block states: descending reference count, then name.
+// biomePaletteBuilder accumulates unique biome names in the order of §3.2:
+// descending reference count, then name.
 type biomePaletteBuilder struct {
 	idx map[string]uint32
 	ent []biomePaletteEntry
@@ -690,9 +639,8 @@ func (b *biomePaletteBuilder) add(name string, weight uint64) uint32 {
 	return i
 }
 
-// uncount undoes one reference, for a local palette that resolved the same
-// name twice. A registry may number one biome twice, and two slots naming one
-// biome are one appearance.
+// uncount undoes one reference, for a local palette that resolved the same name
+// twice. That is one appearance (§3.2).
 func (b *biomePaletteBuilder) uncount(i uint32) {
 	if b.ent[i].count > 1 {
 		b.ent[i].count--
@@ -733,11 +681,9 @@ func (b *biomePaletteBuilder) finalize() (encoded []byte, remap []uint32, err er
 	return w.bytes(), remap, nil
 }
 
-// decodeBiomePalette reads the global biome palette and resolves entries to
-// numeric biome IDs. Unknown biomes fall back to minecraft:plains.
-// decodeBiomePalette resolves biome names to IDs. Names the runtime does not
-// know fall back to plains; unknown[i] is -1 for resolved entries, otherwise
-// an index into names, so callers can preserve the original on re-encode.
+// decodeBiomePalette reads the global biome palette and resolves names to
+// numeric IDs. Unresolved names fall back to plains; unknown[i] is their index
+// into names, which holds the originals, and -1 for resolved entries.
 func decodeBiomePalette(r *reader) (ids []uint32, unknown []int32, names []string, err error) {
 	n, err := r.count(maxPalette, "biome palette")
 	if err != nil {
@@ -746,10 +692,8 @@ func decodeBiomePalette(r *reader) (ids []uint32, unknown []int32, names []strin
 	if n > r.remaining()/2+1 {
 		return nil, nil, nil, corruptf("biome palette count %d exceeds input", n)
 	}
-	// Sized from the count these reserve about sixty bytes per two bytes of
-	// input, which is a 159-byte file asking for sixty-five megabytes. The
-	// count still bounds what the file may declare; the hint no longer
-	// reserves it up front.
+	// The capacity is a capped hint: these reserve about sixty bytes per two
+	// bytes of input, so the count alone must not decide it.
 	hint := min(n, maxPrealloc)
 	ids = make([]uint32, 0, hint)
 	unknown = make([]int32, 0, hint)
@@ -759,13 +703,12 @@ func decodeBiomePalette(r *reader) (ids []uint32, unknown []int32, names []strin
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		// Biome names are fully qualified on the wire. Accepting the bare
-		// form too would give one biome two encodings.
+		// Names are fully qualified (§3.2). Accepting the bare form too would
+		// give one biome two encodings.
 		if !strings.Contains(name, ":") {
 			return nil, nil, nil, corruptf("biome name %q is not namespaced", name)
 		}
-		// One entry per biome: a repeated name is a second reference for the
-		// same content, and a section could then point at either.
+		// One entry per biome (§3.2).
 		if _, dup := seen[name]; dup {
 			return nil, nil, nil, corruptf("duplicate biome palette entry %q", name)
 		}
@@ -796,12 +739,9 @@ func biomeName(id uint32) string {
 	return plainsBiomeName()
 }
 
-// fallbackBiomeID is the numeric id of the biome a decoder substitutes when it
-// has nothing else: an absent section in a file that names no default, and any
-// palette entry the runtime cannot resolve. It is looked up by name rather
-// than hardcoded, because a numeric id is a property of the running game
-// version and the same file must not decode to different biomes on two of
-// them.
+// fallbackBiomeID is the numeric id a decoder substitutes for an absent section
+// with no file default and for an unresolved name. It is looked up by name
+// because numeric ids depend on the game version (§4.7).
 func fallbackBiomeID() uint32 {
 	if b, ok := lookupBiome(plainsBiomeName()); ok {
 		return uint32(b.EncodeBiome())
@@ -809,10 +749,8 @@ func fallbackBiomeID() uint32 {
 	return 1
 }
 
-// qualifyBiome returns a biome identifier in the canonical namespaced form.
-// Dragonfly names vanilla biomes without a namespace, but a bare name is not a
-// stable identifier outside its own registry, and the wire form has to mean the
-// same thing to an implementation that has never heard of dragonfly.
+// qualifyBiome returns a biome identifier in the namespaced form §3.2 requires.
+// Dragonfly names vanilla biomes without a namespace.
 func qualifyBiome(name string) string {
 	if strings.Contains(name, ":") {
 		return name

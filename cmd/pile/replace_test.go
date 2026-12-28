@@ -67,12 +67,8 @@ func countBlocks(t *testing.T, dir, name string) int {
 	return n
 }
 
-// TestReplaceRewritesOnlyWhatItNames.
-//
-// The command exists for a converted world holding blocks from a behaviour
-// pack, where the choice after `pile convert --permissive` is to register them
-// in the server or to get rid of them. Getting rid of them must not touch
-// anything else.
+// TestReplaceRewritesOnlyWhatItNames: replacing one block leaves every other
+// block alone.
 func TestReplaceRewritesOnlyWhatItNames(t *testing.T) {
 	dir := replaceWorld(t)
 	if got := countBlocks(t, dir, "minecraft:dirt"); got != 2 {
@@ -93,10 +89,8 @@ func TestReplaceRewritesOnlyWhatItNames(t *testing.T) {
 	}
 }
 
-// TestReplaceKeepsEveryColumn: the world is loaded and written back whole, so
-// a bug in the rewrite that dropped columns would look like a successful
-// replace. Checked because a converted world's chunk count is the first thing
-// that would go unnoticed.
+// TestReplaceKeepsEveryColumn: replace writes the whole world back, so it must
+// not drop columns.
 func TestReplaceKeepsEveryColumn(t *testing.T) {
 	reg := hostileReg(t)
 	dir := t.TempDir()
@@ -104,8 +98,8 @@ func TestReplaceKeepsEveryColumn(t *testing.T) {
 	for x := range int32(6) {
 		cols = append(cols, solidColumn(t, x, 0))
 	}
-	// One column holds the block being replaced; the rest must survive
-	// untouched, including the ones the rewrite never looks at.
+	// One column holds the replaced block; the rewrite never looks at the
+	// others.
 	ch := chunk.New(reg, cube.Range{0, 15})
 	ch.SetBlock(0, 0, 0, 0, reg.BlockRuntimeID(block.Dirt{}))
 	cols = append(cols, format.Column{X: 6, Z: 0, Col: &chunk.Column{Chunk: ch}})
@@ -123,8 +117,8 @@ func TestReplaceKeepsEveryColumn(t *testing.T) {
 	}
 }
 
-// TestReplaceTakesASnapshot: a replace is not undoable from the world it wrote,
-// so the default has to leave something to go back to.
+// TestReplaceTakesASnapshot: a replace cannot be undone from its result, so by
+// default it leaves a snapshot.
 func TestReplaceTakesASnapshot(t *testing.T) {
 	dir := replaceWorld(t)
 	if err := cmdReplace([]string{"--from", "minecraft:dirt", "--to", "minecraft:air", dir}); err != nil {
@@ -150,7 +144,6 @@ func TestReplaceTakesASnapshot(t *testing.T) {
 	}
 }
 
-// TestReplaceDryRunWritesNothing.
 func TestReplaceDryRunWritesNothing(t *testing.T) {
 	dir := replaceWorld(t)
 	path := filepath.Join(dir, "overworld.pile")
@@ -173,9 +166,8 @@ func TestReplaceDryRunWritesNothing(t *testing.T) {
 	}
 }
 
-// TestReplaceRefusesAnUnknownTarget: putting a block that does not exist into a
-// world would either panic or silently write air, and both are worse than a
-// sentence naming the flag.
+// TestReplaceRefusesAnUnknownTarget: a target block this build does not know is
+// an error naming the flag.
 func TestReplaceRefusesAnUnknownTarget(t *testing.T) {
 	dir := replaceWorld(t)
 	err := cmdReplace([]string{"--from", "minecraft:dirt", "--to", "nosuch:block", "--no-backup", dir})
@@ -190,7 +182,6 @@ func TestReplaceRefusesAnUnknownTarget(t *testing.T) {
 	}
 }
 
-// TestReplaceNeedsAFilter.
 func TestReplaceNeedsAFilter(t *testing.T) {
 	dir := replaceWorld(t)
 	if err := cmdReplace([]string{"--to", "minecraft:air", "--no-backup", dir}); err == nil {
@@ -198,9 +189,8 @@ func TestReplaceNeedsAFilter(t *testing.T) {
 	}
 }
 
-// TestParseStateAndPropertyMatch pins the small parser --from and --to share,
-// including that a bare identifier takes every state of a block while one
-// written with properties takes only the state matching them.
+// TestParseStateAndPropertyMatch: a bare identifier takes every state of a
+// block, and one written with properties takes only the state matching them.
 func TestParseStateAndPropertyMatch(t *testing.T) {
 	if n, p := parseState("minecraft:stone"); n != "minecraft:stone" || p != nil {
 		t.Errorf("bare identifier parsed as %q %v", n, p)
@@ -212,8 +202,8 @@ func TestParseStateAndPropertyMatch(t *testing.T) {
 	if len(p) != 2 || p["cc:facing"] != "east" || p["cc:extended"] != "1" {
 		t.Errorf("properties parsed as %v", p)
 	}
-	// Values arrive as strings whatever the state stores, so the comparison
-	// has to be by rendering rather than by type.
+	// Parsed values are strings, so the comparison is by rendering and not by
+	// type.
 	if !sameProps(map[string]any{"cc:facing": "east", "cc:extended": uint8(1)}, p) {
 		t.Error("a uint8 property did not match the string it was written as")
 	}

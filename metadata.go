@@ -42,8 +42,8 @@ func (p *Provider) ChunkUserData(pos world.ChunkPos, dim world.Dimension) []byte
 		if iw == nil {
 			return nil
 		}
-		// Capture the record identity: a StoreColumn landing during the
-		// decode must not be undone by caching this stale result.
+		// Capture the record's identity, so a StoreColumn landing during the
+		// decode is not undone by caching this stale result.
 		id, _ := iw.RecordID(pos[0], pos[1])
 		fc, err := iw.Column(pos[0], pos[1])
 		if err != nil {
@@ -75,9 +75,8 @@ func (p *Provider) SetChunkUserData(pos world.ChunkPos, dim world.Dimension, b [
 		return ErrReadOnly
 	}
 	if p.conf.appendMode {
-		// Hold the provider lock across the whole read-modify-write: a
-		// concurrent StoreColumn between reading and re-appending the record
-		// would otherwise be reverted to older block data.
+		// Hold p.mu across the whole read-modify-write, or a StoreColumn between
+		// the read and the append would be reverted to older block data.
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if err := p.storable(); err != nil {

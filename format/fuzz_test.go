@@ -40,27 +40,8 @@ func FuzzReadStructure(f *testing.F) {
 	})
 }
 
-// memFile is an in-memory indexedFile: the bytes of a would-be file, with no
-// file behind them.
-//
-// It exists so FuzzOpenIndexed can stop paying for the filesystem on every
-// execution. The target used to write each input to a fresh t.TempDir and open
-// it, and that is where its throughput went: over a 20-minute session it
-// managed 168k executions against 11-16 million for the three in-memory
-// targets, roughly 2/s. Sampling the workers put their time in mkdir, open,
-// write, unlinkat and rmdir, and a CPU profile of the decode alone put 85% of
-// it in syscall.rawsyscalln, 63% under readFrame's ReadAt — every frame an
-// indexed reader touches is a pread, where ReadWorld reads a []byte. Measured
-// per execution on one machine: 3.64 ms with a fresh temp dir, 1.43 ms reusing
-// one path, and 0.15 ms with no file at all.
-//
-// It is not a stub in the path being fuzzed. openIndexedOn takes this same
-// interface — it is how the durability suite injects a file that tears — so
-// every candidate walk, directory load, palette segment and record decode runs
-// exactly as it does over a real file. What is skipped is OpenIndexed's own six
-// lines of os.OpenFile, which nothing about a decoder depends on and which
-// TestHostileIndexedTruncation and the durability suite drive over real files
-// anyway.
+// memFile is an in-memory indexedFile, so FuzzOpenIndexed avoids filesystem cost.
+// openIndexedOn takes the same interface, so the whole decode path still runs.
 type memFile struct{ b []byte }
 
 func (m *memFile) ReadAt(p []byte, off int64) (int, error) {
@@ -118,9 +99,8 @@ func (i memFileInfo) ModTime() time.Time { return time.Time{} }
 func (i memFileInfo) IsDir() bool        { return false }
 func (i memFileInfo) Sys() any           { return nil }
 
-// TestMemFileMatchesOsFile keeps the harness honest. A fuzz target reading
-// through a file model that behaves differently from a real file is fuzzing the
-// model, so the two are required to agree on every fixture: same verdict, same
+// TestMemFileMatchesOsFile requires memFile and a real file to agree on every
+// fixture, so the fuzzer exercises the reader and not the model.
 // columns, same bytes back.
 func TestMemFileMatchesOsFile(t *testing.T) {
 	reg := testRegistry(t)
@@ -186,9 +166,7 @@ func FuzzOpenIndexed(f *testing.F) {
 	if err := w.Store(buildTestColumn(f, reg, 0, 0)); err != nil {
 		f.Fatal(err)
 	}
-	// A second checkpoint, so a seed exists with a footer chain to walk back
-	// along: recovery over a one-checkpoint file has nothing to fall back to,
-	// and the corpus is where the fuzzer starts from.
+	// A second checkpoint seeds a footer chain for recovery.
 	if err := w.Checkpoint(); err != nil {
 		f.Fatal(err)
 	}
@@ -204,9 +182,7 @@ func FuzzOpenIndexed(f *testing.F) {
 	}
 	f.Add(seed)
 	f.Add(seed[:len(seed)/2])
-	// The tail cut just short of the last footer: the shape recovery exists
-	// for, and the one a random mutation is least likely to produce, because a
-	// footer's magic and hash have to survive intact further back in the file.
+	// Cut just short of the last footer: the shape recovery exists for.
 	if len(seed) > footerSize {
 		f.Add(seed[:len(seed)-footerSize/2])
 	}

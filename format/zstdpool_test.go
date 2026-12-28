@@ -10,9 +10,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// hostileDict builds a dictionary of exactly maxDictLen bytes, distinct per
-// seed. A file supplies the dictionary bytes, so this is the largest one an
-// attacker can make a process parse and cache.
+// hostileDict builds a distinct dictionary of exactly maxDictLen bytes, the largest a
+// file can make a process parse and cache.
 func hostileDict(t *testing.T, seed int) []byte {
 	t.Helper()
 	words := []string{"minecraft:stone", "minecraft:dirt", "minecraft:air", "minecraft:grass_block",
@@ -35,9 +34,7 @@ func hostileDict(t *testing.T, seed int) []byte {
 	if err != nil {
 		t.Skipf("this build cannot train a dictionary: %v", err)
 	}
-	// Grow the content section to the ceiling. The dictionary still parses;
-	// its content is simply longer, which is exactly what a file that wants to
-	// pin a megabyte would carry.
+	// Grow the content to the ceiling; the dictionary still parses.
 	out := make([]byte, maxDictLen)
 	copy(out, d)
 	for i := len(d); i < len(out); i++ {
@@ -46,9 +43,8 @@ func hostileDict(t *testing.T, seed int) []byte {
 	return out
 }
 
-// TestDictCodecCacheIsBounded: the dictionary codec cache is keyed by bytes a
-// file supplies, so a sequence of files carrying distinct dictionaries must
-// not pin one codec each for the life of the process.
+// TestDictCodecCacheIsBounded: the codec cache is keyed by file-supplied bytes, so
+// distinct dictionaries must not pin a codec each forever.
 func TestDictCodecCacheIsBounded(t *testing.T) {
 	const n = 64
 	for i := range n {
@@ -59,8 +55,7 @@ func TestDictCodecCacheIsBounded(t *testing.T) {
 	dictMu.Lock()
 	held, weight := dictCodecs.Len(), dictCodecs.Weight()
 	dictMu.Unlock()
-	// Absolute figures rather than the constants: a bound asserted against its
-	// own constant moves with the constant and cannot fail.
+	// Absolute figures: a bound asserted against its own constant cannot fail.
 	if held > 16 {
 		t.Fatalf("%d codecs held after %d distinct dictionaries, bound is 16", held, n)
 	}
@@ -70,18 +65,15 @@ func TestDictCodecCacheIsBounded(t *testing.T) {
 	if held == 0 {
 		t.Fatal("the cache holds nothing at all: it is not a cache, and every open re-parses")
 	}
-	// The constants are what the recorded measurement was taken against, so
-	// moving them means re-measuring.
+	// Changing these constants means re-measuring.
 	if dictCacheEntries != 16 || dictCacheBytes != 16<<20 {
 		t.Fatalf("the dictionary bounds moved to %d entries / %d bytes; re-measure before trusting the old figures",
 			dictCacheEntries, dictCacheBytes)
 	}
 }
 
-// TestEvictedDictCodecStaysUsable: eviction unlinks a codec, it does not close
-// one. A handle that took a codec before it was evicted keeps decoding through
-// it, and nothing the cache does may reach inside it. Run this under -race:
-// the failure it is looking for is a decoder being torn down under a reader.
+// TestEvictedDictCodecStaysUsable: eviction unlinks a codec but must not close it, as a
+// handle may still be decoding through it. Run with -race.
 func TestEvictedDictCodecStaysUsable(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "overworld.pile")
@@ -133,9 +125,7 @@ func TestEvictedDictCodecStaysUsable(t *testing.T) {
 			}
 		})
 	}
-	// Meanwhile, enough distinct dictionaries to evict the live one many
-	// times over. The count is absolute rather than a multiple of the bound,
-	// so raising the bound does not raise it too.
+	// Meanwhile evict the live dictionary many times over, by an absolute count.
 	wg.Go(func() {
 		for i := range 64 {
 			if _, err := sharedDictCodec(hostileDict(t, 20_000+i), CompressionDefault); err != nil {
@@ -150,8 +140,7 @@ func TestEvictedDictCodecStaysUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The live codec was indeed evicted, or the test proved nothing: a cache
-	// that never dropped it would exercise no eviction at all.
+	// The live codec must really have been evicted, or nothing was tested.
 	dictMu.Lock()
 	evicted := true
 	for _, c := range dictCodecs.Values() {

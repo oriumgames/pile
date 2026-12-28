@@ -9,8 +9,7 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// Regression tests for losses that used to be reported as success.
-
+// mustStore stores a test column at each position.
 func mustStore(t *testing.T, p *Provider, dim world.Dimension, positions ...world.ChunkPos) {
 	t.Helper()
 	reg := testRegistry(t)

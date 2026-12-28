@@ -1,14 +1,11 @@
 package format
 
 // Bounded structural validation for little-endian NBT. gophertunnel's decoder
-// allocates list and array backing storage from declared lengths before
-// reading elements, so a few hostile bytes can request a multi-gigabyte
-// allocation that no recover() can catch; it also recurses per nesting level,
-// so deeply nested input can exhaust the stack. Every blob is therefore walked
-// here first: each declared length must fit the bytes that remain, and nesting
-// is capped, and the number of values the blob decodes into is bounded because
-// the byte bound alone does not cover a list of empty compounds. The walk is a
-// single linear pass; it allocates one string per compound key it compares.
+// allocates from declared lengths before reading elements, so a few hostile
+// bytes can request gigabytes that no recover() can catch, and it recurses per
+// nesting level, which can exhaust the stack. Every blob is walked here first:
+// lengths must fit the remaining bytes, and nesting and the number of
+// containers are capped.
 
 // maxNBTDepth bounds compound/list nesting.
 const maxNBTDepth = 64
@@ -17,16 +14,14 @@ const maxNBTDepth = 64
 type nbtWalker struct {
 	b   []byte
 	off int
-	// elems counts the containers the blob will decode into. Lengths are
-	// bounded against the bytes that remain, which bounds arrays but not
-	// containers nested in containers: an empty compound is a handful of bytes
-	// and a whole map, whether it sits in a list or in another compound.
+	// elems counts the containers the blob will decode into. The remaining
+	// bytes do not bound these: an empty compound is a few bytes and a whole
+	// map.
 	elems int
 }
 
-// count charges n decoded containers against the blob's budget. Only values
-// that allocate one object each are charged: scalars inside a list or an array
-// share a single slice and cost nothing here.
+// count charges n decoded containers against the blob's budget. Scalars in a
+// list or array share one slice and are not charged.
 func (w *nbtWalker) count(n int) error {
 	w.elems += n
 	if w.elems > maxNBTElements {
@@ -79,10 +74,8 @@ func (w *nbtWalker) name() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Refuse the length here rather than leaving it to the NBT reader below,
-	// which takes it as a signed int16 and fails with "unexpected buffer end"
-	// several layers away from the cause. Same accept/reject boundary, an
-	// error that says which rule.
+	// Refused here because the NBT reader takes the length as a signed int16
+	// and would fail with an unrelated error.
 	if n > maxNBTStringWrite {
 		return "", corruptf("nbt: compound key of %d bytes, past the %d a Bedrock NBT reader can address", n, maxNBTStringWrite)
 	}
@@ -215,9 +208,8 @@ func (w *nbtWalker) payload(t byte, depth int) error {
 			return corruptf("nbt: negative list length %d", n)
 		}
 		if n == 0 {
-			// Canonical form: an empty list carries no element type, so only
-			// TAG_End is valid. Any other type would be a second encoding of
-			// the same value.
+			// An empty list carries no element type, so any type but TAG_End
+			// would be a second encoding.
 			if et != tagEnd {
 				return corruptf("nbt: empty list declares element type %d, want TAG_End", et)
 			}
@@ -230,15 +222,13 @@ func (w *nbtWalker) payload(t byte, depth int) error {
 		if !ok {
 			return corruptf("nbt: unknown list element type %d", et)
 		}
-		// Bound the count before iterating: the declared elements must be
-		// able to fit in what remains.
+		// Bound the count before iterating: the elements must fit in what
+		// remains.
 		if int64(n)*int64(minSize) > int64(w.remaining()) {
 			return corruptf("nbt: list of %d elements (type %d) exceeds remaining input", n, et)
 		}
-		// A list of scalars decodes into one slice, so its length costs
-		// nothing per element. A list of compounds or of lists decodes into
-		// one container per element, and that is the amplification: an empty
-		// compound is a single byte and a whole map.
+		// Each compound or list element becomes a container of its own, and an
+		// empty compound is a single byte. Scalars share one slice.
 		if et == tagCompound || et == tagList {
 			if err := w.count(int(n)); err != nil {
 				return err
@@ -251,9 +241,7 @@ func (w *nbtWalker) payload(t byte, depth int) error {
 		}
 		return nil
 	case tagCompound:
-		// Keys must be unique and strictly ascending: duplicates are
-		// ambiguous, and a fixed order is what makes equal content produce
-		// equal bytes across independent writers.
+		// Keys are unique and strictly ascending (§1).
 		prev, first := "", true
 		for {
 			ct, err := w.u8()
@@ -266,15 +254,9 @@ func (w *nbtWalker) payload(t byte, depth int) error {
 			if _, ok := minPayloadSize(ct); !ok {
 				return corruptf("nbt: unknown tag type %d", ct)
 			}
-			// A compound that is a field of another compound decodes into its
-			// own map, exactly as an element of a list of compounds does, and
-			// costs about as little to write: a tag byte, a two-byte name
-			// length, a name (keys ascend strictly, so siblings cannot repeat
-			// one) and TAG_End. Charging only the list case left the stated
-			// ceiling unimplemented — a blob of two million sibling compounds
-			// fitted inside the 16 MiB blob limit and decoded into twice the
-			// budget. The root compound is not charged: it is the blob, not
-			// something nested in it.
+			// A compound or list field is a container of its own, as a list
+			// element is, and costs only a few bytes to write (§8). The root is
+			// not charged.
 			if ct == tagCompound || ct == tagList {
 				if err := w.count(1); err != nil {
 					return err

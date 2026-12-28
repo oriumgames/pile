@@ -10,14 +10,8 @@ import (
 	"github.com/df-mc/worldupgrader/blockupgrader"
 )
 
-// shuffledRegistry is the default registry with its runtime ID space reversed.
-// Nothing about the blocks changes, only the numbers they are addressed by.
-//
-// A world written under one registry and read under another must come back
-// identical: the format stores block states by name and properties, so runtime
-// IDs are a process-local detail that must never reach the wire. A registry
-// whose IDs are deliberately wrong is the only way to prove that, since the
-// default registry would make an ID-based encoder look correct.
+// shuffledRegistry is the default registry with runtime IDs reversed. IDs are
+// process-local and must never reach the wire; only wrong IDs can prove that.
 type shuffledRegistry struct {
 	world.BlockRegistry
 	n uint32
@@ -137,8 +131,7 @@ func TestCrossRegistryPortability(t *testing.T) {
 		}
 	}
 
-	// Re-encoding under the other registry must reproduce the same bytes: the
-	// canonical form cannot depend on which process wrote it.
+	// The canonical form cannot depend on which registry wrote it.
 	var round bytes.Buffer
 	if err := WriteWorld(&round, got, other, Options{Compression: CompressionNone}); err != nil {
 		t.Fatal(err)
@@ -149,11 +142,8 @@ func TestCrossRegistryPortability(t *testing.T) {
 	}
 }
 
-// noPlaceholderRegistry hides minecraft:info_update, so an unresolved state
-// falls all the way back to air. That is the registry where a preserved state
-// and an empty position are indistinguishable by runtime ID alone, which is
-// exactly when the sidecar is the only thing keeping the state alive. Any code
-// that tests for air before consulting the sidecar loses the state there.
+// noPlaceholderRegistry hides minecraft:info_update, so unresolved states fall back to
+// air and only the sidecar keeps them. Testing for air before the sidecar loses them.
 type noPlaceholderRegistry struct {
 	world.BlockRegistry
 }
@@ -177,10 +167,8 @@ func TestPlaceholderFallsBackToAir(t *testing.T) {
 	}
 }
 
-// TestStructureAliasCountsOneAppearance: structures share the palette builder
-// with worlds and need the same rule. Two runtime IDs for one state in a cell
-// are one appearance, so which alias a caller happens to hold must not reorder
-// the global palette.
+// TestStructureAliasCountsOneAppearance: two runtime IDs for one state in a cell count
+// once, so the alias held must not reorder the palette.
 func TestStructureAliasCountsOneAppearance(t *testing.T) {
 	reg := newAliasRegistry(testRegistry(t))
 	twin := reg.alias - 1
@@ -208,9 +196,8 @@ func TestStructureAliasCountsOneAppearance(t *testing.T) {
 	}
 }
 
-// TestEdgeCellWholeStorageKeepsContent: a whole-storage sidecar on an edge cell
-// covers real content and padding at once. Dropping it wholesale to canonicalise
-// the padding throws away the content with it.
+// TestEdgeCellWholeStorageKeepsContent: a whole-storage sidecar on an edge cell covers
+// content and padding, so dropping it to canonicalise padding would lose content.
 func TestEdgeCellWholeStorageKeepsContent(t *testing.T) {
 	reg := testRegistry(t)
 	data, err := NewStructureData([3]int32{1, 1, 1})
@@ -270,8 +257,7 @@ func TestUnmatchedPropertiesStayUnresolved(t *testing.T) {
 		t.Fatalf("resolved to %v", got)
 	}
 
-	// One property too many and one missing: filling in the missing one must not
-	// reach the map the preserved state is written back from.
+	// Filling in a missing property must not mutate the preserved map written back.
 	extra := maps.Clone(turned)
 	extra["future"] = "x"
 	delete(extra, "upside_down_bit")

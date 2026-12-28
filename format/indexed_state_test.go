@@ -12,8 +12,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// TestIndexedDetectsFrameCorruption: a shared frame must be authenticated, so
-// bit rot in a palette segment or the metadata cannot silently alter content.
+// TestIndexedDetectsFrameCorruption: shared frames are authenticated, so bit rot cannot
+// silently alter content.
 func TestIndexedDetectsFrameCorruption(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "auth.pile")
@@ -45,10 +45,8 @@ func TestIndexedDetectsFrameCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The newest checkpoint references a frame that no longer matches its
-	// hash. Serving the altered value would be the failure; falling back to
-	// an older complete checkpoint (or refusing to open) is correct, and the
-	// fallback must be visible to the caller.
+	// Falling back to an older checkpoint or refusing to open are both correct; a fallback
+	// must be visible to the caller.
 	r, err := OpenIndexed(path, reg, true)
 	if err != nil {
 		return // refused outright: also acceptable
@@ -63,10 +61,8 @@ func TestIndexedDetectsFrameCorruption(t *testing.T) {
 	}
 }
 
-// TestIndexedRejectsInvalidState: solid mode validates states when it
-// finalizes its palette. Indexed mode appends as it goes and has no such
-// moment, so the same rules apply at admission: without them a save succeeds
-// and the reopen rejects the segment, rolling the world back.
+// TestIndexedRejectsInvalidState: indexed mode validates states at admission, or a save
+// succeeds and the reopen rejects the segment, rolling the world back.
 func TestIndexedRejectsInvalidState(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -88,9 +84,8 @@ func TestIndexedRejectsInvalidState(t *testing.T) {
 	}
 }
 
-// TestIndexedSetMetaRejectsNonCanonical: a checkpoint that fails to reopen
-// rolls the world back to an older one, losing every chunk stored since, so
-// metadata has to be refused at the point it is handed over.
+// TestIndexedSetMetaRejectsNonCanonical: metadata is refused when handed over, as a
+// checkpoint that fails to reopen rolls back every chunk stored since.
 func TestIndexedSetMetaRejectsNonCanonical(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -107,19 +102,15 @@ func TestIndexedSetMetaRejectsNonCanonical(t *testing.T) {
 	if err := w.SetMeta(bad, nil); err == nil {
 		t.Fatal("SetMeta accepted a settings blob the reader rejects")
 	}
-	// An empty compound is valid: §7 makes every metadata field optional and
-	// fixes only the spelling of the ones that are present.
+	// An empty compound is valid: §7 makes every metadata field optional.
 	if err := w.SetMeta([]byte{0x0a, 0, 0, 0x00}, nil); err != nil {
 		t.Fatalf("SetMeta rejected an empty settings compound: %v", err)
 	}
 }
 
-// TestRecoveredHeaderCheckpointVerifies: the directory prologue is the
-// authoritative header image, so a checkpoint written after recovering from a
-// damaged physical header must verify against that image. Hashing the damaged
-// bytes instead would tie the world to its own corruption: repairing the
-// header, or opening it with a reader that trusts the prologue, would
-// invalidate the newest checkpoint and roll back everything stored since.
+// TestRecoveredHeaderCheckpointVerifies: the directory prologue is the authoritative
+// header image, so a checkpoint written after recovering from a damaged header verifies
+// against it, not against the damaged bytes.
 func TestRecoveredHeaderCheckpointVerifies(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -155,8 +146,7 @@ func TestRecoveredHeaderCheckpointVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify the newest checkpoint the way an independent reader would: from
-	// the directory prologue, not from the bytes on disk at offset 0.
+	// Verify as an independent reader would, from the directory prologue.
 	file, err = os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -176,8 +166,7 @@ func TestRecoveredHeaderCheckpointVerifies(t *testing.T) {
 	}
 }
 
-// TestIndexedAliasedRuntimeIDsCollapse: indexed palettes are first-seen order,
-// but "one entry per unique state" is not waived by that.
+// TestIndexedAliasedRuntimeIDsCollapse: first-seen palettes still hold one entry per state.
 func TestIndexedAliasedRuntimeIDsCollapse(t *testing.T) {
 	reg := newAliasRegistry(testRegistry(t))
 	twin := reg.alias - 1
@@ -207,10 +196,8 @@ func TestIndexedAliasedRuntimeIDsCollapse(t *testing.T) {
 	}
 }
 
-// TestIndexedRecoversDamagedKindAndMode: only the magic and version have to
-// survive in the physical header. Kind and mode are carried by the directory
-// prologue, which the checkpoint hash authenticates, so damage to the physical
-// bytes must not defeat a file that is otherwise intact.
+// TestIndexedRecoversDamagedKindAndMode: kind and mode come from the authenticated
+// directory prologue, so damage to the physical bytes must not defeat the file.
 func TestIndexedRecoversDamagedKindAndMode(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -248,11 +235,8 @@ func TestIndexedRecoversDamagedKindAndMode(t *testing.T) {
 	}
 }
 
-// TestRejectedStoreLeavesNoTrace: resolving a column appends to the palettes
-// as it goes, and the first entry that cannot be admitted is only reported
-// afterwards. Entries added before it are valid but unreferenced, and would
-// still reach the next checkpoint, so a world that refused a column would not
-// encode like a world that never saw one.
+// TestRejectedStoreLeavesNoTrace: a refused column must not leave palette entries added
+// before the failure for the next checkpoint.
 func TestRejectedStoreLeavesNoTrace(t *testing.T) {
 	reg := testRegistry(t)
 	build := func(offer bool) int64 {
@@ -289,11 +273,8 @@ func TestRejectedStoreLeavesNoTrace(t *testing.T) {
 	}
 }
 
-// TestPreservedStateSurvivesReopen: a preserved state expressed at the
-// writer's own version means the same as one expressed at no version in
-// particular. Loading a segment and admitting a new entry must therefore build
-// the same dedup key, or reopening a file and storing an unchanged column
-// appends a second copy of a state the palette already holds.
+// TestPreservedStateSurvivesReopen: a preserved state at the writer's own version means
+// the same as version zero, so reopening must build the same dedup key.
 func TestPreservedStateSurvivesReopen(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -345,10 +326,8 @@ func TestPreservedStateSurvivesReopen(t *testing.T) {
 	}
 }
 
-// TestIndexedUnknownBiomeBeforeCheckpoint: an unresolved biome has to be
-// readable as itself the moment it is stored. Establishing the mapping only
-// once the segment had been written and loaded back meant a read and rewrite
-// in between replaced it with the fallback.
+// TestIndexedUnknownBiomeBeforeCheckpoint: an unresolved biome reads back as itself as
+// soon as it is stored, before any checkpoint.
 func TestIndexedUnknownBiomeBeforeCheckpoint(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -387,10 +366,8 @@ func TestIndexedUnknownBiomeBeforeCheckpoint(t *testing.T) {
 	}
 }
 
-// TestRejectedStoreRollsBackEveryPath: the palette snapshot was restored only
-// when the palette itself reported the error. A record too large to write, a
-// frame that will not append and a full directory all leave the same
-// unreferenced entries behind, and they would still reach the next checkpoint.
+// TestRejectedStoreRollsBackEveryPath: palette snapshots are restored for every failure
+// (record too large, append error, full directory), not only palette errors.
 func TestRejectedStoreRollsBackEveryPath(t *testing.T) {
 	reg := testRegistry(t)
 	build := func(offer bool) int64 {
@@ -400,17 +377,14 @@ func TestRejectedStoreRollsBackEveryPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		if offer {
-			// Six blobs just under the per-blob ceiling: each is legal, the
-			// record they make is not.
+			// Each blob is legal, the record is not.
 			c := buildTestColumn(t, reg, 0, 0)
 			for i := range 6 {
 				c.Col.Entities = append(c.Col.Entities, chunk.Entity{
 					ID: int64(1000 + i),
 					Data: map[string]any{
 						"identifier": "minecraft:cow",
-						// A byte list, not a string: strings are capped at
-						// 64 KiB, so a string payload is rejected during
-						// extraction and never reaches the palette at all.
+						// A byte list, as a string over 64 KiB is rejected before reaching the palette.
 						"pad": make([]byte, 12<<20),
 					},
 				})
@@ -434,10 +408,8 @@ func TestRejectedStoreRollsBackEveryPath(t *testing.T) {
 	}
 }
 
-// TestSetMetaChecksAggregateFrame: the four metadata blobs share one frame,
-// and the frame has its own ceiling. Checking only the parts leaves SetMeta
-// reporting success and every later checkpoint failing, which is the rollback
-// this call exists to prevent.
+// TestSetMetaChecksAggregateFrame: the four metadata blobs share one frame with its own
+// ceiling, so SetMeta must check the whole and not only the parts.
 func TestSetMetaChecksAggregateFrame(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")
@@ -447,11 +419,7 @@ func TestSetMetaChecksAggregateFrame(t *testing.T) {
 	}
 	defer w.Close()
 
-	// Four blobs, each just inside the per-blob ceiling, together past the
-	// frame ceiling. Only the opaque one can be arbitrary bytes; the rest are
-	// canonical compounds padded with an unlisted byte array.
-	// Exactly at the per-blob ceiling. The NBT wrapper's size is not worth
-	// predicting, so the payload is adjusted until the blob lands.
+	// Exactly at the per-blob ceiling; the NBT wrapper size is found by adjusting the payload.
 	pad := func() []byte {
 		payload := maxBlobLen - 32
 		for range 4 {
@@ -468,17 +436,8 @@ func TestSetMetaChecksAggregateFrame(t *testing.T) {
 		return nil
 	}
 	big := pad()
-	// Every blob at its ceiling, which is the largest metadata a caller can
-	// hand SetMeta at all: twice 16 MiB is 32, under the 64 MiB frame ceiling,
-	// so it has to be accepted.
-	//
-	// This used to be the case that proved the frame ceiling rejects what the
-	// per-blob rules let through -- with four blobs, 64 MiB was reachable.
-	// Removing the border took the maximum to 48 MiB and removing the markers
-	// took it to 32, leaving the frame check in SetMeta with no input that can
-	// reach it. It is kept as a bound rather than deleted as enforcement,
-	// because metaFrameLen also counts the length prefixes and a later field
-	// would make it live again; what is gone is any way to test it from here.
+	// Every blob at its ceiling (32 MiB) is under the 64 MiB frame ceiling, so it is accepted.
+	// No input can reach SetMeta's frame check today; it stays as a bound.
 	if err := w.SetMeta(big, make([]byte, maxBlobLen)); err != nil {
 		t.Fatalf("metadata at the per-blob ceiling was rejected: %v", err)
 	}

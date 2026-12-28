@@ -13,8 +13,7 @@ import (
 //
 // A panic in fn is re-raised on the calling goroutine once every worker has
 // stopped. Left in the worker it would end the process whatever the caller
-// deferred, so one bad file could take down a server that recovers around its
-// loads.
+// deferred.
 func parallelFor(n, workers int, fn func(i int)) {
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)

@@ -6,9 +6,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// cloneColumn deep-copies a column. Dragonfly mutates the columns it holds,
-// and the provider keeps its own state, so columns crossing the provider
-// boundary are always copied in both directions.
+// cloneColumn deep-copies a column. Dragonfly mutates the columns it holds, so
+// columns crossing the provider boundary are copied in both directions.
 func cloneColumn(c *chunk.Column) *chunk.Column {
 	out := &chunk.Column{
 		Chunk: c.Chunk.Clone(),
@@ -30,15 +29,10 @@ func cloneColumn(c *chunk.Column) *chunk.Column {
 	return out
 }
 
-// safeCompact reduces a chunk's palettes the way dragonfly's Compact does,
-// but only when doing so cannot renumber a layer.
-//
-// Compact drops every all-air storage and closes the gap, which is exactly
-// what the format forbids: layer numbers are semantic, so an all-air layer 0
-// beneath a populated layer 1 is a waterlogged section, and removing it turns
-// the water into a liquid block. Vanilla content never has that shape, which
-// is why the operation looks harmless, so the check is cheap and the common
-// case still gets compacted.
+// safeCompact runs dragonfly's Compact unless that would renumber a layer.
+// Compact drops every all-air storage and closes the gap, but layer numbers are
+// semantic (§4.3): removing an all-air layer 0 below a waterlogging layer 1
+// would turn the water into a liquid block.
 func safeCompact(ch *chunk.Chunk, air uint32) {
 	for _, sub := range ch.Sub() {
 		if renumbersLayers(sub, air) {
@@ -62,20 +56,15 @@ func renumbersLayers(sub *chunk.SubChunk, air uint32) bool {
 			continue
 		}
 		if seenAir {
-			// A populated layer above an all-air one: compaction would pull it
-			// down into the empty slot.
 			return true
 		}
 	}
 	return false
 }
 
-// allAir reports whether every position of a storage is air.
-//
-// The palette cannot answer this. It keeps an entry for a block that was placed
-// and broken again, and Compact drops such entries before it decides whether a
-// layer is empty, so going by palette length called the layer occupied and let
-// Compact remove it.
+// allAir reports whether every position of a storage is air. A palette longer
+// than one entry does not prove otherwise: it keeps entries for blocks that
+// were removed again, which Compact drops before testing for emptiness.
 func allAir(st *chunk.PalettedStorage, air uint32) bool {
 	if st.Palette().Len() == 1 {
 		return st.At(0, 0, 0) == air

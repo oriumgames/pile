@@ -10,25 +10,17 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// decodeLimit is the --max-decoded flag: the ceiling on the live decoded state
-// one file may produce, in bytes.
+// decodeLimit is the --max-decoded flag: a ceiling in bytes on the live decoded
+// state one file may produce. Every command that decodes chunks takes it,
+// because its argument may be an untrusted file. A refused file fails with
+// format.ErrDecodeBudget, which does not wrap format.ErrCorrupt.
 //
-// Every command that decodes chunk content takes it, because every command's
-// argument can be a file somebody sent you and the format's own ceilings are
-// set at what it can represent rather than at what a workstation wants to
-// spend. A file refused under it fails with format.ErrDecodeBudget, which does
-// not wrap format.ErrCorrupt: the file is bigger than you asked for, not
-// broken.
-//
-// Zero, the default, is the format's ceiling. There is deliberately no
-// non-zero default: picking one would make the tool refuse worlds an operator
-// legitimately has, and would do it silently.
+// Zero, the default, is the format's own ceiling. A lower default would refuse
+// worlds an operator legitimately has.
 type decodeLimit struct{ max *int64 }
 
-// addDecodeLimit registers --max-decoded on a flag set. The value takes a
-// size suffix because the number is otherwise unreadable: nobody types
-// 268435456 and sees a quarter of a gigabyte, and a ceiling nobody can read is
-// a ceiling nobody checks.
+// addDecodeLimit registers --max-decoded on a flag set. The value takes a size
+// suffix, such as 256MiB, to keep it readable.
 func addDecodeLimit(fs *flag.FlagSet) decodeLimit {
 	d := decodeLimit{max: new(int64)}
 	fs.Var(sizeValue{d.max}, "max-decoded",

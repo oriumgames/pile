@@ -9,9 +9,8 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 )
 
-// TestSolidMetadataSaveIsRetried: with no columns the metadata is the only
-// thing that makes a dimension worth saving, so a failed save has to leave it
-// pending.
+// TestSolidMetadataSaveIsRetried: a failed save of a world without columns
+// leaves the metadata pending.
 func TestSolidMetadataSaveIsRetried(t *testing.T) {
 	dir := t.TempDir()
 	p := mustOpen(t, dir)
@@ -35,8 +34,8 @@ func TestSolidMetadataSaveIsRetried(t *testing.T) {
 }
 
 // TestSettingsMutexIsNotTakenUnderTheProviderLock: dragonfly's tick loads a
-// chunk while it holds the settings mutex, so anything that waits for that
-// mutex must not hold the provider lock the load needs.
+// chunk while it holds the settings mutex, so waiting for that mutex under the
+// provider lock would deadlock.
 func TestSettingsMutexIsNotTakenUnderTheProviderLock(t *testing.T) {
 	dir := t.TempDir()
 	p := mustOpen(t, dir)
@@ -84,9 +83,9 @@ func TestSettingsMutexIsNotTakenUnderTheProviderLock(t *testing.T) {
 	}
 }
 
-// TestSettingsReplacedDuringASaveAreSaved: the settings are encoded without the
-// provider lock, so the save must notice that they were replaced meanwhile
-// rather than mark the new ones saved.
+// TestSettingsReplacedDuringASaveAreSaved: settings are encoded without the
+// provider lock, so a save must not mark settings saved that replaced them
+// meanwhile.
 func TestSettingsReplacedDuringASaveAreSaved(t *testing.T) {
 	dir := t.TempDir()
 	p := mustOpen(t, dir)

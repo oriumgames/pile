@@ -13,52 +13,30 @@ import (
 
 // Shared zstd machinery.
 //
-// klauspost sizes a decoder's working set by its configured concurrency and
-// holds it for the decoder's lifetime, so a process-wide decoder built with
-// GOMAXPROCS concurrency keeps one full window-sized history buffer per core
-// from its first use until the process exits: eight cores decoding whole solid
-// bodies retained 195 MiB of it. DecodeAll is one-shot and carries nothing
-// between calls, so none of that is ever read again.
-//
-// Decoders are therefore built with concurrency 1 and lent from pools. Only as
-// many exist as there are decodes actually running, and the collector reclaims
-// the idle ones. Concurrency 1 without the pool would serialise every decode
-// in the process, which is why the pool is here and not just the option.
-//
-// Encoders stay shared instead of pooled. They are built late, so a process
-// that only reads never constructs one, but rebuilding a CompressionBest
-// encoder costs a megabyte of allocation and several milliseconds, and a
-// server saves far too often to pay that per save.
+// A decoder holds buffers sized by its concurrency for its whole lifetime,
+// although DecodeAll carries nothing between calls. Decoders therefore have
+// concurrency 1 and are lent from pools: only as many exist as decodes are
+// running, and the collector reclaims idle ones. Without the pool, concurrency
+// 1 would serialise every decode in the process.
 
-// Decoded-size ceilings. A hostile frame can declare a huge content size and
-// zstd preallocates it, so the cap must be low enough that a few concurrent
-// hostile inputs cannot exhaust memory, yet above any legitimate payload:
-// a solid body holds a whole (small-world) dimension, an indexed frame holds
-// one chunk record, palette segment, metadata blob or directory.
+// Decoded-size ceilings (§8). A hostile frame can declare a huge content size
+// and zstd preallocates it, so the caps are low enough that a few concurrent
+// hostile inputs cannot exhaust memory.
 const (
 	maxDecodedBody = 512 << 20
-	// maxDecodedFrame covers record, palette and metadata frames, which each
-	// hold a single chunk's worth of data.
+	// maxDecodedFrame covers record, palette and metadata frames.
 	maxDecodedFrame = 64 << 20
-	// maxDecodedDirectory is larger: one directory describes every chunk in
-	// the file, and it bounds maxDirEntries.
+	// maxDecodedDirectory is larger: one directory describes every chunk.
 	maxDecodedDirectory = 512 << 20
-	// maxZstdWindow bounds the window a frame may ask a decoder to hold. The
-	// decoded-size ceilings bound the output, not the memory needed to produce
-	// it, so without this a small frame can still demand an arbitrary window.
-	// Pile's own frames never need more: a record is one chunk and a body is
-	// written in one pass.
+	// maxZstdWindow bounds the window a frame may ask a decoder to hold, which
+	// the decoded-size ceilings do not (§2.5).
 	maxZstdWindow = 8 << 20
 )
 
-// lazyEncoder serves one encoder configuration process-wide, building the
-// encoder on first use.
-//
-// Encoders are shared rather than pooled: EncodeAll is safe for concurrent
-// use, and rebuilding a CompressionBest encoder costs about a megabyte of
-// allocation, which a server that saves regularly would pay on every save.
-// Building it late is what keeps a reader cheap, since a process that only
-// opens and reads worlds never constructs one at all.
+// lazyEncoder serves one encoder configuration process-wide. Encoders are
+// shared rather than pooled because EncodeAll is safe for concurrent use and
+// rebuilding one per save is expensive. It is built on first use, so a process
+// that only reads never constructs one.
 type lazyEncoder struct {
 	level zstd.EncoderLevel
 	conc  int
@@ -81,8 +59,8 @@ func (p *lazyEncoder) encodeAll(src, dst []byte) []byte {
 		}
 		e, err := zstd.NewWriter(nil, opts...)
 		if err != nil {
-			// Static options, and any dictionary was parsed when the encoder
-			// was registered, so no caller input reaches this.
+			// The options are static and any dictionary was parsed on
+			// registration, so no caller input reaches this.
 			panic("pile: create zstd encoder: " + err.Error())
 		}
 		p.enc = e
@@ -97,9 +75,9 @@ type decPool struct {
 	pool      sync.Pool
 }
 
-// decodeAll decompresses src, appending the result to dst. A decoder is
-// returned to the pool even when the input was rejected: DecodeAll releases
-// its block decoder on every path, so a failed decode leaves nothing behind.
+// decodeAll decompresses src, appending the result to dst. The decoder is
+// pooled again even after an error, because DecodeAll releases its block
+// decoder on every path.
 func (p *decPool) decodeAll(src, dst []byte) ([]byte, error) {
 	d, _ := p.pool.Get().(*zstd.Decoder)
 	if d == nil {
@@ -169,9 +147,8 @@ func sharedEncoder(level CompressionLevel, fast bool) *lazyEncoder {
 }
 
 // sharedDecoderFor returns the decoder pool bounding decoded output at
-// maxMemory. Keying on the ceiling shares one pool between uses whose limits
-// genuinely agree (a solid body and an indexed directory) without ever letting
-// a stricter ceiling be served by a decoder that would allocate past it.
+// maxMemory. Pools are keyed by ceiling, so a stricter limit is never served by
+// a decoder that would allocate past it.
 func sharedDecoderFor(maxMemory uint64) *decPool {
 	decMu.Lock()
 	defer decMu.Unlock()
@@ -186,24 +163,15 @@ func sharedDecoderFor(maxMemory uint64) *decPool {
 // sharedDecoder returns the decoder pool for whole solid bodies.
 func sharedDecoder() *decPool { return sharedDecoderFor(maxDecodedBody) }
 
-// sharedFrameDecoder returns the decoder pool for indexed frames, which are
-// far smaller than a whole body and capped accordingly.
+// sharedFrameDecoder returns the decoder pool for indexed data frames.
 func sharedFrameDecoder() *decPool { return sharedDecoderFor(maxDecodedFrame) }
 
-// sharedDirectoryDecoder returns the decoder pool for indexed directory
-// frames, which are bounded separately from record frames.
+// sharedDirectoryDecoder returns the decoder pool for indexed directory frames.
 func sharedDirectoryDecoder() *decPool { return sharedDecoderFor(maxDecodedDirectory) }
 
 // dictCodec holds the codecs for one shared dictionary at one compression
-// level.
-//
-// Every open indexed handle used to build a private dictionary encoder and
-// decoder, measured at 11 MiB per handle that writes a frame, paid again for
-// each dimension of a world and again for the handle a compaction opens over
-// the file it just wrote. Keying on the dictionary makes that cost belong to
-// the dictionary instead of to the handle, and the encoder is built only when
-// a frame is actually compressed: opening a dictionary world read-only now
-// costs one parsed dictionary and no encoder at all.
+// level. Handles on the same dictionary share it, and the encoder is built only
+// when a frame is compressed.
 type dictCodec struct {
 	enc *lazyEncoder
 	dec *decPool
@@ -215,24 +183,11 @@ type dictKey struct {
 	hash  uint64
 }
 
-// Bounds for the dictionary codec cache.
-//
-// The key is the dictionary's own bytes, and a file supplies those: opening a
-// hostile indexed file installs a codec for whatever dictionary it carries, up
-// to maxDictLen. Memoizing without a bound made that permanent, so a sequence
-// of files carrying distinct dictionaries pinned one megabyte each for the
-// life of the process and nothing ever gave it back.
-//
-// The count is a working set. A process meets one dictionary per compacted
-// file per compression level, so sixteen covers a world's three dimensions,
-// the second handle a compaction opens over each, and room to spare; a
-// dictionary this package trains is at most 16 KiB, so sixteen of those is a
-// quarter of a megabyte. The byte budget is what keeps the count meaningful
-// against a file that carries the largest dictionary the format allows: at
-// maxDictLen the two bounds bind at the same point.
-//
-// Missing costs one dictionary parse on the next open of a file using it. A
-// handle already holding the codec is unaffected — see sharedDictCodec.
+// Bounds for the dictionary codec cache. Files supply the dictionaries, so
+// without a bound a sequence of hostile files would pin memory for the life of
+// the process. Sixteen entries cover a world's three dimensions and the second
+// handle a compaction opens over each. At maxDictLen the two bounds bind at the
+// same point. A miss costs one dictionary parse on the next open.
 const (
 	dictCacheEntries = 16
 	dictCacheBytes   = 16 << 20
@@ -243,35 +198,29 @@ var (
 	dictCodecs = lru.New[dictKey, *dictCodec](dictCacheEntries, dictCacheBytes, dictCodecWeight)
 )
 
-// dictCodecWeight is what a cached codec keeps alive: the dictionary bytes,
-// which both the decoder pool and the lazy encoder hold a reference to, plus a
-// fixed allowance for the structs around them. The parsed decoders live in a
-// sync.Pool the collector empties, so they are not part of the standing cost.
+// dictCodecWeight is what a cached codec keeps alive: the dictionary bytes plus
+// an allowance for the structs. Parsed decoders live in a sync.Pool the
+// collector empties, so they are not counted.
 func dictCodecWeight(c *dictCodec) int { return len(c.dec.dict) + 512 }
 
-// sharedDictCodec returns the codecs for a dictionary at a compression level.
-// Codecs are shared by dictionary content, so any number of handles on one
-// dictionary hold one copy of it.
+// sharedDictCodec returns the codecs for a dictionary at a compression level,
+// or an error if the dictionary does not parse.
 //
-// The cache is bounded, and eviction is safe because it only unlinks: a caller
-// that already has the *dictCodec keeps it alive through its own reference and
-// goes on decoding through it after the cache has forgotten it. Nothing is
-// closed here, and nothing may be: a codec is in use by whoever asked for it,
-// and the cache has no way to know when they are done.
+// The cache is bounded, and eviction only unlinks: a caller keeps its codec
+// alive through its own reference. Never close an evicted codec, because the
+// cache cannot know who still uses it.
 func sharedDictCodec(dict []byte, level CompressionLevel) (*dictCodec, error) {
 	k := dictKey{level: zstdLevel(level), size: len(dict), hash: xxhash.Sum64(dict)}
 	dictMu.Lock()
 	defer dictMu.Unlock()
-	// The hash finds the entry and the bytes decide. xxHash64 is keyless, so a
-	// file can carry a dictionary forged to collide with a trusted world's, and
-	// a hit on the hash alone would decode that world with the wrong one.
+	// The bytes decide, not the hash: xxHash64 is keyless, so a file can carry
+	// a dictionary forged to collide with a trusted world's.
 	if c, ok := dictCodecs.Get(k); ok && bytes.Equal(c.dec.dict, dict) {
 		return c, nil
 	}
 	dec := &decPool{maxMemory: maxDecodedFrame, dict: dict}
-	// Build the first decoder eagerly rather than on first read: a dictionary
-	// that does not parse has to be refused where it is installed, not at some
-	// later read of a frame that already depends on it.
+	// Build the first decoder now, so a dictionary that does not parse is
+	// refused here and not at a later read.
 	d, err := dec.newDecoder()
 	if err != nil {
 		return nil, fmt.Errorf("pile: create dict decoder: %w", err)

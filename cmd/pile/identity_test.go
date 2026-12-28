@@ -9,15 +9,8 @@ import (
 	"github.com/oriumgames/pile"
 )
 
-// TestHashIsIndependentOfModeAndCompression is the claim the command exists to
-// make, and the one that could quietly be false.
-//
-// The readme says a file hash is a map version. That is only useful if the hash
-// depends on the content and nothing else -- not on the compressor, the
-// compression level, or whether the world is stored solid or indexed. Hashing
-// the stored bytes would fail all three; ContentHash is defined as decode and
-// re-encode canonically for exactly this reason, and this test is what says the
-// command actually delivers it.
+// TestHashIsIndependentOfModeAndCompression: the hash depends on the content
+// only, not on the compressor, the compression level or the storage mode.
 func TestHashIsIndependentOfModeAndCompression(t *testing.T) {
 	reg := testRegistry(t)
 	limit := decodeLimit{}
@@ -50,8 +43,7 @@ func TestHashIsIndependentOfModeAndCompression(t *testing.T) {
 		t.Errorf("the file mode changed the identity: %v vs %v", base, got)
 	}
 
-	// A different world must not collide, or the test above would pass on a
-	// hash that ignores content entirely.
+	// A hash that ignored the content would pass the checks above.
 	other := t.TempDir()
 	buildWorldB(t, other)
 	if got, err := hashTarget(other, reg, limit); err != nil {
@@ -62,7 +54,7 @@ func TestHashIsIndependentOfModeAndCompression(t *testing.T) {
 }
 
 // copyWorldWith rewrites a world into dst through a provider opened with opts,
-// so the content is identical and the stored bytes are not.
+// giving the same content in different bytes.
 func copyWorldWith(t *testing.T, src, dst string, reg world.BlockRegistry, opts ...pile.Option) {
 	t.Helper()
 	in, err := pile.Open(src, pile.Registry(reg), pile.ReadOnly())
@@ -91,8 +83,7 @@ func copyWorldWith(t *testing.T, src, dst string, reg world.BlockRegistry, opts 
 }
 
 // TestHashRefusesALoneIndexedFile: an indexed file has no canonical bytes of
-// its own, so hashing one on its own would answer a question the format does
-// not define. It has to say so rather than return something.
+// its own (§5), so hashing one outside its world is an error.
 func TestHashRefusesALoneIndexedFile(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -109,13 +100,8 @@ func TestHashRefusesALoneIndexedFile(t *testing.T) {
 	}
 }
 
-// TestSnapshotRoundTrip drives the four snapshot commands as a user would: take
-// one, list it, change the world, roll back, and find the change gone.
-//
-// The rollback half matters more than it looks. The provider's Rollback used to
-// delete the dimension files, rename the snapshot's over them, and only then
-// read the result -- so a snapshot that did not load left the world
-// permanently unopenable. This walks the whole path.
+// TestSnapshotRoundTrip takes a snapshot, lists it, changes the world, rolls
+// back and finds the change gone.
 func TestSnapshotRoundTrip(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -141,7 +127,6 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("snapshots = %v, want [clean]", names)
 	}
 
-	// Change the world.
 	buildWorldB(t, dir)
 	changed, err := hashTarget(dir, reg, decodeLimit{})
 	if err != nil {
@@ -162,8 +147,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		t.Errorf("rollback did not restore the world: %v, want %v", after, before)
 	}
 
-	// The rollback kept the pre-rollback state, so a wrong snapshot is
-	// recoverable from.
+	// The state before the rollback was kept as a snapshot.
 	p, err = pile.Open(dir, pile.Registry(reg), pile.ReadOnly())
 	if err != nil {
 		t.Fatal(err)

@@ -17,20 +17,11 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// Crash durability for indexed mode.
-//
-// §5.6: "A torn write therefore loses at most the work since the last
-// checkpoint." Stated as an invariant a test can hold: after a crash at any
-// point during a checkpoint, the file opens, and what it opens to is either
-// the checkpoint that was already durable or the one being written — never a
-// mixture of the two and never an unreadable file.
-//
-// The two crash models live in faultfs_test.go. This file drives them over
-// every write position a checkpoint has.
+// Crash durability for indexed mode (§5.6): after a crash at any point in a
+// checkpoint the file opens to the durable checkpoint or the one being written, never
+// a mixture. The crash models are in faultfs_test.go.
 
-// tinyColumn is a one-block column. Record frames have to be small here
-// because the suite walks every byte of every write, and a full test column
-// costs a few thousand file rebuilds on its own.
+// tinyColumn is a one-block column: the suite walks every byte of every write.
 func tinyColumn(t testing.TB, reg world.BlockRegistry, x, z int32, r uint32) Column {
 	t.Helper()
 	ch := chunk.New(reg, overworldRange)
@@ -58,9 +49,8 @@ func (s worldState) equal(o worldState) bool {
 		s.settings == o.settings && s.userData == o.userData
 }
 
-// captureState opens a file and reads everything out of it. It fails the test
-// if the file does not open or any column does not decode: "never something
-// unopenable" is half of the claim under test.
+// captureState opens a file and reads everything, failing if it will not open or any
+// column will not decode.
 func captureState(t *testing.T, path string, reg world.BlockRegistry, what string) worldState {
 	t.Helper()
 	w, err := OpenIndexed(path, reg, true)
@@ -137,10 +127,7 @@ func crashScenarios(t *testing.T) []crashScenario {
 		{name: "compressed", opts: Options{Compression: CompressionDefault}, prepare: prepare, mutate: full},
 		{name: "uncompressed", opts: Options{Compression: CompressionNone}, prepare: prepare, mutate: full},
 		{
-			// A checkpoint that only replaces a record: no new palette entry, no
-			// metadata change. The directory and footer are the whole of it, and
-			// the record it supersedes is still on disk, so a crash here is the
-			// case where two complete records compete.
+			// Only a record is replaced, so two complete records compete.
 			name: "overwrite-only",
 			opts: Options{Compression: CompressionDefault},
 			prepare: func(t *testing.T, w *IndexedWorld) {
@@ -182,10 +169,8 @@ func (sc crashScenario) prepared(t *testing.T, reg world.BlockRegistry) ([]byte,
 	return img, captureState(t, path, reg, "prepared file")
 }
 
-// runMutation restores the prepared image at path, opens it on f (which the
-// caller has wrapped), runs the mutation and closes the raw handle. The
-// IndexedWorld is deliberately never Closed: a crashed process does not get to
-// run a shutdown checkpoint.
+// runMutation restores the image, opens it on f and runs the mutation. The world is
+// never Closed, since a crashed process runs no shutdown checkpoint.
 func (sc crashScenario) runMutation(t *testing.T, path string, pre []byte, reg world.BlockRegistry, wrap func(*os.File) *crashFile) *crashFile {
 	t.Helper()
 	if err := os.WriteFile(path, pre, 0o600); err != nil {
@@ -208,14 +193,8 @@ func (sc crashScenario) runMutation(t *testing.T, path string, pre []byte, reg w
 	return cf
 }
 
-// TestCheckpointTornWriteExhaustive crashes the process at every byte position
-// of every write a checkpoint issues, and at every fsync and truncate, and
-// requires the file that is left to open at either the old checkpoint or the
-// new one.
-//
-// Exhaustive is meant literally: for a write of n bytes it runs n+1 crashes,
-// one per prefix length, not a sample. The record frames are one-block columns
-// precisely so that this stays affordable.
+// TestCheckpointTornWriteExhaustive crashes at every byte of every checkpoint write,
+// and at every fsync and truncate; the file must open at the old or new checkpoint.
 func TestCheckpointTornWriteExhaustive(t *testing.T) {
 	reg := testRegistry(t)
 	for _, sc := range crashScenarios(t) {
@@ -224,8 +203,7 @@ func TestCheckpointTornWriteExhaustive(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "world.pile")
 
-			// A fault-free run: the operation trace to crash inside, and the
-			// state the new checkpoint is supposed to reach.
+			// Fault-free run for the trace and the target state.
 			rec := sc.runMutation(t, path, pre, reg, recordFile)
 			newState := captureState(t, path, reg, "uninterrupted checkpoint")
 			if newState.equal(oldState) {
@@ -237,10 +215,7 @@ func TestCheckpointTornWriteExhaustive(t *testing.T) {
 
 			positions := 0
 			for i, op := range rec.ops {
-				// Every prefix length for a write, including the empty one (the
-				// write never reached the disk) and the whole of it (the write
-				// landed and the process died immediately after). Non-write
-				// operations have exactly one crash position.
+				// Every prefix length including none and all; other ops have one crash position.
 				for p := 0; p <= op.n(); p++ {
 					positions++
 					sc.runMutation(t, path, pre, reg, func(f *os.File) *crashFile {
@@ -259,13 +234,8 @@ func TestCheckpointTornWriteExhaustive(t *testing.T) {
 	}
 }
 
-// TestCheckpointSurvivesUnsyncedWriteLoss is the other half of the crash
-// model. A prefix of the byte stream is not the only thing a crash can leave:
-// writes issued since the last successful fsync may reach the platter in any
-// order, or not at all. This drives every subset of every in-flight group.
-//
-// It is what makes the "fsync before the footer" ordering of §5.6 testable at
-// all — under a prefix model the ordering is unobservable, because a prefix
+// TestCheckpointSurvivesUnsyncedWriteLoss drops every subset of the writes since the
+// last fsync, the model that makes §5.6's fsync-before-footer ordering testable.
 // containing the footer contains everything written before it.
 func TestCheckpointSurvivesUnsyncedWriteLoss(t *testing.T) {
 	reg := testRegistry(t)
@@ -314,10 +284,8 @@ func TestCheckpointSurvivesUnsyncedWriteLoss(t *testing.T) {
 	}
 }
 
-// TestCrashedCheckpointLeavesAWritableFile: recovering is not enough if the
-// recovered file cannot be written to again. After a crash at every write
-// position, reopening read-write and checkpointing must succeed and must keep
-// whatever the recovery adopted.
+// TestCrashedCheckpointLeavesAWritableFile: after a crash at any write position,
+// reopening and checkpointing must succeed and keep what recovery adopted.
 func TestCrashedCheckpointLeavesAWritableFile(t *testing.T) {
 	reg := testRegistry(t)
 	sc := crashScenarios(t)[0]
@@ -360,11 +328,8 @@ func TestCrashedCheckpointLeavesAWritableFile(t *testing.T) {
 	}
 }
 
-// TestCheckpointRetriesAfterTransientWriteFailure covers the other kind of
-// filesystem failure: the write fails but the process lives on. A full disk
-// that is then emptied, or one bad sector, must leave a world that saves
-// cleanly on the next attempt — and the file it produces must end at its own
-// footer, or reopening it reports a recovery that nothing damaged.
+// TestCheckpointRetriesAfterTransientWriteFailure: a write that fails while the
+// process lives must leave a world that saves cleanly and ends at its own footer.
 func TestCheckpointRetriesAfterTransientWriteFailure(t *testing.T) {
 	reg := testRegistry(t)
 	sc := crashScenarios(t)[0]
@@ -375,8 +340,7 @@ func TestCheckpointRetriesAfterTransientWriteFailure(t *testing.T) {
 	newState := captureState(t, path, reg, "uninterrupted checkpoint")
 
 	for i, op := range rec.ops {
-		// A whole write that still reports failure is the position that matters:
-		// it is the one that leaves bytes past the writer's logical end.
+		// A full write reporting failure leaves bytes past the logical end.
 		for _, p := range []int{0, op.n() / 2, op.n()} {
 			if op.n() == 0 && p != 0 {
 				continue
@@ -432,16 +396,11 @@ func opKinds(ops []fsOp) []string {
 
 // Recovery paths.
 //
-// §5.6 gives recovery three ways to reach a checkpoint — the footer at EOF,
-// the backward scan for `ELIP`, and the `prevFooter` chain — and one rule for
-// choosing between them: the newest candidate that validates completely wins,
-// and a candidate whose referenced frames fail validation falls back to the
-// next older one. These drive each of those in turn.
+// §5.6 recovery reaches checkpoints by the EOF footer, the backward scan and the
+// prevFooter chain, adopting the newest that validates completely.
 
-// TestRecoveryFollowsPrevFooterChain builds a file whose newest checkpoints all
-// reference one damaged shared frame, and enough of them that the backward
-// scan's 64-candidate cap is spent before it reaches a good one. Only the
-// prevFooter chain can get there.
+// TestRecoveryFollowsPrevFooterChain spends the scan's 64-candidate cap on damaged
+// checkpoints, so only the prevFooter chain reaches a good one.
 func TestRecoveryFollowsPrevFooterChain(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "world.pile")
@@ -468,8 +427,7 @@ func TestRecoveryFollowsPrevFooterChain(t *testing.T) {
 	if err := w.SetMeta(meta2, []byte("doomed")); err != nil {
 		t.Fatal(err)
 	}
-	// One past the scan's candidate cap, so the scan cannot reach the good
-	// checkpoint even after every candidate it does find is rejected.
+	// Past the scan's candidate cap.
 	const doomed = 70
 	if doomed <= 64 {
 		t.Fatal("the run of doomed checkpoints must exceed footerCandidates' cap")
@@ -567,16 +525,9 @@ func TestRecoveryRejectsFooterWhoseHashFails(t *testing.T) {
 	}
 }
 
-// TestRecoveryRejectsDirectoryNamingARecordPastEOF: the directory frame's own
-// hash proves only that the directory is the one that was written, not that
-// what it says is true. An entry reaching past the end of the file must take
-// the whole checkpoint down, not a read.
-//
-// The two shapes are separate rules and are refused by separate checks, which
-// is why they are separate cases: an offset outside the file is caught as the
-// offset chain is accumulated, while an offset inside it with a length running
-// past the end is caught only afterwards, and it is the one that costs a
-// four-gigabyte allocation in verifyRecords if it is not.
+// TestRecoveryRejectsDirectoryNamingARecordPastEOF: a valid directory hash proves
+// nothing about its claims. A bad offset and a bad length are refused by separate
+// checks, the latter preventing a huge allocation in verifyRecords.
 func TestRecoveryRejectsDirectoryNamingARecordPastEOF(t *testing.T) {
 	reg := testRegistry(t)
 	for _, tc := range []struct {
@@ -589,8 +540,7 @@ func TestRecoveryRejectsDirectoryNamingARecordPastEOF(t *testing.T) {
 			return e
 		}, "is outside the file"},
 		{"length runs past EOF", func(w *IndexedWorld, e dirEntry) dirEntry {
-			// The offset is a real one inside the file; only the length lies,
-			// and it claims the largest the format can express.
+			// Real offset, maximal length.
 			e.length = maxFrameLen
 			return e
 		}, "out of file bounds"},
@@ -610,8 +560,7 @@ func TestRecoveryRejectsDirectoryNamingARecordPastEOF(t *testing.T) {
 			}
 			goodGen := w.Generation()
 
-			// A real checkpoint — correct hash, correct footer, correct
-			// everything — whose directory names a record that is not there.
+			// A valid checkpoint whose directory names a missing record.
 			if err := w.Store(tinyColumn(t, reg, 1, 0, stone)); err != nil {
 				t.Fatal(err)
 			}
@@ -640,11 +589,8 @@ func TestRecoveryRejectsDirectoryNamingARecordPastEOF(t *testing.T) {
 			if r.ChunkCount() != 1 {
 				t.Fatalf("adopted chunk count %d, want 1", r.ChunkCount())
 			}
-			// Falling back is not the same as refusing it for the right reason.
-			// Reading the record would fail at EOF whatever the directory said,
-			// so without this the bounds checks could both be deleted and the
-			// test would stay green — which is exactly what happened the first
-			// time it was written. Drive the directory in on its own and name
+			// Reading would fail at EOF anyway, so drive the directory alone and require the
+			// bounds check to refuse it.
 			// the check that has to refuse it.
 			r.resetLoadedState()
 			err = r.loadDirectory(forged)
@@ -658,9 +604,8 @@ func TestRecoveryRejectsDirectoryNamingARecordPastEOF(t *testing.T) {
 	}
 }
 
-// TestRecoveryKeepsNewestCheckpointWhenAnOlderLinkIsCorrupt: the fallback must
-// not run backwards. A file whose newest checkpoint is intact opens at it even
-// when an older link in the chain is rubble.
+// TestRecoveryKeepsNewestCheckpointWhenAnOlderLinkIsCorrupt: an intact newest
+// checkpoint is adopted whatever older links hold.
 func TestRecoveryKeepsNewestCheckpointWhenAnOlderLinkIsCorrupt(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "world.pile")
@@ -683,9 +628,7 @@ func TestRecoveryKeepsNewestCheckpointWhenAnOlderLinkIsCorrupt(t *testing.T) {
 	if err := w.closeFile(); err != nil {
 		t.Fatal(err)
 	}
-	// Break the middle checkpoint's footer. Its chain link is what the newest
-	// one names, so a reader that walked the chain before trusting the newest
-	// footer would land on the wrong one.
+	// Damage the middle footer; a reader must trust the newest before walking the chain.
 	flipByte(t, path, footers[1])
 
 	r, err := OpenIndexed(path, reg, true)
@@ -719,13 +662,9 @@ func flipByte(t *testing.T, path string, off int64) {
 	}
 }
 
-// TestFailedStoreLeavesNoTailPastTheFooter: a partial write that the process
-// survives leaves bytes past the writer's logical end, and nothing later
-// necessarily overwrites them — a Store that fails is not followed by a
-// checkpoint at all when nothing else is dirty. The file would then end in
-// bytes that are not a footer, and reopening it would report a recovery from
-// damage that never happened, telling the operator they lost data they did
-// not. appendFrame truncates for that reason.
+// TestFailedStoreLeavesNoTailPastTheFooter: a failed Store may have no checkpoint
+// after it, so appendFrame truncates the partial write, else reopening reports
+// damage that never happened.
 func TestFailedStoreLeavesNoTailPastTheFooter(t *testing.T) {
 	reg := testRegistry(t)
 	stone := rid(t, reg, block.Stone{})
@@ -754,8 +693,7 @@ func TestFailedStoreLeavesNoTailPastTheFooter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fail the first write — the record frame — half way through, and let the
-	// process live. Nothing is dirty afterwards, so no checkpoint follows.
+	// Fail the record write halfway; no checkpoint follows.
 	cf := newTransientFile(f, 0, 24)
 	w2, err := openIndexedOn(cf, path, reg, false)
 	if err != nil {
@@ -787,14 +725,8 @@ func TestFailedStoreLeavesNoTailPastTheFooter(t *testing.T) {
 	}
 }
 
-// TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails: every frame the
-// directory references carries its own xxHash64 (§5.5), so damage to a palette
-// segment, the metadata or the dictionary takes the checkpoint down instead of
-// silently changing world content.
-//
-// The file is uncompressed on purpose. In a compressed one zstd's own frame
-// checksum refuses the damage first, and the directory's hash — the thing under
-// test — is never reached.
+// TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails: shared frames carry their
+// own xxHash64 (§5.5). Uncompressed, so zstd's checksum does not refuse first.
 func TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "world.pile")
@@ -828,9 +760,7 @@ func TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Damage a byte of opaque user data: it changes the frame's hash and
-	// nothing else. Every structural rule the meta frame has still holds, so
-	// the recorded hash is the only thing that can refuse it.
+	// Changes only the frame hash, so nothing else can refuse it.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -853,7 +783,7 @@ func TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails(t *testing.T) {
 	if r.Generation() != goodGen {
 		t.Fatalf("adopted generation %d, want %d", r.Generation(), goodGen)
 	}
-	// And refused for the recorded hash, not for some structural accident.
+	// Refused for the recorded hash.
 	r.resetLoadedState()
 	err = r.loadDirectory(dirRef)
 	if !errors.Is(err, ErrChecksum) {
@@ -861,15 +791,9 @@ func TestRecoveryRejectsCheckpointWhoseSharedFrameHashFails(t *testing.T) {
 	}
 }
 
-// TestCheckpointDoesNotReportSuccessWithAnUnsyncedFooter: a checkpoint is only
-// taken once its footer is durable. If the fsync fails, the retry has to
-// re-sync — and while the disk is still refusing, the retry has to keep saying
-// so.
-//
-// The case that makes this its own mechanism rather than a consequence of the
-// dirty flags is a metadata-only checkpoint. Every other dirty flag is cleared
-// as its frame is written, before the footer sync, so a second Checkpoint would
-// find nothing to do and return success over a footer that is not on the disk.
+// TestCheckpointDoesNotReportSuccessWithAnUnsyncedFooter: a failed footer fsync must
+// keep failing on retry until it syncs. Metadata-only, since other dirty flags clear
+// before the footer sync.
 func TestCheckpointDoesNotReportSuccessWithAnUnsyncedFooter(t *testing.T) {
 	reg := testRegistry(t)
 	stone := rid(t, reg, block.Stone{})
@@ -925,11 +849,8 @@ func TestCheckpointDoesNotReportSuccessWithAnUnsyncedFooter(t *testing.T) {
 	}
 }
 
-// TestCreateIndexedRefusesAnExistingPath: CreateIndexed stages nothing and
-// removes nothing — it creates, and a path that already exists is an error.
-// O_EXCL is what makes that true of a symlink as well, which os.Create would
-// have followed. Compact removes its staging name before calling this, so the
-// flag is the only thing standing behind that removal if it ever races.
+// TestCreateIndexedRefusesAnExistingPath: O_EXCL makes an existing path, symlinks
+// included, an error; Compact's staging name relies on it.
 func TestCreateIndexedRefusesAnExistingPath(t *testing.T) {
 	reg := testRegistry(t)
 	dir := t.TempDir()
@@ -967,8 +888,7 @@ func (f flakyFile) ReadAt(b []byte, off int64) (int, error) {
 	return f.indexedFile.ReadAt(b, off)
 }
 
-// TestReadErrorIsNotDamage: stepping back to an older checkpoint because one
-// read failed loses columns from a file with nothing wrong with it.
+// TestReadErrorIsNotDamage: a failed read must not roll back to an older checkpoint.
 func TestReadErrorIsNotDamage(t *testing.T) {
 	reg := testRegistry(t)
 	path := filepath.Join(t.TempDir(), "w.pile")

@@ -33,9 +33,8 @@ var (
 	benchWorldCache = map[int]*WorldData{}
 )
 
-// benchWorldN builds an n-column world laid out as a 100-wide strip. Fixtures
-// are cached per size because building 10000 columns costs seconds; neither
-// encoding nor decoding mutates a WorldData, so sharing one is safe.
+// benchWorldN builds an n-column world as a 100-wide strip, cached per size. Sharing is
+// safe because encode and decode do not mutate a WorldData.
 func benchWorldN(b *testing.B, n int) *WorldData {
 	b.Helper()
 	benchWorldMu.Lock()
@@ -243,10 +242,8 @@ func BenchmarkIndexedStore(b *testing.B) {
 	}
 }
 
-// BenchmarkIndexedStoreLargePalette stores a column that introduces no new
-// palette entries into a world whose global palette is already large. The
-// per-Store cost must depend on what the column adds, not on how big the
-// palette already is.
+// BenchmarkIndexedStoreLargePalette stores a column with no new entries into a world
+// with a large global palette; the cost must not depend on the palette size.
 func BenchmarkIndexedStoreLargePalette(b *testing.B) {
 	reg := testRegistry(b)
 	path := filepath.Join(b.TempDir(), "bench.pile")
@@ -311,9 +308,7 @@ func BenchmarkIndexedColumn(b *testing.B) {
 	}
 }
 
-// BenchmarkWriteWorldSize measures solid encoding across world sizes. Compared
-// against each other the three points show whether encoding is linear in the
-// column count or carries a super-linear term.
+// BenchmarkWriteWorldSize shows whether solid encoding is linear in the column count.
 func BenchmarkWriteWorldSize(b *testing.B) {
 	reg := testRegistry(b)
 	for _, n := range benchSizes {
@@ -355,9 +350,7 @@ func BenchmarkReadWorldSize(b *testing.B) {
 	}
 }
 
-// BenchmarkWriteWorldCompression separates the zstd cost from the encoding
-// cost. The provider defaults to CompressionBest, which no other benchmark
-// covers.
+// BenchmarkWriteWorldCompression separates zstd cost from encoding cost.
 func BenchmarkWriteWorldCompression(b *testing.B) {
 	reg := testRegistry(b)
 	levels := []struct {
@@ -461,9 +454,8 @@ func BenchmarkIndexedStoreDistinct(b *testing.B) {
 	}
 }
 
-// BenchmarkIndexedCheckpoint measures the append-mode save: one stored column
-// followed by a durable checkpoint (palette segments, directory, footer,
-// fsync). This is what Provider.Save costs in append mode.
+// BenchmarkIndexedCheckpoint measures one store plus a durable checkpoint, the cost of
+// Provider.Save in append mode.
 func BenchmarkIndexedCheckpoint(b *testing.B) {
 	b.ReportAllocs()
 	reg := testRegistry(b)
@@ -487,10 +479,8 @@ func BenchmarkIndexedCheckpoint(b *testing.B) {
 	}
 }
 
-// BenchmarkIndexedCompact measures rewriting the live set into a fresh file,
-// which Close performs automatically past the garbage threshold. Only the
-// first iteration sees garbage; the rest measure the live-set rewrite, which
-// is the term that scales with world size.
+// BenchmarkIndexedCompact measures rewriting the live set. Only the first iteration sees
+// garbage; the rest measure the part that scales with world size.
 func BenchmarkIndexedCompact(b *testing.B) {
 	reg := testRegistry(b)
 	for _, n := range []int{100, 1000} {
@@ -508,9 +498,8 @@ func BenchmarkIndexedCompact(b *testing.B) {
 	}
 }
 
-// BenchmarkOpenIndexed measures opening an existing indexed file: the
-// directory and palette segments are read, chunk data is not. This is the
-// append-mode equivalent of ReadWorld and should be far cheaper.
+// BenchmarkOpenIndexed measures opening an indexed file, which reads the directory and
+// palette segments but no chunk data.
 func BenchmarkOpenIndexed(b *testing.B) {
 	reg := testRegistry(b)
 	for _, n := range []int{100, 1000} {
@@ -535,9 +524,8 @@ func BenchmarkOpenIndexed(b *testing.B) {
 	}
 }
 
-// BenchmarkIndexedColumnRandom reads columns spread across a large file rather
-// than the same hot record, so directory lookup and frame decode are measured
-// without the page cache serving one record repeatedly.
+// BenchmarkIndexedColumnRandom reads columns spread across a large file, so one cached
+// record is not served repeatedly.
 func BenchmarkIndexedColumnRandom(b *testing.B) {
 	b.ReportAllocs()
 	reg := testRegistry(b)
