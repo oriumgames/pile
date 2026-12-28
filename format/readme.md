@@ -121,8 +121,10 @@ that states a rule the implementation already enforces moves no byte and stays
 permitted after the freeze. What is forbidden is changing which files a reader
 accepts, and that shows up as a moved fixture.
 
-The compatibility statement — what v2 guarantees, what is not frozen, and the
-`ContentHash` and threat-model caveats — is in the [root readme](../readme.md).
+What the freeze covers is the bytes and which files a reader accepts, as specified
+in [format.md](format.md). The Go API and the default decode limit are not part of
+it. `ContentHash` does not cover the dimension, and the hashes in a file detect
+corruption, not tampering.
 
 ## Bounding a decode
 
@@ -135,12 +137,12 @@ w, err := format.OpenIndexed(path, reg, true, format.MaxDecodedBytes(64<<20))
 ```
 
 `MaxDecodedBytes` caps the live decoded state a call may produce, counted over
-decoded columns and section storages. §8's own ceilings are set at what the
+columns, sections and their storages, palettes, preserved states, light, entities,
+block entities and scheduled updates. The charges are estimates of live memory. §8's own ceilings are set at what the
 format can represent rather than at what a deployment wants to spend, so this
 is the dial for anything reading files it did not write. Passing nothing, or
-`0`, is the format's ceiling and decodes exactly what a reader without the
-option decodes. A larger value is clamped back down to it: the ceiling can be
-tightened, never raised.
+`0`, selects a default policy of a few gibibytes. A caller may set a lower or a higher
+limit, up to the format's own ceiling.
 
 It is **per handle** for `OpenIndexed` — the directory it keeps resident plus
 one decoded record — because indexed mode decodes a record at a time and a

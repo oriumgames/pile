@@ -569,7 +569,7 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		// what must be clear here.
 		return nil, corruptf("flags 0x%08X are not valid for a structure", h.flags)
 	}
-	body, err := decompressBody(h, stored)
+	body, err := decompressBody(h, stored, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -581,10 +581,15 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 	if len(settings) != 0 {
 		return nil, corruptf("structure metadata must contain only user data")
 	}
+	budget := newStorageBudget(cfg)
+	if err := budget.chargePalette(r); err != nil {
+		return nil, err
+	}
 	rids, unknown, unkStates, err := decodeBlockPalette(r, reg, h.blockVersion)
 	if err != nil {
 		return nil, err
 	}
+	budget.unknownBlocks = unknown
 	// Structures carry no biomes (section 6): the palette must be empty, or
 	// the same structure would have two valid encodings.
 	biomeIDs, _, _, err := decodeBiomePalette(r)
@@ -625,6 +630,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		return nil, corruptf("structure of %d cells cannot fit its presence bitset in %d remaining bytes",
 			cellsWanted, r.remaining())
 	}
+	if err := budget.chargeMeasured(cellsWanted * 8); err != nil {
+		return nil, err
+	}
 	s, err := NewStructureData(size)
 	if err != nil {
 		return nil, corruptf("%v", err)
@@ -645,7 +653,6 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 	}
 
 	air := reg.AirRuntimeID()
-	budget := newStorageBudget(cfg)
 	// The same blob source a world record reads through, and for the same two
 	// reasons. §3.4 assigns ids in first-use order over the stream of stored
 	// units, which for a structure is its ascending cells and their ascending
@@ -681,6 +688,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		if err := budget.charge(layerN); err != nil {
 			return nil, err
 		}
+		if err := budget.chargeMeasured(sectionBytes); err != nil {
+			return nil, err
+		}
 		// Resolve the cell's layers first, so the canonical rules a world
 		// section obeys can be applied to the cell that is a structure's
 		// equivalent of one.
@@ -688,6 +698,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		for range layerN {
 			cb, err := src(r)
 			if err != nil {
+				return nil, err
+			}
+			if err := budget.chargeBlob(cb, unknown); err != nil {
 				return nil, err
 			}
 			cellBlobs = append(cellBlobs, cb)
@@ -718,6 +731,11 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 
 	beN, err := r.count(maxPerChunk, "block entity")
 	if err != nil {
+		return nil, err
+	}
+	// Charged like a chunk record's collections, but only under an explicit
+	// limit: the default never counted them for a structure.
+	if err := budget.chargeMeasured(int64(beN) * entryBytes); err != nil {
 		return nil, err
 	}
 	var prevBE *[3]int32
@@ -753,6 +771,9 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 		if err != nil {
 			return nil, err
 		}
+		if err := budget.chargeNBT(blob); err != nil {
+			return nil, err
+		}
 		data, err := unmarshalNBT(blob)
 		if err != nil {
 			return nil, err
@@ -763,9 +784,15 @@ func ReadStructure(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*S
 	if err != nil {
 		return nil, err
 	}
+	if err := budget.chargeMeasured(int64(entN) * entryBytes); err != nil {
+		return nil, err
+	}
 	for range entN {
 		blob, err := r.blob()
 		if err != nil {
+			return nil, err
+		}
+		if err := budget.chargeNBT(blob); err != nil {
 			return nil, err
 		}
 		data, err := unmarshalNBT(blob)

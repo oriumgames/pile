@@ -202,6 +202,13 @@ type IndexedWorld struct {
 	// the Column is dropped. That is exactly indexed mode's memory contract:
 	// directory, palettes, and one record at a time.
 	decodedByteCeiling int64
+	// measured mirrors storageBudget.measured: the caller set the ceiling, so
+	// the palettes this handle retains count against it as well.
+	measured bool
+	// paletteBytes is what the retained palettes were charged at open.
+	paletteBytes int64
+	// damage is why a newer checkpoint was passed over at open; see Damage.
+	damage error
 }
 
 // recordBudget is the budget for decoding one record: §8's storage ceiling, and
@@ -214,12 +221,15 @@ type IndexedWorld struct {
 // lock, so the budget is snapshotted alongside the palettes rather than taken
 // off the struct once the lock is gone.
 func (w *IndexedWorld) recordBudget() *storageBudget {
-	left := max(w.decodedByteCeiling-int64(len(w.dir))*columnBytes,
+	left := max(w.decodedByteCeiling-int64(len(w.dir))*columnBytes-w.paletteBytes,
 		// The directory alone has reached the ceiling. One column is charged
 		// before a record is parsed, so any value below columnBytes refuses at
 		// the first charge; zero would be read as "no ceiling resolved".
 		1)
-	return &storageBudget{limit: maxDecodedStorages, byteLimit: left}
+	return &storageBudget{
+		limit: maxDecodedStorages, byteLimit: left, measured: w.measured,
+		unknownBlocks: w.unknown, unknownBiomes: w.biomeUnknown,
+	}
 }
 
 // frameRef locates a stored frame and authenticates it: every frame the
@@ -360,7 +370,8 @@ func openIndexedOn(f indexedFile, path string, reg world.BlockRegistry, readOnly
 		_ = f.Close()
 		return nil, err
 	}
-	w.decodedByteCeiling = newReadConfig(opts).decodedByteCeiling()
+	cfg := newReadConfig(opts)
+	w.decodedByteCeiling, w.measured = cfg.decodedByteCeiling(), cfg.explicit()
 	if err := w.load(); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -589,6 +600,7 @@ func (w *IndexedWorld) resetLoadedState() {
 	w.footerPending = false
 	w.checkpointPending = false
 	w.recovered = false
+	w.paletteBytes = 0
 	w.settings, w.userData = nil, nil
 	// The codecs are shared process-wide and keyed by the dictionary, so this
 	// handle only drops its reference: closing them would break every other
@@ -685,6 +697,8 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 		w.recoveryLeft = w.recoveryBudget
 	}
 	err := error(corruptf("no valid checkpoint footer found"))
+	w.damage = nil
+	var damage error
 	for _, c := range cands {
 		w.resetLoadedState()
 		if lerr := w.loadDirectory(c.dirRef); lerr != nil {
@@ -704,6 +718,12 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 				// let the caller widen the ceiling or decline the file.
 				break
 			}
+			if !damagedContent(lerr) {
+				break
+			}
+			if damage == nil {
+				damage = lerr
+			}
 			continue
 		}
 		// A checkpoint is only adopted if every record it references is
@@ -711,6 +731,12 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 		// over an older one whose copy of that record is still good.
 		if lerr := w.verifyRecords(); lerr != nil {
 			err = lerr
+			if !damagedContent(lerr) {
+				break
+			}
+			if damage == nil {
+				damage = lerr
+			}
 			continue
 		}
 		w.generation = c.gen
@@ -721,10 +747,22 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 		// its hash, or a checkpoint whose frames are damaged. Anything else
 		// under-reports the loss to the caller.
 		w.recovered = c.off != w.end-footerSize
+		w.damage = damage
 		return nil
 	}
 	w.resetLoadedState()
 	return err
+}
+
+// damagedContent reports whether an error says the file's bytes are wrong, as
+// opposed to the read itself having failed. Recovery steps back past the first
+// and must not step back past the second: a disk that errors once would
+// otherwise cost the caller every column stored since an older checkpoint, on
+// a file with nothing wrong with it. A read past the end of the file is
+// missing content, which is damage.
+func damagedContent(err error) bool {
+	return errors.Is(err, ErrCorrupt) || errors.Is(err, ErrChecksum) || errors.Is(err, ErrUnsupportedVersion) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // footerCand is a structurally valid footer candidate.
@@ -1149,6 +1187,9 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 		if err != nil {
 			return err
 		}
+		if err := w.chargePalette(sr); err != nil {
+			return err
+		}
 		segRids, segUnknown, segStates, err := decodeBlockPalette(sr, w.reg, int32(segVersion))
 		if err != nil {
 			return err
@@ -1209,6 +1250,9 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 			return fmt.Errorf("pile: read biome palette segment: %w", err)
 		}
 		sr := &reader{b: body}
+		if err := w.chargePalette(sr); err != nil {
+			return err
+		}
 		segIDs, segUnknown, segNames, err := decodeBiomePalette(sr)
 		if err != nil {
 			return err
@@ -1248,6 +1292,21 @@ func (w *IndexedWorld) finishDirectory(r *reader) error {
 				w.biomeIdx[name] = idx
 			}
 		}
+	}
+	return nil
+}
+
+// chargePalette holds a palette segment to the caller's ceiling before it is
+// built. The handle keeps every segment for as long as it is open, so they are
+// paid for next to the directory and come out of what a record may use.
+func (w *IndexedWorld) chargePalette(r *reader) error {
+	if !w.measured {
+		return nil
+	}
+	w.paletteBytes += paletteCost(r)
+	if n := int64(len(w.dir))*columnBytes + w.paletteBytes; n > w.decodedByteCeiling {
+		return fmt.Errorf("%w: directory and palettes need %d bytes, the caller's limit is %d",
+			ErrDecodeBudget, n, w.decodedByteCeiling)
 	}
 	return nil
 }
@@ -1888,6 +1947,22 @@ func (w *IndexedWorld) SetMeta(settings, userData []byte) error {
 	w.settings, w.userData = cloneBytes(settings), cloneBytes(userData)
 	w.metaDirty = true
 	return nil
+}
+
+// Damage reports why opening the file passed over a newer, completely written
+// checkpoint, or nil if it did not.
+//
+// It separates the two things Recovered covers. A torn write leaves an
+// incomplete checkpoint at the end of the file, and stepping back past it loses
+// only work that was never durable. Damage means a checkpoint that was durable
+// names a frame that no longer matches its hash. The adopted state may then be
+// far older than the file, or empty, while the columns it no longer names are
+// mostly still intact in the file, counted as garbage. Compacting a world in
+// this state destroys them.
+func (w *IndexedWorld) Damage() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.damage
 }
 
 // Recovered reports whether opening the file had to fall back to an older

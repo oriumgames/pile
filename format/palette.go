@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -559,10 +560,64 @@ func resolveState(e parsedState, reg world.BlockRegistry, blockVersion int32) (u
 	if e.version != 0 {
 		blockVersion = e.version // preserved state: upgrade from its own version
 	}
+	// The upgrader edits the map it is given. An entry that does not resolve is
+	// preserved from e.props and written back at its original version, so it has
+	// to stay as the file had it.
 	up := blockupgrader.Upgrade(blockupgrader.BlockState{
-		Name: e.name, Properties: e.props, Version: blockVersion,
+		Name: e.name, Properties: maps.Clone(e.props), Version: blockVersion,
 	})
-	return reg.StateToRuntimeID(up.Name, up.Properties)
+	props := up.Properties
+	if props == nil {
+		props = map[string]any{}
+	}
+	// A state saved before a property existed takes that property's default, as
+	// the game and dragonfly's own decoder do.
+	defaults, _ := reg.DefaultProperties(up.Name)
+	for k, v := range defaults {
+		if _, ok := props[k]; !ok {
+			props[k] = v
+		}
+	}
+	rid, ok := reg.StateToRuntimeID(up.Name, props)
+	if !ok {
+		return 0, false
+	}
+	// StateToRuntimeID answers a state it does not know with the block's
+	// default state and still reports success. Accepting that turns a stair
+	// around and saves it that way, so the answer is checked against the
+	// question, and a state the registry does not really hold is unresolved
+	// and preserved.
+	_, got, ok := reg.RuntimeIDToState(rid)
+	if !ok || !sameProperties(props, got) {
+		return 0, false
+	}
+	return rid, true
+}
+
+// sameProperties reports whether two property maps name one state. Bedrock
+// stores a boolean property as a byte and a block may encode it as either, so
+// the two forms are equal here.
+func sameProperties(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		w, ok := b[k]
+		if !ok || propertyValue(v) != propertyValue(w) {
+			return false
+		}
+	}
+	return true
+}
+
+func propertyValue(v any) any {
+	if b, ok := v.(bool); ok {
+		if b {
+			return uint8(1)
+		}
+		return uint8(0)
+	}
+	return v
 }
 
 // placeholderRid returns the runtime ID that unresolvable states decode as.

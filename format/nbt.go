@@ -52,8 +52,24 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 	if err := nbtCompound(w, m, 0, &n); err != nil {
 		return nil, err
 	}
+	if n.leaks >= maxDecoderDepth-maxNBTDepth-1 {
+		// Close enough to the decoder's limit that where the lists sit decides
+		// it, so ask the decoder rather than model it.
+		if _, err := unmarshalNBT(w.bytes()); err != nil {
+			return nil, fmt.Errorf("pile: nbt holds %d byte, int or long lists, more than this release can read back: %w", n.leaks, err)
+		}
+	}
 	return w.bytes(), nil
 }
+
+// maxDecoderDepth is the nesting depth gophertunnel's decoder stops at.
+//
+// Its counter goes up for every list and does not come back down for a list of
+// bytes, ints or longs, so what it really limits is nesting plus the number of
+// such lists read so far. A flat compound holding 511 of them is refused as
+// nested too deep. The writer has to refuse it first: once saved, one such
+// block entity makes its whole dimension unreadable.
+const maxDecoderDepth = 512
 
 // nbtBudget counts the containers a value encodes into, so the writer refuses
 // what the reader refuses. §8 requires writers to reject content their own
@@ -63,7 +79,28 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 // value carrying more than the ceiling produced a file this same release
 // cannot read back. The accounting matches nbtvalidate.go exactly — every
 // container nested inside another is charged one, the root is not.
-type nbtBudget struct{ n int }
+type nbtBudget struct {
+	n int
+	// leaks counts the lists gophertunnel's decoder never closes; see
+	// maxDecoderDepth.
+	leaks int
+}
+
+// scalarList accounts for a list of scalars at depth. The reader walks each
+// element one level below the list, so a list on the last level may only be
+// empty.
+func (b *nbtBudget) scalarList(length, depth int, elem byte) error {
+	if length == 0 {
+		return nil
+	}
+	if depth+1 > maxNBTDepth {
+		return fmt.Errorf("pile: nbt nested deeper than %d", maxNBTDepth)
+	}
+	if elem == tagByte || elem == tagInt || elem == tagLong {
+		b.leaks++
+	}
+	return nil
+}
 
 func (b *nbtBudget) charge(n int) error {
 	b.n += n
@@ -212,16 +249,25 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	case string:
 		return nbtString(w, x)
 	case []byte:
+		if err := n.scalarList(len(x), depth, tagByte); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagByte))
 		w.i32(int32(len(x)))
 		w.raw(x)
 	case []int32:
+		if err := n.scalarList(len(x), depth, tagInt); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagInt))
 		w.i32(int32(len(x)))
 		for _, e := range x {
 			w.u32(uint32(e))
 		}
 	case []int64:
+		if err := n.scalarList(len(x), depth, tagLong); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagLong))
 		w.i32(int32(len(x)))
 		for _, e := range x {
@@ -230,24 +276,36 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	case map[string]any:
 		return nbtCompound(w, x, depth, n)
 	case []float32:
+		if err := n.scalarList(len(x), depth, tagFloat); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagFloat))
 		w.i32(int32(len(x)))
 		for _, e := range x {
 			w.f32(e)
 		}
 	case []float64:
+		if err := n.scalarList(len(x), depth, tagDouble); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagDouble))
 		w.i32(int32(len(x)))
 		for _, e := range x {
 			w.f64(e)
 		}
 	case []int16:
+		if err := n.scalarList(len(x), depth, tagShort); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagShort))
 		w.i32(int32(len(x)))
 		for _, e := range x {
 			w.u16(uint16(e))
 		}
 	case []string:
+		if err := n.scalarList(len(x), depth, tagString); err != nil {
+			return err
+		}
 		w.u8(emptyListType(len(x), tagString))
 		w.i32(int32(len(x)))
 		for _, e := range x {
@@ -277,6 +335,11 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 		et, err := nbtTagType(x[0])
 		if err != nil {
 			return err
+		}
+		if et != tagCompound && et != tagList {
+			if err := n.scalarList(len(x), depth, et); err != nil {
+				return err
+			}
 		}
 		w.u8(et)
 		w.i32(int32(len(x)))

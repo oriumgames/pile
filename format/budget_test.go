@@ -163,11 +163,13 @@ func TestDecodeBudgetChargesColumnsWithNoStorages(t *testing.T) {
 	}
 	t.Logf("%d bytes decoding into %d columns and no section storages", len(file), n)
 
+	// A column costs its own objects and the one empty section it declares.
+	const cost = n * (columnBytes + sectionBytes)
 	// Wide enough for every storage the file has (none) and one column short of
 	// its columns. Only a charge that counts columns can refuse this.
-	if _, err := ReadWorld(file, reg, MaxDecodedBytes(n*columnBytes-1)); err == nil {
+	if _, err := ReadWorld(file, reg, MaxDecodedBytes(cost-1)); err == nil {
 		t.Fatalf("a ceiling of %d bytes decoded %d columns: columns are not being charged",
-			n*columnBytes-1, n)
+			int64(cost)-1, n)
 	} else if !errors.Is(err, ErrDecodeBudget) {
 		t.Fatalf("refused, but not as a budget refusal: %v", err)
 	} else if errors.Is(err, ErrCorrupt) {
@@ -175,7 +177,7 @@ func TestDecodeBudgetChargesColumnsWithNoStorages(t *testing.T) {
 	}
 	// Exactly its columns is enough, so the charge is one column per record and
 	// not some larger number that would refuse conforming files early.
-	if _, err := ReadWorld(file, reg, MaxDecodedBytes(n*columnBytes)); err != nil {
+	if _, err := ReadWorld(file, reg, MaxDecodedBytes(cost)); err != nil {
 		t.Fatalf("a ceiling of exactly %d columns refused them: %v", n, err)
 	}
 }
@@ -370,7 +372,19 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	dirCost := int64(entries) * columnBytes
+	// What the handle retains is the directory and the palettes. Any explicit
+	// limit turns the palette charge on, so ask a handle with room to spare.
+	probe, err := OpenIndexed(path, reg, true, MaxDecodedBytes(1<<30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe.paletteBytes == 0 {
+		t.Fatal("the fixture's palettes cost nothing, so the palette charge is not exercised")
+	}
+	dirCost := int64(entries)*columnBytes + probe.paletteBytes
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	open := func(ceiling int64) (*IndexedWorld, error) {
 		return OpenIndexed(path, reg, true, MaxDecodedBytes(ceiling))
@@ -410,7 +424,7 @@ func TestIndexedDecodeBudgetIsPerHandle(t *testing.T) {
 	// A budget that was spent rather than reset per record would fail the
 	// second pass, which is the other half of "the directory plus any single
 	// record".
-	iw, err = open(dirCost + columnBytes + 64*storageBytes)
+	iw, err = open(dirCost + 64<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,8 +461,9 @@ func TestIndexedDecodeBudgetChargesTheRecordColumn(t *testing.T) {
 	}
 
 	// One directory entry, and a record whose only cost is its column.
-	const dirCost = 1 * columnBytes
-	iw, err := OpenIndexed(path, reg, true, MaxDecodedBytes(dirCost+columnBytes-1))
+	const dirCost = 1*columnBytes + paletteEntryBytes    // one entry, one biome
+	const recordCost = columnBytes + 24*(sectionBytes+4) // 24 sections, each with a one-entry biome palette
+	iw, err := OpenIndexed(path, reg, true, MaxDecodedBytes(dirCost+recordCost-1))
 	if err != nil {
 		t.Fatalf("a ceiling of the directory plus almost a column would not open: %v", err)
 	}
@@ -464,7 +479,7 @@ func TestIndexedDecodeBudgetChargesTheRecordColumn(t *testing.T) {
 	}
 
 	// One byte more is enough, so the charge is one column and not more.
-	iw, err = OpenIndexed(path, reg, true, MaxDecodedBytes(dirCost+columnBytes))
+	iw, err = OpenIndexed(path, reg, true, MaxDecodedBytes(dirCost+recordCost))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,13 +2,16 @@ package format
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/df-mc/dragonfly/server/world/chunk"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Meta is the cheap-to-read portion of a file: header fields and metadata
@@ -100,7 +103,15 @@ func parseFrame(file []byte) (header, []byte, error) {
 }
 
 // decompressBody returns the raw body bytes, decompressing when needed.
-func decompressBody(h header, stored []byte) ([]byte, error) {
+//
+// A caller's explicit MaxDecodedBytes bounds the body too: it is live for the
+// whole decode, and inflating it first and applying the limit afterwards would
+// let a few kilobytes cost half a gigabyte under any limit.
+func decompressBody(h header, stored []byte, cfg readConfig) ([]byte, error) {
+	limit := int64(maxDecodedBody)
+	if cfg.explicit() {
+		limit = min(limit, cfg.decodedByteCeiling())
+	}
 	if h.flags&FlagUncompressed != 0 {
 		// The ceiling is a validity rule about the body, not a guard against
 		// decompression: an uncompressed body past it is just as invalid, and
@@ -109,7 +120,28 @@ func decompressBody(h header, stored []byte) ([]byte, error) {
 		if len(stored) > maxDecodedBody {
 			return nil, corruptf("body is %d bytes, limit %d", len(stored), maxDecodedBody)
 		}
+		if int64(len(stored)) > limit {
+			return nil, fmt.Errorf("%w: body is %d bytes, the caller's limit is %d", ErrDecodeBudget, len(stored), limit)
+		}
 		return stored, nil
+	}
+	if limit < maxDecodedBody {
+		// A decoder of its own rather than a pooled one: pools are kept per
+		// ceiling for the life of the process, and this ceiling is whatever
+		// number a caller chose.
+		//
+		// The decoder also refuses a frame whose window is past its ceiling,
+		// and a small body may legally declare a full-sized window. So the
+		// decoder never gets less than one window, and the length is checked
+		// again afterwards.
+		dec := &decPool{maxMemory: uint64(max(limit, maxZstdWindow))}
+		body, err := dec.decodeAll(stored, nil)
+		if errors.Is(err, zstd.ErrDecoderSizeExceeded) || err == nil && int64(len(body)) > limit {
+			return nil, fmt.Errorf("%w: body decompresses past the caller's limit of %d bytes", ErrDecodeBudget, limit)
+		} else if err != nil {
+			return nil, corruptf("decompress body: %v", err)
+		}
+		return body, nil
 	}
 	body, err := sharedDecoder().decodeAll(stored, nil)
 	if err != nil {
@@ -174,7 +206,7 @@ func ReadMeta(file []byte, opts ...ReadOption) (*Meta, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := decompressBody(h, stored)
+	body, err := decompressBody(h, stored, readConfig{})
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +236,7 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 	if h.kind != KindWorld {
 		return nil, corruptf("file kind %d is not a world", h.kind)
 	}
-	body, err := decompressBody(h, stored)
+	body, err := decompressBody(h, stored, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -219,14 +251,22 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 	d.Settings = cloneBytes(d.Settings)
 	d.UserData = cloneBytes(d.UserData)
 
+	budget := newStorageBudget(cfg)
+	if err := budget.chargePalette(r); err != nil {
+		return nil, err
+	}
 	rids, unknown, unkStates, err := decodeBlockPalette(r, reg, h.blockVersion)
 	if err != nil {
+		return nil, err
+	}
+	if err := budget.chargePalette(r); err != nil {
 		return nil, err
 	}
 	biomeIDs, bioUnknown, bioNames, err := decodeBiomePalette(r)
 	if err != nil {
 		return nil, err
 	}
+	budget.unknownBlocks, budget.unknownBiomes = unknown, bioUnknown
 	blobs, err := decodeBlobTable(r)
 	if err != nil {
 		return nil, err
@@ -268,7 +308,6 @@ func ReadWorld(file []byte, reg world.BlockRegistry, opts ...ReadOption) (*World
 	// wire: the first reference must be 0, and each later one must either
 	// repeat an id already seen or be exactly the next unseen id. A table
 	// numbered any other way is a second encoding of the same file.
-	budget := newStorageBudget(cfg)
 	used := make([]bool, len(blobs))
 	nextID := uint64(0)
 	src := tableBlobSource(blobs, used, &nextID)
@@ -371,7 +410,9 @@ func tableBlobSource(blobs []decBlob, used []bool, nextID *uint64) blobSource {
 		if err != nil {
 			return decBlob{}, err
 		}
-		if int(ref) >= len(blobs) {
+		// Compared unsigned: a reference past 2^63 turns negative as an int
+		// and would pass a signed bound.
+		if ref >= uint64(len(blobs)) {
 			return decBlob{}, corruptf("section blob reference %d out of range", ref)
 		}
 		if nextID != nil {
@@ -444,11 +485,121 @@ type storageBudget struct {
 	// §8's. Zero means the ceiling was never resolved, which only happens on
 	// the budgets test helpers build by hand, and is treated as §8's own.
 	byteLimit, byteUsed int64
+
+	// measured turns on the charges that follow what a decode really allocates
+	// rather than §8's flat model: section headers, index words, palettes,
+	// preserved-state sidecars, light and NBT. It is set only when the caller
+	// passed MaxDecodedBytes. Without an explicit limit the flat model decides
+	// alone, so the default accepts exactly the files it always did.
+	measured bool
+	// unknownBlocks and unknownBiomes map palette references to unresolved
+	// states (-1 when resolved), so a section can be charged for the sidecar
+	// entries it will produce.
+	unknownBlocks, unknownBiomes []int32
+}
+
+// Measured costs, in bytes. They follow the allocations applyRecord makes and
+// are rounded up; map and allocator overhead is approximated.
+const (
+	// sectionBytes is one section of a chunk with nothing in it: the sub
+	// chunk, its slot, its biome storage and that storage's palette.
+	sectionBytes = 256
+	// paletteEntryBytes is one resolved global palette entry with its lookup
+	// keys, which an indexed handle keeps for as long as it is open.
+	paletteEntryBytes = 256
+	// sidecarBytes is one preserved position, with the slack append leaves.
+	sidecarBytes = 32
+	// nbtContainerBytes is one decoded map or slice.
+	nbtContainerBytes = 64
+)
+
+// chargeMeasured charges bytes that only an explicit caller limit counts.
+func (b *storageBudget) chargeMeasured(n int64) error {
+	if b == nil || !b.measured {
+		return nil
+	}
+	return b.chargeBytes(n)
+}
+
+// chargePalette charges for the palette that starts at r without consuming it,
+// so the refusal comes before the palette is built.
+func (b *storageBudget) chargePalette(r *reader) error {
+	if b == nil || !b.measured {
+		return nil
+	}
+	return b.chargeBytes(paletteCost(r))
+}
+
+// paletteCost is the live cost of the palette starting at r. A malformed count
+// costs nothing here: the palette decoder is about to refuse it.
+func paletteCost(r *reader) int64 {
+	peek := *r
+	n, err := peek.count(maxPalette, "palette")
+	if err != nil {
+		return 0
+	}
+	return int64(n) * paletteEntryBytes
+}
+
+// chargeBlob charges for the storage a section blob becomes. Every reference to
+// a blob builds a storage of its own, so a blob shared by a thousand sections
+// is charged a thousand times.
+func (b *storageBudget) chargeBlob(blob decBlob, unknown []int32) error {
+	if b == nil || !b.measured {
+		return nil
+	}
+	n := int64(len(blob.refs))*4 + int64(storageWordCount(storageSizeFor(len(blob.refs))))*4
+	unresolved := func(ref uint32) bool { return int(ref) < len(unknown) && unknown[ref] >= 0 }
+	if slices.ContainsFunc(blob.refs, unresolved) {
+		if blob.width == widthUniform {
+			n += sidecarBytes
+		} else {
+			var idx [4096]uint16
+			if err := blobIndices(blob, len(blob.refs), &idx); err != nil {
+				return err
+			}
+			for _, li := range idx {
+				if unresolved(blob.refs[li]) {
+					n += sidecarBytes
+				}
+			}
+		}
+	}
+	return b.chargeBytes(n)
+}
+
+// blockSidecar and biomeSidecar return the reference maps chargeBlob needs,
+// tolerating the nil budget the other charges accept.
+func (b *storageBudget) blockSidecar() []int32 {
+	if b == nil {
+		return nil
+	}
+	return b.unknownBlocks
+}
+
+func (b *storageBudget) biomeSidecar() []int32 {
+	if b == nil {
+		return nil
+	}
+	return b.unknownBiomes
+}
+
+// chargeNBT charges for what an NBT blob decodes into: its scalars, and the
+// maps and slices around them, which are where a small blob grows.
+func (b *storageBudget) chargeNBT(blob []byte) error {
+	if b == nil || !b.measured {
+		return nil
+	}
+	containers, err := measureNBT(blob)
+	if err != nil {
+		return err
+	}
+	return b.chargeBytes(int64(len(blob))*4 + int64(containers)*nbtContainerBytes)
 }
 
 // newStorageBudget builds the budget one whole-file decode is held to.
 func newStorageBudget(cfg readConfig) *storageBudget {
-	return &storageBudget{limit: maxDecodedStorages, byteLimit: cfg.decodedByteCeiling()}
+	return &storageBudget{limit: maxDecodedStorages, byteLimit: cfg.decodedByteCeiling(), measured: cfg.explicit()}
 }
 
 func (b *storageBudget) charge(n int) error {
@@ -524,6 +675,10 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 		return rr, corruptf("chunk (%d,%d) spans sections %d..%d, outside the addressable range %d..%d",
 			x, z, rr.minSection, rr.minSection+int64(rr.sectionN)-1, minSectionIdx, maxSectionIdx)
 	}
+	// Every section is built whether or not the record stores anything in it.
+	if err := budget.chargeMeasured(int64(rr.sectionN) * sectionBytes); err != nil {
+		return rr, err
+	}
 
 	var err2 error
 	if rr.presence, err2 = r.take((rr.sectionN + 7) / 8); err2 != nil {
@@ -556,6 +711,9 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 			if layers[l], err = src(r); err != nil {
 				return rr, err
 			}
+			if err := budget.chargeBlob(layers[l], budget.blockSidecar()); err != nil {
+				return rr, err
+			}
 		}
 		rr.layers = append(rr.layers, layers)
 	}
@@ -572,6 +730,9 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 		}
 		blob, err := src(r)
 		if err != nil {
+			return rr, err
+		}
+		if err := budget.chargeBlob(blob, budget.biomeSidecar()); err != nil {
 			return rr, err
 		}
 		rr.biomes = append(rr.biomes, blob)
@@ -609,6 +770,9 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 					return rr, err
 				}
 			}
+			if err := budget.chargeMeasured(int64(len(lp.block) + len(lp.sky))); err != nil {
+				return rr, err
+			}
 			rr.light = append(rr.light, lp)
 		}
 	}
@@ -635,6 +799,9 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 		if err != nil {
 			return rr, err
 		}
+		if err := budget.chargeNBT(blob); err != nil {
+			return rr, err
+		}
 		rr.bes = append(rr.bes, beRawEntry{packedXZ: packed, y: y, nbt: blob})
 	}
 
@@ -648,6 +815,9 @@ func parseRecordBodyBudgeted(r *reader, src blobSource, haveLight bool, x, z int
 	for range entN {
 		blob, err := r.blob()
 		if err != nil {
+			return rr, err
+		}
+		if err := budget.chargeNBT(blob); err != nil {
 			return rr, err
 		}
 		rr.ents = append(rr.ents, blob)
@@ -853,7 +1023,7 @@ func applyRecord(rr *recRaw, reg world.BlockRegistry, rids, biomeIDs []uint32, a
 	col.Col.Tick = rr.tick
 	var prevTick *tickKey
 	for _, t := range rr.ticks {
-		if int(t.ref) >= len(rids) {
+		if t.ref >= uint64(len(rids)) {
 			return Column{}, corruptf("scheduled tick block reference %d out of range", t.ref)
 		}
 		if t.y < loY || t.y > hiY {

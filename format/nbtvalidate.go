@@ -121,7 +121,22 @@ func minPayloadSize(t byte) (int, bool) {
 // validateNBT checks that a blob is a structurally sound little-endian NBT
 // compound whose declared lengths all fit within it.
 func validateNBT(b []byte) error {
+	_, err := measureNBT(b)
+	return err
+}
+
+// measureNBT validates a blob and reports how many containers it decodes into,
+// the root included.
+func measureNBT(b []byte) (containers int, err error) {
 	w := &nbtWalker{b: b}
+	if err := w.root(); err != nil {
+		return 0, err
+	}
+	return w.elems + 1, nil
+}
+
+// root validates a whole blob: one unnamed compound and nothing after it.
+func (w *nbtWalker) root() error {
 	t, err := w.u8()
 	if err != nil {
 		return err

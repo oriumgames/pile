@@ -16,18 +16,24 @@ func chunkCurrentBlockVersion() int32 { return writeBlockVersion }
 // solid world or structure file that do not resolve against reg, after block
 // version upgrading. An empty result means every block in the file will load
 // exactly; non-empty means those states would decode as placeholder blocks.
-func UnresolvedStates(file []byte, reg world.BlockRegistry) ([]string, error) {
+//
+// A MaxDecodedBytes option bounds the decompressed body and the palette.
+func UnresolvedStates(file []byte, reg world.BlockRegistry, opts ...ReadOption) ([]string, error) {
+	cfg := newReadConfig(opts)
 	reg.Finalize()
 	h, stored, err := parseFrame(file)
 	if err != nil {
 		return nil, err
 	}
-	body, err := decompressBody(h, stored)
+	body, err := decompressBody(h, stored, cfg)
 	if err != nil {
 		return nil, err
 	}
 	r := &reader{b: body}
 	if _, _, _, err := readMetaBlobs(r, h.flags); err != nil {
+		return nil, err
+	}
+	if err := newStorageBudget(cfg).chargePalette(r); err != nil {
 		return nil, err
 	}
 	entries, err := parseStatePalette(r, h.blockVersion)
@@ -85,17 +91,20 @@ func (w *IndexedWorld) UnresolvedStates() ([]string, error) {
 // That is the question worth asking *before* a conversion: it says what a
 // registry has to cover.
 func BlockStates(file []byte, opts ...ReadOption) ([]BlockState, error) {
-	_ = newReadConfig(opts)
+	cfg := newReadConfig(opts)
 	h, stored, err := parseFrame(file)
 	if err != nil {
 		return nil, err
 	}
-	body, err := decompressBody(h, stored)
+	body, err := decompressBody(h, stored, cfg)
 	if err != nil {
 		return nil, err
 	}
 	r := &reader{b: body}
 	if _, _, _, err := readMetaBlobs(r, h.flags); err != nil {
+		return nil, err
+	}
+	if err := newStorageBudget(cfg).chargePalette(r); err != nil {
 		return nil, err
 	}
 	entries, err := parseStatePalette(r, h.blockVersion)

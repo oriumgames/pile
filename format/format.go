@@ -186,12 +186,15 @@ type readConfig struct {
 // A decode stopped by this ceiling fails with ErrDecodeBudget, which does not
 // wrap ErrCorrupt. The file is not being called invalid.
 //
-// What it charges is decoded columns and decoded section storages — the two
-// quantities §8 bounds by count and the two that dominate a decode's live
-// footprint. It does not charge transient allocation inside an NBT blob, which
-// has its own §8 ceiling (containers per blob) and is released before the
-// decode returns. ReadMeta decodes neither columns nor storages, so it accepts
-// the option for uniformity and the ceiling cannot bind there.
+// What it charges is everything a decode builds: columns and their sections,
+// section storages with their index words, palettes, preserved-state sidecars,
+// light, and the entities, block entities and scheduled updates with their NBT.
+// The decompressed body of a solid file or structure is held to the same limit
+// before anything in it is parsed. The costs are estimates of live memory and
+// not an exact account of the heap, so leave headroom. Two things are not
+// charged: the frames of an indexed file, which are inflated one at a time
+// under §8's own frame ceilings, and ReadMeta, which decodes no columns and
+// accepts the option only for uniformity.
 func MaxDecodedBytes(n int64) ReadOption {
 	return func(c *readConfig) { c.maxDecodedBytes = n }
 }
@@ -205,6 +208,9 @@ func newReadConfig(opts []ReadOption) readConfig {
 	}
 	return c
 }
+
+// explicit reports whether the caller set a limit of its own.
+func (c readConfig) explicit() bool { return c.maxDecodedBytes > 0 }
 
 // decodedByteCeiling resolves the caller's ceiling. Passing nothing selects
 // defaultDecodedBytes, which is a policy and sits well below what §8 permits;

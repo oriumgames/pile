@@ -1,6 +1,7 @@
 package format
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
 	"sync"
@@ -261,7 +262,10 @@ func sharedDictCodec(dict []byte, level CompressionLevel) (*dictCodec, error) {
 	k := dictKey{level: zstdLevel(level), size: len(dict), hash: xxhash.Sum64(dict)}
 	dictMu.Lock()
 	defer dictMu.Unlock()
-	if c, ok := dictCodecs.Get(k); ok {
+	// The hash finds the entry and the bytes decide. xxHash64 is keyless, so a
+	// file can carry a dictionary forged to collide with a trusted world's, and
+	// a hit on the hash alone would decode that world with the wrong one.
+	if c, ok := dictCodecs.Get(k); ok && bytes.Equal(c.dec.dict, dict) {
 		return c, nil
 	}
 	dec := &decPool{maxMemory: maxDecodedFrame, dict: dict}
