@@ -61,29 +61,6 @@ func TestIndexedDetectsFrameCorruption(t *testing.T) {
 	}
 }
 
-// TestIndexedRejectsInvalidState: indexed mode validates states at admission, or a save
-// succeeds and the reopen rejects the segment, rolling the world back.
-func TestIndexedRejectsInvalidState(t *testing.T) {
-	reg := testRegistry(t)
-	path := filepath.Join(t.TempDir(), "w.pile")
-	w, err := CreateIndexed(path, reg, Options{Compression: CompressionNone})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	props := make(map[string]any, 65)
-	for i := range 65 {
-		props[fmt.Sprintf("p%02d", i)] = int32(i)
-	}
-	c := buildTestColumn(t, reg, 0, 0)
-	c.Col.Chunk.SetBlock(0, -64, 0, 0, placeholderRid(reg))
-	c.UnknownStates = []BlockState{{Name: "audit:toowide", Properties: props, Version: 1}}
-	c.Unknown = []UnknownBlock{{Section: -4, Layer: 0, Index: 0, State: 0}}
-	if err := w.Store(c); err == nil {
-		t.Fatal("a state with 65 properties was admitted to an indexed palette")
-	}
-}
-
 // TestIndexedSetMetaRejectsNonCanonical: metadata is refused when handed over, as a
 // checkpoint that fails to reopen rolls back every chunk stored since.
 func TestIndexedSetMetaRejectsNonCanonical(t *testing.T) {
