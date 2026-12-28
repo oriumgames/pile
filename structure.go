@@ -488,23 +488,19 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 
 	layerN := s.layerCount()
 
-	// preserved reports whether a local position carries a preserved state in any
-	// layer. Where the placeholder resolves to air, an air test would miss it.
-	preserved := func(lx, ly, lz int) bool {
+	// preserved returns the preserved state at a local position, if any. Where the
+	// placeholder resolves to air, an air test would miss it.
+	preserved := func(lx, ly, lz int, layer uint8) (uint32, bool) {
 		if len(s.data.Unknown) == 0 {
-			return false
+			return 0, false
 		}
 		cell := int32(format.CellIndex(sz, int32(lx>>4), int32(ly>>4), int32(lz>>4)))
 		idx := uint16(lx&15)<<8 | uint16(lz&15)<<4 | uint16(ly&15)
-		for layer := range layerN {
-			if _, ok := srcUnknown[cellKey{cell: cell, layer: layer, idx: idx}]; ok {
-				return true
-			}
-			if _, ok := uniform[cellKey{cell: cell, layer: layer}]; ok {
-				return true
-			}
+		if state, ok := srcUnknown[cellKey{cell: cell, layer: layer, idx: idx}]; ok {
+			return state, true
 		}
-		return false
+		state, ok := uniform[cellKey{cell: cell, layer: layer}]
+		return state, ok
 	}
 	// wrote reports whether the paste owns a local position, and so must also
 	// clear stale content there.
@@ -516,8 +512,11 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 			if s.cellRid(int32(lx), int32(ly), int32(lz), layer) != s.air {
 				return true
 			}
+			if _, ok := preserved(lx, ly, lz, layer); ok {
+				return true
+			}
 		}
-		return preserved(lx, ly, lz)
+		return false
 	}
 
 	for x := 0; x < int(sz[0]); x++ {
@@ -544,22 +543,18 @@ func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) err
 				for layer := range layerN {
 					rid := s.cellRid(int32(x), int32(y), int32(z), layer)
 					if layer == 0 && rid == s.air && s.skipAir {
-						continue
+						if _, ok := preserved(x, y, z, layer); !ok {
+							continue
+						}
 					}
 					col.Chunk.SetBlock(uint8(wx&15), int16(wy), uint8(wz&15), layer, rid)
 				}
 
 				if len(s.data.Unknown) > 0 {
-					cell := int32(format.CellIndex(sz, int32(x>>4), int32(y>>4), int32(z>>4)))
-					cellIdx := uint16(x&15)<<8 | uint16(z&15)<<4 | uint16(y&15)
 					dstSec := int32(wy >> 4)
 					dstIdx := uint16(wx&15)<<8 | uint16(wz&15)<<4 | uint16(wy&15)
 					for layer := range layerN {
-						state, ok := srcUnknown[cellKey{cell: cell, layer: layer, idx: cellIdx}]
-						if !ok {
-							state, ok = uniform[cellKey{cell: cell, layer: layer}]
-						}
-						if ok {
+						if state, ok := preserved(x, y, z, layer); ok {
 							k := colKey{int32(wx >> 4), int32(wz >> 4)}
 							sd, sbase := sideFor(k)
 							sd.unknown = append(sd.unknown, format.UnknownBlock{

@@ -455,3 +455,102 @@ func TestPasteKeepsUnknownStatesAboveAllocatedLayers(t *testing.T) {
 		t.Fatal("paste dropped a preserved state living above the allocated layers")
 	}
 }
+
+// TestRotateKeepsEveryLayer: rotation carries blocks on every storage layer.
+func TestRotateKeepsEveryLayer(t *testing.T) {
+	reg := testRegistry(t)
+	stone := reg.BlockRuntimeID(block.Stone{})
+	data, err := format.NewStructureData([3]int32{2, 1, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newStructure(data, StructureRegistry(reg))
+	const layers = 6
+	for layer := range uint8(layers) {
+		s.setLocal(0, 0, 0, layer, stone)
+	}
+	r := s.Rotate(1)
+	for layer := range uint8(layers) {
+		if rid := r.cellRid(1, 0, 0, layer); rid != stone {
+			t.Errorf("layer %d: rid %d after rotation, want %d", layer, rid, stone)
+		}
+	}
+}
+
+// TestRotateKeepsUnknownBlocksWithAirPlaceholder: where the placeholder is air,
+// the sidecar is the only record of a preserved state, on any layer.
+func TestRotateKeepsUnknownBlocksWithAirPlaceholder(t *testing.T) {
+	reg := airPlaceholderRegistry{testRegistry(t)}
+	data, err := format.NewStructureData([3]int32{4, 1, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.UnknownStates = []format.BlockState{{Name: "audit:rotated", Version: 1}}
+	data.Unknown = []format.UnknownBlock{
+		{Section: 0, Layer: 0, Index: 0, State: 0},
+		{Section: 0, Layer: 5, Index: 0, State: 0},
+	}
+	s := newStructure(data)
+	s.reg, s.air = reg, reg.AirRuntimeID()
+
+	// (0, 0, 0) turns to (3, 0, 0).
+	want := map[format.UnknownBlock]bool{
+		{Section: 0, Layer: 0, Index: 3 << 8, State: 0}: true,
+		{Section: 0, Layer: 5, Index: 3 << 8, State: 0}: true,
+	}
+	got := s.Rotate(1).Data().Unknown
+	for _, u := range got {
+		if !want[u] {
+			t.Errorf("unexpected entry %+v", u)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("rotation kept %d preserved states, want %d", len(got), len(want))
+	}
+}
+
+// TestSkipAirPasteWritesUnknownBlocksWithAirPlaceholder: a preserved state is
+// not air, so a SkipAir paste replaces the block below it.
+func TestSkipAirPasteWritesUnknownBlocksWithAirPlaceholder(t *testing.T) {
+	base := testRegistry(t)
+	reg := airPlaceholderRegistry{base}
+	data, err := format.NewStructureData([3]int32{2, 1, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.UnknownStates = []format.BlockState{{Name: "audit:pasted", Version: 1}}
+	data.Unknown = []format.UnknownBlock{{Section: 0, Layer: 0, Index: 0, State: 0}}
+	s := newStructure(data, SkipAir())
+	s.reg, s.air = reg, reg.AirRuntimeID()
+
+	dir := t.TempDir()
+	p, err := Open(dir, Registry(reg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stone := reg.BlockRuntimeID(block.Stone{})
+	ch := chunk.New(reg, cube.Range{-64, 319})
+	ch.SetBlock(0, 0, 0, 0, stone)
+	ch.SetBlock(1, 0, 0, 0, stone)
+	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, &chunk.Column{Chunk: ch}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PasteInto(p, world.Overworld, cube.Pos{0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	wf, err := LoadWorldFiles(dir, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := wf.Dim(world.Overworld).Columns[0]
+	if len(col.Unknown) != 1 || col.UnknownStates[col.Unknown[0].State].Name != "audit:pasted" {
+		t.Errorf("the preserved state was not pasted: %+v", col.Unknown)
+	}
+	if rid := col.Col.Chunk.Block(1, 0, 0, 0); rid != stone {
+		t.Errorf("real air in the structure replaced a block: rid %d", rid)
+	}
+}

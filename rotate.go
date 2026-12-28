@@ -48,15 +48,7 @@ func (s *Structure) rotateOnce() *Structure {
 		}
 		srcUnknown[cellKey{cell: u.Section, layer: u.Layer, idx: u.Index}] = u.State
 	}
-	layerN := uint8(2)
-	for _, c := range s.data.Cells {
-		if c == nil {
-			continue
-		}
-		if l := uint8(len(c.Layers())); l > layerN {
-			layerN = min(l, 4)
-		}
-	}
+	layerN := s.layerCount()
 
 	// Clockwise from above: (x, z) -> (sizeZ-1-z, x).
 	rotPos := func(x, z int32) (int32, int32) { return sz[2] - 1 - z, x }
@@ -66,13 +58,13 @@ func (s *Structure) rotateOnce() *Structure {
 		for y := int32(0); y < sz[1]; y++ {
 			for z := int32(0); z < sz[2]; z++ {
 				for layer := range layerN {
-					rid := s.cellRid(x, y, z, layer)
-					if rid == s.air {
-						continue
-					}
 					nx, nz := rotPos(x, z)
-					out.setLocal(int(nx), int(y), int(nz), layer, s.rotateRid(rid, stateCache))
+					if rid := s.cellRid(x, y, z, layer); rid != s.air {
+						out.setLocal(int(nx), int(y), int(nz), layer, s.rotateRid(rid, stateCache))
+					}
 
+					// Not behind the air test: where the placeholder resolves to
+					// air, an unresolved block reads as air.
 					if len(s.data.Unknown) == 0 {
 						continue
 					}
