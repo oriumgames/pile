@@ -100,9 +100,12 @@ func safeCompact(ch *chunk.Chunk, air uint32) {
 // would move any surviving layer to a different index.
 func renumbersLayers(sub *chunk.SubChunk, air uint32) bool {
 	layers := sub.Layers()
+	if len(layers) < 2 {
+		return false
+	}
 	seenAir := false
 	for _, st := range layers {
-		if st.Palette().Len() == 1 && st.At(0, 0, 0) == air {
+		if allAir(st, air) {
 			seenAir = true
 			continue
 		}
@@ -113,6 +116,28 @@ func renumbersLayers(sub *chunk.SubChunk, air uint32) bool {
 		}
 	}
 	return false
+}
+
+// allAir reports whether every position of a storage is air.
+//
+// The palette cannot answer this. It keeps an entry for a block that was placed
+// and broken again, and Compact drops such entries before it decides whether a
+// layer is empty, so going by palette length called the layer occupied and let
+// Compact remove it.
+func allAir(st *chunk.PalettedStorage, air uint32) bool {
+	if st.Palette().Len() == 1 {
+		return st.At(0, 0, 0) == air
+	}
+	for x := range byte(16) {
+		for z := range byte(16) {
+			for y := range byte(16) {
+				if st.At(x, y, z) != air {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // deepCopyCompound copies an NBT-shaped map, recursing into nested maps and

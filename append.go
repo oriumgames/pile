@@ -9,6 +9,31 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
+// createIndexed creates a dimension's indexed file. Callers hold p.mu.
+//
+// The new file has no metadata and the provider may have saved its own long
+// ago, so the metadata is marked dirty again: every dimension file carries a
+// copy, and an overworld file created without one would hide the copy the
+// other files have.
+func (p *Provider) createIndexed(ds *dimState) error {
+	if err := os.MkdirAll(p.dir, 0o755); err != nil {
+		return fmt.Errorf("pile: create world directory: %w", err)
+	}
+	iw, err := format.CreateIndexed(p.dimPath(ds.dim), p.conf.registry,
+		format.Options{
+			Compression: p.conf.compression,
+			SkipBiomes:  p.conf.skip&SkipBiomes != 0,
+			StoreLight:  p.conf.storeLight,
+		})
+	if err != nil {
+		return err
+	}
+	ds.iw = iw
+	ds.onDisk = true
+	p.metaDirty = true
+	return nil
+}
+
 // storeAppend appends a column to the dimension's indexed file, creating the
 // file on first store and preserving per-chunk user data across overwrites.
 func (p *Provider) storeAppend(pos world.ChunkPos, dim world.Dimension, c *chunk.Column, side *sidecar) error {
@@ -16,20 +41,9 @@ func (p *Provider) storeAppend(pos world.ChunkPos, dim world.Dimension, c *chunk
 	defer p.mu.Unlock()
 	ds := p.dim(dim)
 	if ds.iw == nil {
-		if err := os.MkdirAll(p.dir, 0o755); err != nil {
-			return fmt.Errorf("pile: create world directory: %w", err)
-		}
-		iw, err := format.CreateIndexed(p.dimPath(dim), p.conf.registry,
-			format.Options{
-				Compression: p.conf.compression,
-				SkipBiomes:  p.conf.skip&SkipBiomes != 0,
-				StoreLight:  p.conf.storeLight,
-			})
-		if err != nil {
+		if err := p.createIndexed(ds); err != nil {
 			return err
 		}
-		ds.iw = iw
-		ds.onDisk = true
 	}
 	key := [2]int32{pos[0], pos[1]}
 	m, cached := ds.meta.Get(key)

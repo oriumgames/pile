@@ -90,9 +90,10 @@ type saveJob struct {
 }
 
 // saveNow snapshots dirty state under p.mu and performs encoding and file
-// I/O outside it. saveMu serializes concurrent saves. Stored columns are
-// never mutated after StoreColumn (encoding does not compact in place), so
-// snapshotting pointer copies is safe against concurrent loads and stores.
+// I/O outside it. saveMu serializes concurrent saves. A stored column is never
+// changed in place: StoreColumn compacts its own copy before publishing it,
+// encoding only reads, and a later store replaces the pointer. Copying the
+// pointers is therefore safe against concurrent loads and stores.
 func (p *Provider) saveNow() error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
@@ -119,25 +120,40 @@ func (p *Provider) saveHeld() error {
 			ds *dimState
 			iw *format.IndexedWorld
 		}
-		var jobs []checkpointJob
-		for _, ds := range p.dims {
-			if ds.iw == nil {
-				continue
-			}
-			if p.metaDirty || ds.dirty {
-				if p.metaDirty {
-					if err := ds.iw.SetMeta(settings, userData); err != nil {
-						p.mu.Unlock()
-						return err
-					}
-				}
-				jobs = append(jobs, checkpointJob{ds: ds, iw: ds.iw})
-				ds.dirty = false
+		// A world with metadata and no columns yet has no file to put it in.
+		// Skipping it reported success and dropped the metadata, so make the
+		// overworld file now, as a solid save does.
+		if p.metaDirty && !p.hasIndexed() {
+			if err := p.createIndexed(p.dim(world.Overworld)); err != nil {
+				p.mu.Unlock()
+				return err
 			}
 		}
-		p.metaDirty = false
-		p.mu.Unlock()
+		var jobs []checkpointJob
 		var firstErr error
+		metaPending := false
+		for _, ds := range p.dims {
+			if ds.iw == nil || !p.metaDirty && !ds.dirty {
+				continue
+			}
+			if p.metaDirty {
+				if err := ds.iw.SetMeta(settings, userData); err != nil {
+					// Metadata the format refuses must not hold the columns
+					// back: report it, keep it pending, checkpoint the rest.
+					metaPending = true
+					if firstErr == nil {
+						firstErr = err
+					}
+					if !ds.dirty {
+						continue
+					}
+				}
+			}
+			jobs = append(jobs, checkpointJob{ds: ds, iw: ds.iw})
+			ds.dirty = false
+		}
+		p.metaDirty = metaPending
+		p.mu.Unlock()
 		for _, j := range jobs {
 			if err := j.iw.Checkpoint(); err != nil {
 				if firstErr == nil {
@@ -198,6 +214,11 @@ func (p *Provider) saveHeld() error {
 			}
 			p.mu.Lock()
 			j.ds.dirty = true // retry on the next save
+			if metaDirty {
+				// A world with no columns has nothing else to bring the next
+				// save back here.
+				p.metaDirty = true
+			}
 			p.mu.Unlock()
 			continue
 		}
@@ -206,6 +227,17 @@ func (p *Provider) saveHeld() error {
 		p.mu.Unlock()
 	}
 	return firstErr
+}
+
+// hasIndexed reports whether any dimension has an open indexed file. Callers
+// hold p.mu.
+func (p *Provider) hasIndexed() bool {
+	for _, ds := range p.dims {
+		if ds.iw != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // syncDir fsyncs a directory so a rename into it is durable: on many
@@ -394,7 +426,9 @@ func (p *Provider) Close() error {
 			if ds.iw == nil {
 				continue
 			}
-			if !readOnly && ds.iw.GarbageRatio() > compactThreshold {
+			// Not on a world that stepped back past a damaged checkpoint: what
+			// counts as garbage there is mostly the columns that were lost.
+			if !readOnly && ds.iw.Damage() == nil && ds.iw.GarbageRatio() > compactThreshold {
 				if cerr := ds.iw.Compact(); cerr != nil && firstErr == nil {
 					firstErr = cerr
 				}

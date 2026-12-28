@@ -141,6 +141,13 @@ func LoadWorldFiles(dir string, reg world.BlockRegistry, opts ...Option) (*World
 			if err != nil {
 				return nil, fmt.Errorf("pile: open %s: %w", path, err)
 			}
+			// Read-only here, but the caller usually writes the result back.
+			ro := conf
+			ro.readOnly = true
+			if err := ro.checkDamage(iw, path); err != nil {
+				_ = iw.Close()
+				return nil, err
+			}
 			for _, k := range iw.Positions() {
 				c, err := iw.Column(k[0], k[1])
 				if err != nil {
@@ -275,18 +282,15 @@ func (wf *WorldFiles) writeDimTemp(tmp string, df DimFile, reg world.BlockRegist
 // Backup copies the world's current dimension files into snapshots/<name>,
 // replacing any previous backup of that name.
 func (wf *WorldFiles) Backup(dir, name string) error {
-	dst := filepath.Join(dir, snapshotsDirName, name)
-	if err := os.RemoveAll(dst); err != nil {
+	if err := validateSnapshotName(name); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return err
-	}
+	files := make([]string, 0, len(wf.Dims))
 	for _, df := range wf.Dims {
-		src := DimPath(dir, df.Dim)
-		if err := copyFile(src, filepath.Join(dst, filepath.Base(src))); err != nil {
-			return fmt.Errorf("pile: backup %s: %w", name, err)
-		}
+		files = append(files, DimPath(dir, df.Dim))
+	}
+	if err := publishSnapshot(dir, name, files); err != nil {
+		return fmt.Errorf("pile: backup %s: %w", name, err)
 	}
 	return nil
 }

@@ -32,15 +32,19 @@ go get github.com/oriumgames/pile
 ```go
 p, err := pile.Open("maps/lobby")
 w := world.Config{Provider: p}.New()
+defer w.Close() // stores every loaded chunk, then saves and closes p
 // ...
-defer p.Close() // saves
 ```
+
+Close the `World`, not the provider. A running `World` holds its loaded chunks
+itself and hands them over only when it saves, so closing `p` alone writes none
+of what changed in them.
 
 Options: `pile.ReadOnly()`, `pile.Compression(...)`, `pile.AppendMode()`,
 `pile.Skip(pile.SkipEntities|...)`, `pile.FilterEntity(...)`,
 `pile.FilterBlockEntity(...)`, `pile.FilterColumn(...)`, `pile.LoadSkip(...)`, `pile.CacheColumns(n)`, `pile.FastSaves()`,
 `pile.StoreLight()`, `pile.Registry(...)`, `pile.WithSpawnStore(...)`,
-`pile.MaxDecodedBytes(n)`. Player data never lives in pile files.
+`pile.MaxDecodedBytes(n)`, `pile.RecoverDamaged()`. Player data never lives in pile files.
 
 `pile.MaxDecodedBytes(n)` is the one to reach for if you open worlds you did
 not write. The format's own ceilings are set at what it can represent rather
@@ -60,8 +64,9 @@ p, err := pile.Open(dir,
 )
 ```
 
-The ceiling charges everything a decode produces — columns, section storages,
-and the block entities, entities and scheduled updates inside them. What it does
+The ceiling charges everything a decode produces — columns, sections and their
+storages, palettes, and the block entities, entities and scheduled updates inside
+them. The charges are estimates of live memory, so leave headroom. What it does
 not bound is **wall-clock time**: a small file can legally cost seconds of CPU,
 so do not decode foreign worlds on a request path or unbounded in parallel.
 
@@ -103,8 +108,8 @@ tmpl, _ := pile.OpenTemplate("maps/bedwars")
 inst := tmpl.Instance()                       // in-memory world.Provider, COW
 w := world.Config{Provider: inst}.New()
 // ... play a round; blocks break, beds explode ...
-inst.Close()                                  // everything evaporates; base pristine
-// or: inst.SaveAs("maps/edited")             // keep it
+// to keep it: w.Save(); inst.SaveAs("maps/edited")
+w.Close()                                     // everything evaporates; base pristine
 ```
 
 `pile.NewMemory()` is the same machinery with no base (generated arenas).
@@ -148,6 +153,14 @@ and entity, and it cannot find a coordinate in a blob it does not understand.
 
 Snapshots for versions and grief rollback: `p.Snapshot("clean")`,
 `p.Rollback("clean")`, `p.Snapshots()`. Autosave: `stop := p.AutoSave(5*time.Minute)`.
+These see what the `World` has handed over, so call `w.Save()` before `Snapshot`.
+Roll back only with no `World` running on the provider: a running one writes its
+own copy of the loaded chunks back on its next save.
+
+If an append-mode file is damaged so that its newest checkpoint no longer
+verifies, `Open` fails with `pile.ErrDamaged` instead of quietly serving an older
+state. `pile.RecoverDamaged()` accepts that state and keeps the damaged file
+beside it. A write torn by a crash is not damage and recovers by itself.
 
 ## CLI
 

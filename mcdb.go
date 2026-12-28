@@ -2,6 +2,7 @@ package pile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,7 +43,8 @@ func IsPile(dir string) bool {
 //
 // dst must not already hold a pile world. Refusing rather than merging is
 // deliberate: a conversion into an existing world would mix two worlds' columns
-// and leave no way to tell which came from where.
+// and leave no way to tell which came from where. It must not be src or lie
+// inside it either. Nothing appears in dst until the conversion has succeeded.
 //
 // Options are the provider options the destination is opened with, so a caller
 // can choose compression, append mode or a block registry. Reading the source
@@ -60,6 +62,14 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 	for _, o := range opts {
 		o(&conf)
 	}
+	if conf.readOnly {
+		return 0, fmt.Errorf("pile: import into %s: %w", dst, ErrReadOnly)
+	}
+	if inside, err := isWithin(dst, src); err != nil {
+		return 0, fmt.Errorf("pile: open mcdb %s: %w", src, err)
+	} else if inside {
+		return 0, fmt.Errorf("pile: destination %s is the source world %s or lies inside it", dst, src)
+	}
 	// Read-only: goleveldb's default rewrites the manifest and journal on open,
 	// so converting a world modified it.
 	db, err := (mcdb.Config{
@@ -71,31 +81,39 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 	}
 	defer func() { _ = db.Close() }()
 
-	p, err := Open(dst, opts...)
+	// Build the world in a directory of this call's own and publish it when it
+	// is complete. A conversion that fails must leave nothing, since a partial
+	// world opens, renders and looks like a finished one, and it must not take
+	// anything else with it: this used to remove dst on failure, which deleted
+	// whatever dst already held, and the source world itself when the two were
+	// the same directory.
+	parent, base := filepath.Split(filepath.Clean(dst))
+	if parent == "" {
+		parent = "."
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return 0, fmt.Errorf("pile: create %s: %w", parent, err)
+	}
+	staging, err := os.MkdirTemp(parent, base+".import-*")
+	if err != nil {
+		return 0, fmt.Errorf("pile: create staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(staging) }()
+	// One level down, so the world directory gets ordinary permissions rather
+	// than MkdirTemp's private ones.
+	built := filepath.Join(staging, "world")
+
+	p, err := Open(built, opts...)
 	if err != nil {
 		return 0, err
 	}
-	// A conversion that fails must leave nothing, not a partial world.
-	// Provider.Close saves, so closing on the error path is what wrote a
-	// four-chunk world after a source that failed on its fifth chunk -- and a
-	// partial world is worse than none, because it opens, renders and looks
-	// like a finished one. The destination is safe to remove: this refuses to
-	// write into an existing pile world above, so whatever is there now was
-	// made by this call.
-	// closed guards against Close being called twice: it is called once here
-	// on the way out and once by abandon, and the second call must not undo
-	// the first's error.
 	closed := false
-	abandon := func(err error) (int, error) {
+	// Closing saves, into the staging directory, which is removed either way.
+	defer func() {
 		if !closed {
 			_ = p.Close()
-			closed = true
 		}
-		if rmErr := os.RemoveAll(dst); rmErr != nil {
-			return 0, fmt.Errorf("%w (and the partial world could not be removed: %v)", err, rmErr)
-		}
-		return 0, err
-	}
+	}()
 	total := 0
 	it := db.NewColumnIterator(nil)
 	defer it.Release()
@@ -103,23 +121,92 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 		col := it.Column()
 		dedupeBlockEntities(col)
 		if err := p.StoreColumn(it.Position(), it.Dimension(), col); err != nil {
-			return abandon(fmt.Errorf("pile: store column %v: %w", it.Position(), err))
+			return 0, fmt.Errorf("pile: store column %v: %w", it.Position(), err)
 		}
 		total++
 	}
 	if err := it.Error(); err != nil {
-		return abandon(fmt.Errorf("pile: iterate mcdb: %w", err))
+		return 0, fmt.Errorf("pile: iterate mcdb: %w", err)
 	}
 	p.SaveSettings(db.Settings())
 	// Close is where a solid world is written, so it is where validation
 	// happens: every column above can store fine and the whole conversion
-	// still fail here. That makes this an abandon path too, not a plain
-	// return -- it was the one that left the partial world.
-	closed = true
+	// still fail here.
 	if err := p.Close(); err != nil {
-		return abandon(err)
+		return 0, err
+	}
+	closed = true
+	if err := publishImport(built, dst); err != nil {
+		return 0, fmt.Errorf("pile: publish %s: %w", dst, err)
 	}
 	return total, nil
+}
+
+// publishImport moves a finished conversion to dst. A dst that already exists
+// keeps what it holds and gains the world's files.
+func publishImport(built, dst string) error {
+	if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
+		if err := os.Rename(built, dst); err != nil {
+			return err
+		}
+		return syncDir(filepath.Dir(dst))
+	}
+	entries, err := os.ReadDir(built)
+	if err != nil {
+		return err
+	}
+	var placed []string
+	for _, e := range entries {
+		to := filepath.Join(dst, e.Name())
+		_, err := os.Lstat(to)
+		if err == nil {
+			err = fmt.Errorf("%s already exists", to)
+		} else if errors.Is(err, os.ErrNotExist) {
+			err = os.Rename(filepath.Join(built, e.Name()), to)
+		}
+		if err != nil {
+			for _, path := range placed {
+				_ = os.Remove(path)
+			}
+			return err
+		}
+		placed = append(placed, to)
+	}
+	return syncDir(dst)
+}
+
+// isWithin reports whether path is dir or lies inside it, comparing directories
+// rather than names so a symlink or a relative path does not hide it. path need
+// not exist.
+func isWithin(path, dir string) (bool, error) {
+	want, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return false, err
+	}
+	// Resolve the part that exists; what does not exist yet has no links.
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			path = resolved
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
+			return false, err
+		}
+		path = filepath.Dir(path)
+	}
+	for {
+		if fi, err := os.Stat(path); err == nil && os.SameFile(fi, want) {
+			return true, nil
+		}
+		if filepath.Dir(path) == path {
+			return false, nil
+		}
+		path = filepath.Dir(path)
+	}
 }
 
 // ExportMCDB converts a pile world into a freshly created leveldb world and

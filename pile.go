@@ -41,6 +41,11 @@ var (
 	// is larger than this provider was told to decode, not broken, and a
 	// caller that quarantines corrupt worlds must not quarantine this one.
 	ErrDecodeBudget = format.ErrDecodeBudget
+	// ErrDamaged reports an append-mode world whose newest checkpoint was
+	// written completely and no longer verifies. Opening it means falling back
+	// to an older state, possibly an empty one, so it takes RecoverDamaged. A
+	// torn write from a crash is not damage and recovers by itself.
+	ErrDamaged = errors.New("pile: world file is damaged")
 )
 
 // Provider implements world.Provider backed by pile files, one per dimension
@@ -127,16 +132,63 @@ func Open(dir string, opts ...Option) (*Provider, error) {
 		settings: defaultSettings(),
 		dims:     make(map[int]*dimState),
 	}
+	if err := checkInterruptedRollback(dir); err != nil {
+		return nil, err
+	}
 	if err := p.loadFromDisk(); err != nil {
+		p.closeIndexed()
 		return nil, err
 	}
 	return p, nil
+}
+
+// closeIndexed closes every open indexed file and returns the first error.
+func (p *Provider) closeIndexed() error {
+	var firstErr error
+	for _, ds := range p.dims {
+		if ds.iw == nil {
+			continue
+		}
+		if err := ds.iw.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		ds.iw = nil
+	}
+	return firstErr
+}
+
+// checkDamage refuses a dimension file that could only be opened by falling
+// back past a damaged checkpoint, unless the caller asked for that. A writable
+// provider keeps a copy of the file first: the columns the fallback loses are
+// still in it, and the next compaction would drop them.
+func (c config) checkDamage(iw *format.IndexedWorld, path string) error {
+	damage := iw.Damage()
+	if damage == nil {
+		return nil
+	}
+	if !c.recoverDamaged {
+		return fmt.Errorf("%w: %s: the newest checkpoint cannot be used and an older one holds %d columns; "+
+			"restore a backup, or accept the older state with RecoverDamaged: %w", ErrDamaged, path, iw.ChunkCount(), damage)
+	}
+	if c.readOnly {
+		return nil
+	}
+	keep := path + ".damaged"
+	if _, err := os.Lstat(keep); err == nil {
+		return nil // the first copy is the one closest to the original
+	}
+	if err := copyFile(path, keep); err != nil {
+		_ = os.Remove(keep)
+		return fmt.Errorf("pile: keep a copy of damaged %s: %w", path, err)
+	}
+	return nil
 }
 
 // loadFromDisk (re)initialises the provider's state from its directory.
 func (p *Provider) loadFromDisk() error {
 	p.dims = make(map[int]*dimState)
 	p.settings = defaultSettings()
+	p.settingsExtra = nil
 	p.userData = nil
 
 	dims, err := worldDimensions(p.dir)
@@ -163,6 +215,9 @@ func (p *Provider) loadFromDisk() error {
 			}
 			ds.iw = iw
 			ds.onDisk = true
+			if err := p.conf.checkDamage(iw, path); err != nil {
+				return err
+			}
 			if id == 0 || meta == nil {
 				s, u := iw.Meta()
 				meta = &format.Meta{Settings: s, UserData: u}
@@ -295,8 +350,8 @@ func (p *Provider) LoadColumn(pos world.ChunkPos, dim world.Dimension) (*chunk.C
 		ds := p.dim(dim)
 		c, ok := ds.cols[[2]int32{pos[0], pos[1]}]
 		if ok {
-			// Clone while holding the lock: a concurrent save compacts stored
-			// chunks in place, so reading them unlocked races.
+			// Clone while holding the lock: the column can be replaced and
+			// its user data rewritten by a concurrent store.
 			col = cloneColumn(c.Col)
 		}
 		p.mu.Unlock()
@@ -627,10 +682,8 @@ func (p *Provider) Columns(dim world.Dimension) iter.Seq2[world.ChunkPos, *chunk
 		}
 		p.mu.Unlock()
 		for _, k := range keys {
-			// Clone under the lock and one at a time: a concurrent save
-			// compacts stored chunks in place, so reading them unlocked races,
-			// and cloning the whole dimension up front is the cost this
-			// iterator exists to avoid.
+			// Clone one at a time: cloning the whole dimension up front is the
+			// cost this iterator exists to avoid. The map read needs the lock.
 			p.mu.Lock()
 			c, ok := ds.cols[k]
 			var col *chunk.Column
