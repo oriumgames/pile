@@ -11,6 +11,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 func cmdMove(args []string) error {
@@ -179,7 +180,7 @@ func cmdOrigin(args []string) error {
 	}
 
 	tmp := path + ".tmp"
-	f, err := createStaged(tmp)
+	f, err := staging.Create(tmp)
 	if err != nil {
 		return err
 	}
@@ -194,7 +195,7 @@ func cmdOrigin(args []string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := preserveMode(tmp, path); err != nil {
+	if err := staging.PreserveMode(tmp, path); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world/mcdb"
 	"github.com/df-mc/goleveldb/leveldb/opt"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // IsMCDB reports whether dir holds a dragonfly leveldb world.
@@ -140,13 +141,13 @@ func stageConversion(dst string) (built string, cleanup func(), err error) {
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", nil, fmt.Errorf("pile: create %s: %w", parent, err)
 	}
-	staging, err := os.MkdirTemp(parent, base+".partial-*")
+	partial, err := os.MkdirTemp(parent, base+".partial-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("pile: create staging directory: %w", err)
 	}
 	// One level down, so the world directory gets ordinary permissions rather
 	// than MkdirTemp's private ones.
-	return filepath.Join(staging, "world"), func() { _ = os.RemoveAll(staging) }, nil
+	return filepath.Join(partial, "world"), func() { _ = os.RemoveAll(partial) }, nil
 }
 
 // publishConversion moves a finished conversion to dst. A dst that already exists
@@ -156,7 +157,7 @@ func publishConversion(built, dst string) error {
 		if err := os.Rename(built, dst); err != nil {
 			return err
 		}
-		return syncDir(filepath.Dir(dst))
+		return staging.SyncDir(filepath.Dir(dst))
 	}
 	entries, err := os.ReadDir(built)
 	if err != nil {
@@ -179,7 +180,7 @@ func publishConversion(built, dst string) error {
 		}
 		placed = append(placed, to)
 	}
-	return syncDir(dst)
+	return staging.SyncDir(dst)
 }
 
 // isWithin reports whether path is dir or lies inside it, comparing directories

@@ -9,6 +9,7 @@ import (
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // DimPath returns the file path of a dimension inside a world directory:
@@ -213,7 +214,7 @@ func (wf *WorldFiles) Write(dir string, reg world.BlockRegistry) error {
 		files = append(files, staged{tmp: tmp, path: path})
 	}
 	for _, f := range files {
-		if err := preserveMode(f.tmp, f.path); err != nil {
+		if err := staging.PreserveMode(f.tmp, f.path); err != nil {
 			cleanup()
 			return err
 		}
@@ -223,7 +224,7 @@ func (wf *WorldFiles) Write(dir string, reg world.BlockRegistry) error {
 		}
 	}
 	if len(files) > 0 {
-		return syncDir(dir)
+		return staging.SyncDir(dir)
 	}
 	return nil
 }
@@ -260,7 +261,7 @@ func (wf *WorldFiles) writeDimTemp(tmp string, df DimFile, reg world.BlockRegist
 			Settings: wf.Settings, UserData: wf.UserData,
 			Columns: df.Columns,
 		}
-		f, err := createExclusive(tmp)
+		f, err := staging.Create(tmp)
 		if err != nil {
 			return err
 		}

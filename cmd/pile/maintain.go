@@ -9,6 +9,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 func cmdCompact(args []string) error {
@@ -59,7 +60,7 @@ func cmdCompact(args []string) error {
 				_ = w.Close()
 				return fmt.Errorf("%s: damaged: %w\nan older checkpoint holds %d chunks; restore a backup, or pass --recover to keep only those", f, damage, n)
 			}
-			keep, err := keepDamaged(f)
+			keep, err := staging.KeepDamaged(f)
 			if err != nil {
 				_ = w.Close()
 				return fmt.Errorf("%s: keep a copy of the damaged file: %w", f, err)
@@ -118,7 +119,7 @@ func cmdMode(args []string) error {
 			_ = os.Remove(tmp)
 			return fmt.Errorf("%s: %w", f, err)
 		}
-		if err := preserveMode(tmp, f); err != nil {
+		if err := staging.PreserveMode(tmp, f); err != nil {
 			return err
 		}
 		if err := os.Rename(tmp, f); err != nil {
@@ -175,7 +176,7 @@ func indexedToSolid(src, dst string, reg world.BlockRegistry, limit decodeLimit)
 		}
 		d.Columns = append(d.Columns, c)
 	}
-	out, err := createStaged(dst)
+	out, err := staging.Create(dst)
 	if err != nil {
 		return err
 	}

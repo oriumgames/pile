@@ -13,6 +13,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // canonicalColumnBytes encodes a single column as a canonical solid world,
@@ -283,7 +284,7 @@ func cmdUpgrade(args []string) error {
 			return fmt.Errorf("%s: %w", f, err)
 		}
 		tmp := f + ".upgrade"
-		out, err := createStaged(tmp)
+		out, err := staging.Create(tmp)
 		if err != nil {
 			return err
 		}
@@ -302,7 +303,7 @@ func cmdUpgrade(args []string) error {
 			_ = os.Remove(tmp)
 			return fmt.Errorf("%s: %w", f, err)
 		}
-		if err := preserveMode(tmp, f); err != nil {
+		if err := staging.PreserveMode(tmp, f); err != nil {
 			return err
 		}
 		if err := os.Rename(tmp, f); err != nil {

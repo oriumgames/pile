@@ -13,6 +13,7 @@ import (
 	"github.com/df-mc/goleveldb/leveldb"
 	"github.com/google/uuid"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // ErrReadOnly is returned by the mutating operations that can report an error
@@ -181,12 +182,7 @@ func (c config) checkDamage(iw *format.IndexedWorld, path string) error {
 	if c.readOnly {
 		return nil
 	}
-	keep := path + ".damaged"
-	if _, err := os.Lstat(keep); err == nil {
-		return nil // the first copy is the one closest to the original
-	}
-	if err := copyFile(path, keep); err != nil {
-		_ = os.Remove(keep)
+	if _, err := staging.KeepDamaged(path); err != nil {
 		return fmt.Errorf("pile: keep a copy of damaged %s: %w", path, err)
 	}
 	return nil

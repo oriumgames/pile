@@ -20,7 +20,7 @@ import (
 // These tests do. Every normative sentence in format.md is extracted and
 // pinned, so changing or deleting one is a visible event rather than a silent
 // edit, and every extracted rule must be claimed by an entry in the invariant
-// table (invariants.go) that names the test enforcing it. A rule with no test,
+// table (invariants_test.go) that names the test enforcing it. A rule with no test,
 // or a test naming a rule that no longer exists, fails here.
 //
 // Scope, stated plainly so the coverage is not mistaken for more than it is:
@@ -175,7 +175,7 @@ func TestSpecRulesPinned(t *testing.T) {
 		sort.Strings(added)
 		sort.Strings(removed)
 		t.Fatalf("the specification's normative rules changed.\nadded:\n  %s\nremoved:\n  %s\n"+
-			"Claim each new rule in invariants.go, then re-run with -update.",
+			"Claim each new rule in invariants_test.go, then re-run with -update.",
 			strings.Join(added, "\n  "), strings.Join(removed, "\n  "))
 	}
 }

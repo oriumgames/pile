@@ -1,4 +1,4 @@
-package main
+package staging
 
 import (
 	"os"
@@ -6,11 +6,11 @@ import (
 	"testing"
 )
 
-// TestCreateStagedRefusesAnExistingPath: the command-line tools stage under
+// TestCreateRefusesAnExistingPath: temporary files are staged under
 // names that are trivially predictable from the file they are rewriting, in
 // whatever directory that file happens to live in. os.Create would follow a
 // symlink planted at one of them; this must not.
-func TestCreateStagedRefusesAnExistingPath(t *testing.T) {
+func TestCreateRefusesAnExistingPath(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	if err := os.WriteFile(target, []byte("original"), 0o644); err != nil {
@@ -20,7 +20,7 @@ func TestCreateStagedRefusesAnExistingPath(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("this filesystem has no symlinks: %v", err)
 	}
-	f, err := createStaged(link)
+	f, err := Create(link)
 	if err != nil {
 		t.Fatalf("staging over a symlink failed for the wrong reason: %v", err)
 	}
@@ -45,12 +45,12 @@ func TestPreserveModeKeepsTheDestinationBits(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := filepath.Join(dir, "world.pile.upgrade")
-	f, err := createStaged(tmp)
+	f, err := Create(tmp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	if err := preserveMode(tmp, dst); err != nil {
+	if err := PreserveMode(tmp, dst); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(tmp)
@@ -62,7 +62,7 @@ func TestPreserveModeKeepsTheDestinationBits(t *testing.T) {
 	}
 	// A destination that does not exist leaves the staging mode alone, and one
 	// that is not a regular file is not something to copy bits from.
-	if err := preserveMode(tmp, filepath.Join(dir, "absent")); err != nil {
+	if err := PreserveMode(tmp, filepath.Join(dir, "absent")); err != nil {
 		t.Fatalf("a missing destination was an error: %v", err)
 	}
 }

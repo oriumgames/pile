@@ -9,6 +9,7 @@ import (
 
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // Save synchronously writes all dirty dimensions. Unchanged dimensions are
@@ -246,27 +247,6 @@ func (p *Provider) hasIndexed() bool {
 	return false
 }
 
-// syncDir fsyncs a directory so a rename into it is durable: on many
-// filesystems the rename is not persisted until the directory itself is
-// synced, so a crash could otherwise resurrect the pre-rename file.
-func syncDir(dir string) error {
-	if dir == "" {
-		dir = "."
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("pile: open directory for sync: %w", err)
-	}
-	err = d.Sync()
-	if cerr := d.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return fmt.Errorf("pile: sync directory %s: %w", dir, err)
-	}
-	return nil
-}
-
 // SaveAs writes the provider's complete current state (including
 // base-provider columns for instances) as a fresh world at dir. The provider
 // itself is unchanged; an in-memory instance stays in memory. Works on
@@ -339,7 +319,7 @@ func (p *Provider) writeFile(path string, d *format.WorldData) error {
 		return fmt.Errorf("pile: create world directory: %w", err)
 	}
 	tmp := path + ".tmp"
-	f, err := createExclusive(tmp)
+	f, err := staging.Create(tmp)
 	if err != nil {
 		return fmt.Errorf("pile: create %s: %w", tmp, err)
 	}
@@ -364,7 +344,7 @@ func (p *Provider) writeFile(path string, d *format.WorldData) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("pile: close %s: %w", tmp, err)
 	}
-	if err := preserveMode(tmp, path); err != nil {
+	if err := staging.PreserveMode(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -372,7 +352,7 @@ func (p *Provider) writeFile(path string, d *format.WorldData) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("pile: rename %s: %w", tmp, err)
 	}
-	return syncDir(filepath.Dir(path))
+	return staging.SyncDir(filepath.Dir(path))
 }
 
 // compactThreshold is the garbage ratio past which Close compacts an

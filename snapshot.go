@@ -3,7 +3,7 @@ package pile
 import (
 	"errors"
 	"fmt"
-	"io"
+	"github.com/oriumgames/pile/internal/staging"
 	"os"
 	"path/filepath"
 	"slices"
@@ -95,7 +95,7 @@ func publishSnapshot(dir, name string, files []string) error {
 	}
 	root := filepath.Join(dir, snapshotsDirName)
 	dst := filepath.Join(root, name)
-	staging := filepath.Join(root, stagingPrefix+name)
+	partial := filepath.Join(root, stagingPrefix+name)
 	aside := filepath.Join(root, replacedPrefix+name)
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
@@ -103,22 +103,22 @@ func publishSnapshot(dir, name string, files []string) error {
 	if err := healSnapshot(dir, name); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(staging); err != nil {
+	if err := os.RemoveAll(partial); err != nil {
 		return err
 	}
-	if err := os.Mkdir(staging, 0o755); err != nil {
+	if err := os.Mkdir(partial, 0o755); err != nil {
 		return err
 	}
 	fail := func(err error) error {
-		_ = os.RemoveAll(staging)
+		_ = os.RemoveAll(partial)
 		return err
 	}
 	for _, src := range files {
-		if err := copyFile(src, filepath.Join(staging, filepath.Base(src))); err != nil {
+		if err := staging.Copy(src, filepath.Join(partial, filepath.Base(src))); err != nil {
 			return fail(err)
 		}
 	}
-	if err := syncDir(staging); err != nil {
+	if err := staging.SyncDir(partial); err != nil {
 		return fail(err)
 	}
 	if err := os.RemoveAll(aside); err != nil {
@@ -130,19 +130,19 @@ func publishSnapshot(dir, name string, files []string) error {
 	} else if err != nil {
 		return fail(err)
 	}
-	if err := os.Rename(staging, dst); err != nil {
+	if err := os.Rename(partial, dst); err != nil {
 		if replaced {
 			err = errors.Join(err, os.Rename(aside, dst))
 		}
 		return fail(err)
 	}
-	if err := syncDir(root); err != nil {
+	if err := staging.SyncDir(root); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(aside); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	return staging.SyncDir(dir)
 }
 
 // healSnapshot finishes a replacement that a crash stopped between its two
@@ -297,14 +297,14 @@ func (p *Provider) Rollback(name string) error {
 		}
 		f := staged{dst: filepath.Join(p.dir, e.Name())}
 		f.tmp = f.dst + ".rollback"
-		if err := copyFile(filepath.Join(src, e.Name()), f.tmp); err != nil {
+		if err := staging.Copy(filepath.Join(src, e.Name()), f.tmp); err != nil {
 			_ = os.Remove(f.tmp)
 			cleanup()
 			return fmt.Errorf("pile: rollback %s: %w", name, err)
 		}
 		files = append(files, f)
 		// Before the original moves aside, or there is no mode left to copy.
-		if err := preserveMode(f.tmp, f.dst); err != nil {
+		if err := staging.PreserveMode(f.tmp, f.dst); err != nil {
 			cleanup()
 			return fmt.Errorf("pile: rollback %s: %w", name, err)
 		}
@@ -341,7 +341,7 @@ func (p *Provider) Rollback(name string) error {
 			undoErr = errors.Join(undoErr, os.Rename(pk.aside, pk.path))
 		}
 		cleanup()
-		undoErr = errors.Join(undoErr, syncDir(p.dir))
+		undoErr = errors.Join(undoErr, staging.SyncDir(p.dir))
 		if p.conf.appendMode {
 			// The handles were closed, which checkpointed them, so the files
 			// hold every column that was stored.
@@ -378,7 +378,7 @@ func (p *Provider) Rollback(name string) error {
 		}
 		placed = append(placed, f.dst)
 	}
-	if err := syncDir(p.dir); err != nil {
+	if err := staging.SyncDir(p.dir); err != nil {
 		return fail(err)
 	}
 	if err := p.loadFromDisk(); err != nil {
@@ -388,36 +388,5 @@ func (p *Provider) Rollback(name string) error {
 	for _, pk := range park {
 		_ = os.Remove(pk.aside)
 	}
-	return syncDir(p.dir)
-}
-
-// copyFile copies src to dst, fsyncing the destination.
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	fi, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	out, err := createExclusive(dst)
-	if err != nil {
-		return err
-	}
-	// A copy of a world the operator closed to others stays closed.
-	if err := out.Chmod(fi.Mode().Perm()); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return staging.SyncDir(p.dir)
 }

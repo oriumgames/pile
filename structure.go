@@ -12,6 +12,7 @@ import (
 	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/df-mc/goleveldb/leveldb"
 	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
 )
 
 // Structure is a block region stored in the pile structure format. It
@@ -108,7 +109,7 @@ func LoadStructure(path string, opts ...StructureOption) (*Structure, error) {
 // Save writes the structure to a file atomically.
 func (s *Structure) Save(path string) error {
 	tmp := path + ".tmp"
-	f, err := createExclusive(tmp)
+	f, err := staging.Create(tmp)
 	if err != nil {
 		return err
 	}
@@ -123,14 +124,14 @@ func (s *Structure) Save(path string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := preserveMode(tmp, path); err != nil {
+	if err := staging.PreserveMode(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	return syncDir(filepath.Dir(path))
+	return staging.SyncDir(filepath.Dir(path))
 }
 
 // Data exposes the underlying structure data. It is the Structure's own, not a

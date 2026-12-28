@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io"
-	"os"
 
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile/format"
@@ -25,37 +23,4 @@ func openIndexed(f string, reg world.BlockRegistry, readOnly bool, limit decodeL
 		return nil, fmt.Errorf("%s: damaged: %w\nan older checkpoint holds %d chunks; restore a backup, or accept that state with `pile compact --recover`, which keeps the damaged file beside it", f, damage, n)
 	}
 	return w, nil
-}
-
-// keepDamaged copies a damaged file to <file>.damaged before it is rewritten.
-// An existing copy is left alone: the first is the closest to the original.
-func keepDamaged(f string) (string, error) {
-	keep := f + ".damaged"
-	if _, err := os.Lstat(keep); err == nil {
-		return keep, nil
-	}
-	in, err := os.Open(f)
-	if err != nil {
-		return "", err
-	}
-	defer in.Close()
-	out, err := createStaged(keep)
-	if err != nil {
-		return "", err
-	}
-	_, err = io.Copy(out, in)
-	if err2 := out.Sync(); err == nil {
-		err = err2
-	}
-	if err2 := out.Close(); err == nil {
-		err = err2
-	}
-	if err == nil {
-		err = preserveMode(keep, f)
-	}
-	if err != nil {
-		_ = os.Remove(keep)
-		return "", err
-	}
-	return keep, nil
 }
