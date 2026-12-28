@@ -77,7 +77,7 @@ func (w *IndexedWorld) loadDirectory(ref frameRef) error {
 		}
 		stored := make([]byte, ref.length)
 		if _, err := w.f.ReadAt(stored, ref.off); err != nil {
-			return corruptf("read %s frame: %v", what, err)
+			return fmt.Errorf("pile: read %s frame: %w", what, err)
 		}
 		if xxhash.Sum64(stored) != ref.hash {
 			return fmt.Errorf("%w: %s frame at %d", ErrChecksum, what, ref.off)

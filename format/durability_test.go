@@ -899,20 +899,36 @@ func TestReadErrorIsNotDamage(t *testing.T) {
 	if err := w.Store(buildTestColumn(t, reg, 0, 0)); err != nil {
 		t.Fatal(err)
 	}
-	off := w.dir[[2]int32{0, 0}].off
-	f, err := w.reopenFile(path)
-	if err != nil {
+	older := w.dir[[2]int32{0, 0}].off
+	if err := w.Checkpoint(); err != nil {
 		t.Fatal(err)
+	}
+	if err := w.Store(buildTestColumn(t, reg, 1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	offsets := map[string]int64{
+		"record":          older,
+		"footer":          w.end - footerSize,
+		"directory":       w.dirRef.off,
+		"palette segment": w.blockSegs[len(w.blockSegs)-1].off,
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := openIndexedOn(flakyFile{f, off}, path, reg, true); err == nil {
-		n := r.ChunkCount()
-		_ = r.Close()
-		t.Fatalf("opened with %d columns", n)
-	} else if !errors.Is(err, errFlaky) {
-		t.Fatalf("got %v, want the read error", err)
+	for name, off := range offsets {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := openIndexedOn(flakyFile{f, off}, path, reg, true); err == nil {
+			t.Errorf("%s: opened with %d columns", name, r.ChunkCount())
+		} else if !errors.Is(err, errFlaky) {
+			t.Errorf("%s: got %v, want the read error", name, err)
+		}
+		_ = f.Close()
 	}
 	if !damagedContent(io.ErrUnexpectedEOF) {
 		t.Error("a truncated file is damage")

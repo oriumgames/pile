@@ -183,7 +183,10 @@ const maxRecoveryEntries = 1 << 24
 // validates completely, so a torn or rotten checkpoint falls back to the
 // previous one instead of failing the open.
 func (w *IndexedWorld) adoptCheckpoint() error {
-	cands := w.footerCandidates()
+	cands, err := w.footerCandidates()
+	if err != nil {
+		return err
+	}
 	// Follow each candidate's chain as well: when every recent checkpoint
 	// references a damaged shared frame, an older link may still be intact.
 	seen := map[int64]bool{}
@@ -196,7 +199,7 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 		prev := cands[i].prev
 		for prev != 0 && !seen[prev] && len(cands) < maxCheckpointChain {
 			seen[prev] = true
-			c, ok := w.tryFooter(prev)
+			c, ok, _ := w.tryFooter(prev)
 			if !ok {
 				break
 			}
@@ -209,7 +212,7 @@ func (w *IndexedWorld) adoptCheckpoint() error {
 	if w.recoveryBudget > 0 {
 		w.recoveryLeft = w.recoveryBudget
 	}
-	err := error(corruptf("no valid checkpoint footer found"))
+	err = corruptf("no valid checkpoint footer found")
 	w.damage = nil
 	var damage error
 	for _, c := range cands {
@@ -279,19 +282,30 @@ type footerCand struct {
 
 // footerCandidates returns candidates newest-first: the footer at EOF, then
 // candidates found scanning backwards (bounded), for torn-write recovery.
-func (w *IndexedWorld) footerCandidates() []footerCand {
+//
+// A failed read before the first valid footer is an error: the newest checkpoint
+// may be the one that could not be read, and skipping it would silently open an
+// older world. Later failures only cost fallback candidates.
+func (w *IndexedWorld) footerCandidates() ([]footerCand, error) {
 	var out []footerCand
+	var readErr error
 	seen := map[int64]bool{}
 	add := func(off int64) {
 		if seen[off] {
 			return
 		}
 		seen[off] = true
-		if c, ok := w.tryFooter(off); ok {
+		c, ok, err := w.tryFooter(off)
+		if ok {
 			out = append(out, c)
+		} else if err != nil && !damagedContent(err) && len(out) == 0 && readErr == nil {
+			readErr = err
 		}
 	}
 	add(w.end - footerSize)
+	if readErr != nil {
+		return nil, readErr
+	}
 
 	const window = 64 << 10
 	const maxCandidates = 64
@@ -299,6 +313,9 @@ func (w *IndexedWorld) footerCandidates() []footerCand {
 		lo := max(hi-window, headerSize)
 		buf := make([]byte, hi-lo)
 		if _, err := w.f.ReadAt(buf, lo); err != nil {
+			if len(out) == 0 && !damagedContent(err) {
+				return nil, fmt.Errorf("pile: scan for a checkpoint: %w", err)
+			}
 			break
 		}
 		for i := len(buf) - 4; i >= 0 && len(out) < maxCandidates; i-- {
@@ -307,6 +324,9 @@ func (w *IndexedWorld) footerCandidates() []footerCand {
 			}
 			// Magic sits at the end of the footer.
 			add(lo + int64(i) - (footerSize - 4))
+			if readErr != nil {
+				return nil, readErr
+			}
 		}
 		// Overlap windows by the footer size so a footer spanning the
 		// boundary is still found.
@@ -315,21 +335,22 @@ func (w *IndexedWorld) footerCandidates() []footerCand {
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 // tryFooter validates a footer candidate at off: magic, directory bounds and
-// hash, and the previous-footer chain field.
-func (w *IndexedWorld) tryFooter(off int64) (footerCand, bool) {
+// hash, and the previous-footer chain field. The error is set
+// only when a read failed.
+func (w *IndexedWorld) tryFooter(off int64) (footerCand, bool, error) {
 	if off < headerSize || off+footerSize > w.end {
-		return footerCand{}, false
+		return footerCand{}, false, nil
 	}
 	buf := make([]byte, footerSize)
 	if _, err := w.f.ReadAt(buf, off); err != nil {
-		return footerCand{}, false
+		return footerCand{}, false, fmt.Errorf("pile: read checkpoint: %w", err)
 	}
 	if [4]byte(buf[footerSize-4:]) != footerMagic {
-		return footerCand{}, false
+		return footerCand{}, false, nil
 	}
 	wantHash := binary.LittleEndian.Uint64(buf[0:8])
 	dirOffU := binary.LittleEndian.Uint64(buf[8:16])
@@ -339,27 +360,27 @@ func (w *IndexedWorld) tryFooter(off int64) (footerCand, bool) {
 	// Bounds without overflow: compare by subtraction against the footer's
 	// own offset, and cap the frame size explicitly before any allocation.
 	if dirOffU > uint64(off) || dirLenU > maxFrameLen || dirLenU == 0 || dirLenU > uint64(off)-dirOffU {
-		return footerCand{}, false
+		return footerCand{}, false, nil
 	}
 	dirOff, dirLen, prev := int64(dirOffU), int64(dirLenU), int64(prevU)
 	if dirOff < headerSize {
-		return footerCand{}, false
+		return footerCand{}, false, nil
 	}
 	// Chain sanity: the previous footer must be older than this one (or 0
 	// for the first checkpoint).
 	if prev != 0 && (prev < headerSize || prev >= off) {
-		return footerCand{}, false
+		return footerCand{}, false, nil
 	}
 	frame := make([]byte, dirLen)
 	if _, err := w.f.ReadAt(frame, dirOff); err != nil {
-		return footerCand{}, false
+		return footerCand{}, false, fmt.Errorf("pile: read checkpoint: %w", err)
 	}
 	if checkpointHash(w.hdrBytes, frame, buf[8:]) != wantHash {
 		// The physical header may be the damaged part, so retry with the image
 		// rebuilt from the directory's own copy of the fields.
 		img, ok := prologueHeaderImage(frame)
 		if !ok || checkpointHash(img, frame, buf[8:]) != wantHash {
-			return footerCand{}, false
+			return footerCand{}, false, nil
 		}
 	}
 	return footerCand{
@@ -367,5 +388,5 @@ func (w *IndexedWorld) tryFooter(off int64) (footerCand, bool) {
 		dirRef: frameRef{off: dirOff, length: uint32(dirLen), hash: wantHash},
 		gen:    gen,
 		prev:   prev,
-	}, true
+	}, true, nil
 }
