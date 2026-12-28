@@ -144,6 +144,9 @@ is the dial for anything reading files it did not write. Passing nothing, or
 `0`, selects a default policy of a few gibibytes. A caller may set a lower or a higher
 limit, up to the format's own ceiling.
 
+`ReadMeta` decodes no columns but still decompresses the whole body, so there the
+limit applies to the size of that body.
+
 It is **per handle** for `OpenIndexed` — the directory it keeps resident plus
 one decoded record — because indexed mode decodes a record at a time and a
 per-call number would bound nothing.

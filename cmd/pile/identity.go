@@ -76,7 +76,11 @@ func hashTarget(path string, reg world.BlockRegistry, limit decodeLimit) (map[st
 			return nil, err
 		}
 		// A structure, or a solid world file, hashes as it stands.
-		if m, err := format.ReadMeta(data, limit.readOpts()...); err == nil && m.Mode == format.ModeSolid {
+		_, err = format.ReadMeta(data, limit.readOpts()...)
+		if errors.Is(err, format.ErrDecodeBudget) {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if err == nil {
 			h, err := format.ContentHash(data, reg, limit.readOpts()...)
 			if err != nil {
 				return nil, err

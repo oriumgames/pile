@@ -147,9 +147,9 @@ type readConfig struct {
 //   - Any other value is used as given, clamped to what §8 permits.
 //
 // It charges everything a decode builds, and the decompressed body of a solid
-// file or structure. It does not charge the frames of an indexed file, which are
-// inflated one at a time under §8's frame ceilings, or ReadMeta, which decodes no
-// columns. The costs are estimates of live memory, so leave headroom.
+// file or structure, also in ReadMeta. It does not charge the frames of an indexed
+// file, which are inflated one at a time under §8's frame ceilings. The costs are
+// estimates of live memory, so leave headroom.
 func MaxDecodedBytes(n int64) ReadOption {
 	return func(c *readConfig) { c.maxDecodedBytes = n }
 }

@@ -182,16 +182,14 @@ func readMetaBlobs(r *reader, flags uint32) (settings, userData, stats []byte, e
 // ReadMeta parses header fields and metadata blobs from a complete file without
 // decoding any chunk data.
 //
-// It accepts ReadOptions so a caller can pass one policy to every reader, but
-// MaxDecodedBytes does not apply here: no columns or section storages are
-// decoded, and §8's own ceilings bound the body and its NBT.
+// The whole body is still decompressed, so a MaxDecodedBytes option bounds its
+// size. Exceeding it returns ErrDecodeBudget.
 func ReadMeta(file []byte, opts ...ReadOption) (*Meta, error) {
-	_ = newReadConfig(opts)
 	h, stored, err := parseFrame(file)
 	if err != nil {
 		return nil, err
 	}
-	body, err := decompressBody(h, stored, readConfig{})
+	body, err := decompressBody(h, stored, newReadConfig(opts))
 	if err != nil {
 		return nil, err
 	}

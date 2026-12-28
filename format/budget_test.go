@@ -201,6 +201,8 @@ func TestDecodeBudgetReachesEveryReader(t *testing.T) {
 		call func(opts ...ReadOption) error
 	}{
 		{"ReadWorld", func(o ...ReadOption) error { _, err := ReadWorld(worldFile, reg, o...); return err }},
+		{"ReadMeta/world", func(o ...ReadOption) error { _, err := ReadMeta(worldFile, o...); return err }},
+		{"ReadMeta/structure", func(o ...ReadOption) error { _, err := ReadMeta(structFile, o...); return err }},
 		{"ReadStructure", func(o ...ReadOption) error { _, err := ReadStructure(structFile, reg, o...); return err }},
 		{"ContentHash/world", func(o ...ReadOption) error { _, err := ContentHash(worldFile, reg, o...); return err }},
 		{"ContentHash/structure", func(o ...ReadOption) error { _, err := ContentHash(structFile, reg, o...); return err }},
@@ -233,11 +235,6 @@ func TestDecodeBudgetReachesEveryReader(t *testing.T) {
 				t.Fatalf("a policy refusal claimed the file is corrupt: %v", err)
 			}
 		})
-	}
-
-	// ReadMeta takes the option but decodes no columns or storages, so it cannot bind.
-	if _, err := ReadMeta(worldFile, MaxDecodedBytes(1)); err != nil {
-		t.Fatalf("ReadMeta refused under a ceiling it decodes nothing against: %v", err)
 	}
 }
 
