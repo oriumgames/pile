@@ -165,6 +165,11 @@ This does **not** make the block behave — a placeholder has no model, no
 collision and no behaviour. It moves the world; implementing the pack is a
 separate job.
 
+The other direction needs no flag. `pile convert` from pile to leveldb writes
+those states under their own names, so converting back takes `--permissive`
+again. A biome this build does not know stops it: leveldb stores biomes by number
+and pile only has the name.
+
 `pile blocks --custom <world>` lists what a world needs registered, and works
 on worlds `pile convert` cannot open, because it reads palettes without
 decoding a chunk.

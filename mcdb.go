@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
@@ -14,12 +17,6 @@ import (
 	"github.com/df-mc/goleveldb/leveldb/opt"
 	"github.com/oriumgames/pile/format"
 )
-
-// mcdbDimensions is the set a conversion walks. dragonfly's provider interface
-// is per-dimension and has no "every dimension" call, so the list is written
-// out; a custom dimension has no leveldb encoding of its own and so cannot
-// appear in one of these worlds.
-var mcdbDimensions = []world.Dimension{world.Overworld, world.Nether, world.End}
 
 // IsMCDB reports whether dir holds a dragonfly leveldb world.
 func IsMCDB(dir string) bool {
@@ -81,27 +78,11 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 	}
 	defer func() { _ = db.Close() }()
 
-	// Build the world in a directory of this call's own and publish it when it
-	// is complete. A conversion that fails must leave nothing, since a partial
-	// world opens, renders and looks like a finished one, and it must not take
-	// anything else with it: this used to remove dst on failure, which deleted
-	// whatever dst already held, and the source world itself when the two were
-	// the same directory.
-	parent, base := filepath.Split(filepath.Clean(dst))
-	if parent == "" {
-		parent = "."
-	}
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return 0, fmt.Errorf("pile: create %s: %w", parent, err)
-	}
-	staging, err := os.MkdirTemp(parent, base+".import-*")
+	built, cleanup, err := stageConversion(dst)
 	if err != nil {
-		return 0, fmt.Errorf("pile: create staging directory: %w", err)
+		return 0, err
 	}
-	defer func() { _ = os.RemoveAll(staging) }()
-	// One level down, so the world directory gets ordinary permissions rather
-	// than MkdirTemp's private ones.
-	built := filepath.Join(staging, "world")
+	defer cleanup()
 
 	p, err := Open(built, opts...)
 	if err != nil {
@@ -136,15 +117,41 @@ func ImportMCDB(src, dst string, opts ...Option) (int, error) {
 		return 0, err
 	}
 	closed = true
-	if err := publishImport(built, dst); err != nil {
+	if err := publishConversion(built, dst); err != nil {
 		return 0, fmt.Errorf("pile: publish %s: %w", dst, err)
 	}
 	return total, nil
 }
 
-// publishImport moves a finished conversion to dst. A dst that already exists
+// stageConversion creates a directory to build dst's world in and returns the
+// path to build it at. The caller publishes the world once it is complete and
+// calls cleanup either way.
+//
+// A conversion that fails must leave nothing, since a partial world opens,
+// renders and looks like a finished one, and it must not take anything else
+// with it: ImportMCDB used to remove dst on failure, which deleted whatever dst
+// already held, and the source world itself when the two were the same
+// directory.
+func stageConversion(dst string) (built string, cleanup func(), err error) {
+	parent, base := filepath.Split(filepath.Clean(dst))
+	if parent == "" {
+		parent = "."
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", nil, fmt.Errorf("pile: create %s: %w", parent, err)
+	}
+	staging, err := os.MkdirTemp(parent, base+".partial-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("pile: create staging directory: %w", err)
+	}
+	// One level down, so the world directory gets ordinary permissions rather
+	// than MkdirTemp's private ones.
+	return filepath.Join(staging, "world"), func() { _ = os.RemoveAll(staging) }, nil
+}
+
+// publishConversion moves a finished conversion to dst. A dst that already exists
 // keeps what it holds and gains the world's files.
-func publishImport(built, dst string) error {
+func publishConversion(built, dst string) error {
 	if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
 		if err := os.Rename(built, dst); err != nil {
 			return err
@@ -213,7 +220,15 @@ func isWithin(path, dir string) (bool, error) {
 // returns the number of columns converted.
 //
 // dst must not already hold an mcdb world, so the result contains only live
-// keys rather than whatever was there plus this world on top.
+// keys rather than whatever was there plus this world on top. Nothing appears
+// in dst until the conversion has succeeded.
+//
+// Block states the registry does not know, which pile preserves, are written
+// under their own names. The exported world is then like any other that uses a
+// behaviour pack: dragonfly loads those chunks only with the states registered,
+// and ImportMCDB needs RegisterMCDBStates. A biome the registry does not know
+// fails the export, because leveldb stores biomes by number and pile only has
+// the name.
 //
 // Options are the provider options the *source* is opened with. A caller
 // converting a world it did not write should pass MaxDecodedBytes: this walks
@@ -223,38 +238,136 @@ func ExportMCDB(src, dst string, opts ...Option) (int, error) {
 	if IsMCDB(dst) {
 		return 0, fmt.Errorf("pile: %s already contains an mcdb world; refusing to write into it", dst)
 	}
-	p, err := Open(src, append(opts, ReadOnly())...)
+	conf := defaultConfig()
+	for _, o := range opts {
+		o(&conf)
+	}
+	reg := newExportRegistry(conf.registry)
+	p, err := Open(src, append(slices.Clone(opts), Registry(reg), ReadOnly())...)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = p.Close() }()
 
-	db, err := mcdb.Open(dst)
+	built, cleanup, err := stageConversion(dst)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+	db, err := mcdb.Config{Blocks: reg}.Open(built)
 	if err != nil {
 		return 0, fmt.Errorf("pile: create mcdb %s: %w", dst, err)
 	}
 	total := 0
-	for _, dim := range mcdbDimensions {
-		for pos, col := range p.Columns(dim) {
-			if err := db.StoreColumn(pos, dim, col); err != nil {
-				_ = db.Close()
-				return total, fmt.Errorf("pile: store column %v (%v): %w", pos, dim, err)
-			}
-			total++
-		}
-		// A short iteration would silently drop chunks from the output, and a
-		// conversion that loses part of a world without saying so is worse
-		// than one that fails.
-		if err := p.IterError(); err != nil {
+	for _, id := range slices.Sorted(maps.Keys(p.dims)) {
+		n, err := p.exportDimension(db, p.dims[id].dim)
+		if err != nil {
 			_ = db.Close()
-			return total, err
+			return 0, err
 		}
+		total += n
 	}
 	db.SaveSettings(p.Settings())
 	if err := db.Close(); err != nil {
-		return total, err
+		return 0, err
+	}
+	if err := publishConversion(built, dst); err != nil {
+		return 0, fmt.Errorf("pile: publish %s: %w", dst, err)
 	}
 	return total, nil
+}
+
+// exportDimension writes every column of a dimension to db, reading append-mode
+// columns one at a time. The columns are not copied: the provider is the
+// export's own.
+func (p *Provider) exportDimension(db *mcdb.DB, dim world.Dimension) (int, error) {
+	ds := p.dim(dim)
+	n := 0
+	for _, k := range p.dimKeys(dim) {
+		pos := world.ChunkPos{k[0], k[1]}
+		c := ds.cols[k]
+		if ds.iw != nil {
+			var err error
+			if c, err = ds.iw.Column(k[0], k[1]); err != nil {
+				return n, fmt.Errorf("pile: read column %v (%v): %w", pos, dim, err)
+			}
+		}
+		if len(c.UnknownBiomes) > 0 {
+			name := c.UnknownBiomeNames[c.UnknownBiomes[0].State]
+			return n, fmt.Errorf("pile: column %v (%v) uses biome %q, which is not registered; "+
+				"leveldb stores biomes by number, so it cannot be exported", pos, dim, name)
+		}
+		if err := db.StoreColumn(pos, dim, c.Col); err != nil {
+			return n, fmt.Errorf("pile: store column %v (%v): %w", pos, dim, err)
+		}
+		n++
+	}
+	return n, nil
+}
+
+// exportRegistry is a block registry that also holds every state it is asked
+// for and does not know, under runtime IDs past the real ones. Decoding a world
+// with it resolves everything, so the encoder on the other side writes back the
+// states the file has rather than a placeholder's. It is only good for moving
+// states: such a runtime ID has no block behind it.
+type exportRegistry struct {
+	world.BlockRegistry
+	mu     sync.Mutex
+	base   uint32
+	states []world.BlockState
+	ids    map[string]uint32
+}
+
+func newExportRegistry(reg world.BlockRegistry) *exportRegistry {
+	reg.Finalize()
+	return &exportRegistry{BlockRegistry: reg, base: uint32(reg.BlockCount()), ids: map[string]uint32{}}
+}
+
+func (r *exportRegistry) StateToRuntimeID(name string, props map[string]any) (uint32, bool) {
+	key := name + "\x00" + exportKey(props)
+	if rid, ok := r.BlockRegistry.StateToRuntimeID(name, props); ok {
+		// dragonfly answers unknown properties with the block's default state.
+		if gotName, got, ok := r.BlockRegistry.RuntimeIDToState(rid); ok && gotName+"\x00"+exportKey(got) == key {
+			return rid, true
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rid, ok := r.ids[key]
+	if !ok {
+		rid = r.base + uint32(len(r.states))
+		r.ids[key] = rid
+		r.states = append(r.states, world.BlockState{Name: name, Properties: maps.Clone(props)})
+	}
+	return rid, true
+}
+
+func (r *exportRegistry) RuntimeIDToState(rid uint32) (string, map[string]any, bool) {
+	if rid < r.base {
+		return r.BlockRegistry.RuntimeIDToState(rid)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if i := int(rid - r.base); i < len(r.states) {
+		return r.states[i].Name, r.states[i].Properties, true
+	}
+	return "", nil, false
+}
+
+// exportKey is stateKey with the value types told apart, except that a boolean
+// is the byte Bedrock stores it as.
+func exportKey(props map[string]any) string {
+	typed := make(map[string]any, len(props))
+	for k, v := range props {
+		if b, ok := v.(bool); ok {
+			v = uint8(0)
+			if b {
+				v = uint8(1)
+			}
+		}
+		typed[k] = fmt.Sprintf("%T:%v", v, v)
+	}
+	return stateKey(typed)
 }
 
 // dedupeBlockEntities drops block entities that repeat an earlier one at the
