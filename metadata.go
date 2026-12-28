@@ -14,7 +14,8 @@ func (p *Provider) UserData() []byte {
 	return cloneBytes(p.userData)
 }
 
-// SetUserData stores the world's application metadata blob.
+// SetUserData stores the world's application metadata blob, persisted on the
+// next save. Set after Close it is never saved.
 func (p *Provider) SetUserData(b []byte) {
 	if p.conf.readOnly {
 		return
@@ -79,6 +80,9 @@ func (p *Provider) SetChunkUserData(pos world.ChunkPos, dim world.Dimension, b [
 		// would otherwise be reverted to older block data.
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if err := p.storable(); err != nil {
+			return err
+		}
 		ds := p.dim(dim)
 		if ds.iw == nil {
 			return nil
@@ -99,6 +103,9 @@ func (p *Provider) SetChunkUserData(pos world.ChunkPos, dim world.Dimension, b [
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.storable(); err != nil {
+		return err
+	}
 	ds := p.dim(dim)
 	key := [2]int32{pos[0], pos[1]}
 	if c, ok := ds.cols[key]; ok {

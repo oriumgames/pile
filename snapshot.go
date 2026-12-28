@@ -267,7 +267,7 @@ func (p *Provider) Rollback(name string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return errors.New("pile: provider is closed")
+		return ErrClosed
 	}
 	if err := healSnapshot(p.dir, name); err != nil {
 		return fmt.Errorf("pile: snapshot %q: %w", name, err)

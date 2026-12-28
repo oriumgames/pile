@@ -34,10 +34,11 @@ func (p *Provider) Save() error {
 // scheduled save always observes the latest state. No-op when read-only.
 //
 // It reports nothing, because there is nobody to report to. A background save
-// that fails is remembered and returned by the next Save or Close, so the
-// failure is not lost — but only the most recent one is kept, and a process
-// that only ever calls SaveAsync never observes any of them. Anything that
-// must know a save succeeded has to call Save.
+// that fails is remembered and returned by the next Save, and what it did not
+// write stays pending, so Close tries again and reports that attempt. Only the
+// most recent failure is kept, and a process that only ever calls SaveAsync
+// never observes any of them. Anything that must know a save succeeded has to
+// call Save.
 func (p *Provider) SaveAsync() {
 	// This guard has no input of its own and no test can give it one: every
 	// method that could set a dirty flag refuses a read-only provider first,
@@ -76,7 +77,7 @@ func (p *Provider) runSaver() {
 		p.mu.Unlock()
 		if err := p.saveNow(); err != nil {
 			p.mu.Lock()
-			p.lastSaveErr = err // surfaced by the next Save/Close
+			p.lastSaveErr = err // surfaced by the next Save
 			p.mu.Unlock()
 		}
 	}
@@ -103,15 +104,20 @@ func (p *Provider) saveNow() error {
 // saveHeld performs a save with saveMu already held, so callers that must
 // stay serialised with the write phase (Snapshot) can bracket more work.
 func (p *Provider) saveHeld() error {
-	p.mu.Lock()
 	if p.dir == "" { // in-memory provider: nothing to persist
-		p.mu.Unlock()
 		return nil
 	}
-	settings, err := settingsToNBT(p.settings, p.settingsExtra)
+	settings, err := p.lockWithSettings()
+	if err == nil && p.closed {
+		if !p.pending() {
+			p.mu.Unlock()
+			return nil
+		}
+		err = ErrClosed
+	}
 	if err != nil {
 		p.mu.Unlock()
-		return fmt.Errorf("pile: encode settings: %w", err)
+		return fmt.Errorf("pile: save: %w", err)
 	}
 	userData := cloneBytes(p.userData)
 
@@ -266,8 +272,7 @@ func syncDir(dir string) error {
 // itself is unchanged; an in-memory instance stays in memory. Works on
 // read-only providers: it writes a copy, not the source.
 func (p *Provider) SaveAs(dir string) error {
-	p.mu.Lock()
-	settings, err := settingsToNBT(p.settings, p.settingsExtra)
+	settings, err := p.lockWithSettings()
 	if err != nil {
 		p.mu.Unlock()
 		return fmt.Errorf("pile: encode settings: %w", err)
@@ -378,9 +383,14 @@ const compactThreshold = 0.5
 // closed. It waits for any in-flight background save to finish first. In
 // append mode, dimension files past the garbage threshold are compacted.
 //
-// A Close that fails does not close the provider: the error is returned, the
-// state stays dirty, and Close may be retried once the underlying problem
-// (a full disk, say) is resolved.
+// A store that returned nil before or during Close is saved by it, and a later
+// one returns ErrClosed. Worlds sharing a provider therefore have to be closed
+// before the one that closes it, which in dragonfly is the one created first.
+//
+// A Close whose save fails does not close the provider: the error is returned,
+// the state stays dirty, and Close may be retried once the underlying problem
+// (a full disk, say) is resolved. An error from compacting or closing an
+// append-mode file is reported with the provider closed.
 func (p *Provider) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -391,60 +401,58 @@ func (p *Provider) Close() error {
 		p.mu.Unlock()
 		return errors.New("pile: Close already in progress")
 	}
-	p.closing = true
-	readOnly := p.conf.readOnly
+	p.closing = true // no more background saves
 	p.mu.Unlock()
 
-	// Stop accepting background saves while closing, but stay open so a
-	// failure is recoverable.
-	unwind := func(err error) error {
-		p.mu.Lock()
-		p.closing = false
-		p.mu.Unlock()
-		return err
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	err := p.saveUntilClean()
+	defer p.mu.Unlock()
+	p.closing, p.refusing = false, false
+	if err != nil {
+		return err // still open, so the failure is recoverable
 	}
+	p.closed = true
+	p.lastSaveErr = nil // what that save missed has been saved now
 
-	if !readOnly {
-		err := p.saveNow()
-		p.mu.Lock()
-		if last := p.lastSaveErr; last != nil {
-			p.lastSaveErr = nil
-			err = errors.Join(last, err)
+	var firstErr error
+	for _, ds := range p.dims {
+		if ds.iw == nil {
+			continue
 		}
-		p.mu.Unlock()
-		if err != nil {
-			return unwind(err)
-		}
-	}
-	if p.conf.appendMode {
-		p.saveMu.Lock()
-		defer p.saveMu.Unlock()
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		var firstErr error
-		for _, ds := range p.dims {
-			if ds.iw == nil {
-				continue
-			}
-			// Not on a world that stepped back past a damaged checkpoint: what
-			// counts as garbage there is mostly the columns that were lost.
-			if !readOnly && ds.iw.Damage() == nil && ds.iw.GarbageRatio() > compactThreshold {
-				if cerr := ds.iw.Compact(); cerr != nil && firstErr == nil {
-					firstErr = cerr
-				}
-			}
-			if cerr := ds.iw.Close(); cerr != nil && firstErr == nil {
+		// Not on a world that stepped back past a damaged checkpoint: what
+		// counts as garbage there is mostly the columns that were lost.
+		if !p.conf.readOnly && ds.iw.Damage() == nil && ds.iw.GarbageRatio() > compactThreshold {
+			if cerr := ds.iw.Compact(); cerr != nil && firstErr == nil {
 				firstErr = cerr
 			}
-			ds.iw = nil
 		}
-		// The indexed files are closed either way, so the provider is closed
-		// even when a failure is reported.
-		p.closed, p.closing = true, false
-		return firstErr
+		if cerr := ds.iw.Close(); cerr != nil && firstErr == nil {
+			firstErr = cerr
+		}
+		ds.iw = nil
+	}
+	return firstErr
+}
+
+// closeSaves is how many saves Close makes before it stops accepting stores.
+const closeSaves = 3
+
+// saveUntilClean saves until nothing is pending and returns with p.mu held, so
+// the caller can close the provider before another store gets in. A save writes
+// outside p.mu and stores are accepted meanwhile; closing after a single save
+// dropped those although they had returned nil. If stores keep coming, the last
+// save refuses them. Callers hold saveMu.
+func (p *Provider) saveUntilClean() error {
+	for n := 1; !p.conf.readOnly && p.dir != ""; n++ {
+		err := p.saveHeld()
+		p.mu.Lock()
+		if err != nil || p.refusing || !p.pending() {
+			return err
+		}
+		p.refusing = n+1 >= closeSaves
+		p.mu.Unlock()
 	}
 	p.mu.Lock()
-	p.closed, p.closing = true, false
-	p.mu.Unlock()
 	return nil
 }

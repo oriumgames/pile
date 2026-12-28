@@ -50,13 +50,19 @@ func (t *Template) Instance(opts ...Option) *Provider {
 	p.base = t.p
 
 	t.p.mu.Lock()
-	p.settings = cloneSettings(t.p.settings)
+	settings := t.p.settings
+	p.settingsExtra = deepCopyCompound(t.p.settingsExtra)
 	p.userData = cloneBytes(t.p.userData)
 	t.p.mu.Unlock()
+	// Outside the lock: cloning takes the settings' own mutex. See
+	// lockWithSettings.
+	p.settings = cloneSettings(settings)
 	return p
 }
 
-// Close closes the underlying provider.
+// Close closes the underlying provider. Close it after its instances: an
+// append-mode template can no longer read the chunks they fall through to, and
+// answers them with ErrClosed.
 func (t *Template) Close() error { return t.p.Close() }
 
 // cloneSettings copies a world.Settings value field by field (the struct

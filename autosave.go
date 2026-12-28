@@ -8,10 +8,9 @@ import (
 // AutoSave starts a background ticker that schedules a coalesced save every
 // interval. The returned stop function halts it; it also stops on Close.
 //
-// It saves through SaveAsync, so a failed autosave is reported by the next
-// Save or Close and not at the moment it happens, and only the most recent
-// failure is kept. A process that autosaves and ignores Close's return value
-// never learns that any of them failed.
+// It saves through SaveAsync, so a failed autosave is reported by the next Save
+// and not at the moment it happens, and only the most recent failure is kept.
+// What it did not write stays pending for the next save, Close's included.
 func (p *Provider) AutoSave(interval time.Duration) (stop func()) {
 	done := make(chan struct{})
 	go func() {

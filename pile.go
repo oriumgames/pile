@@ -46,6 +46,10 @@ var (
 	// to an older state, possibly an empty one, so it takes RecoverDamaged. A
 	// torn write from a crash is not damage and recovers by itself.
 	ErrDamaged = errors.New("pile: world file is damaged")
+	// ErrClosed is returned for a store a closed provider can no longer write,
+	// and in append mode for a load, whose file is closed with it. It does not
+	// match ErrNotFound: dragonfly answers that by generating the chunk anew.
+	ErrClosed = errors.New("pile: provider is closed")
 )
 
 // Provider implements world.Provider backed by pile files, one per dimension
@@ -75,7 +79,11 @@ type Provider struct {
 	closed    bool
 	// closing marks a Close in progress: background saves stop, but the
 	// provider stays usable if the close fails.
-	closing     bool
+	closing bool
+	// refusing is set for the last save of a Close that stores kept outrunning.
+	refusing bool
+	// settingsGen counts SaveSettings calls; see lockWithSettings.
+	settingsGen uint64
 	savePending bool
 	saveRunning bool
 	// lastSaveErr holds a failed background save's error until the next
@@ -287,8 +295,63 @@ func (p *Provider) SaveSettings(s *world.Settings) {
 	}
 	p.mu.Lock()
 	p.settings = s
+	p.settingsGen++
 	p.metaDirty = true
 	p.mu.Unlock()
+}
+
+// lockWithSettings returns the encoded world settings with p.mu held, whether
+// or not it fails.
+//
+// The settings have a mutex of their own, and p.mu is never held while taking
+// it. dragonfly's tick holds that mutex when it loads a chunk to find the
+// highest block at the spawn, which takes p.mu, so the opposite order
+// deadlocks the world. The settings are therefore encoded unlocked, and again
+// if they were replaced meanwhile.
+func (p *Provider) lockWithSettings() ([]byte, error) {
+	p.mu.Lock()
+	for {
+		s, extra, gen := p.settings, p.settingsExtra, p.settingsGen
+		p.mu.Unlock()
+		b, err := settingsToNBT(s, extra)
+		p.mu.Lock()
+		if p.settings == s && p.settingsGen == gen {
+			return b, err
+		}
+	}
+}
+
+// storable reports whether a change can still reach the disk. An in-memory
+// provider has nothing to write, so closing it loses nothing and changes
+// nothing. Callers hold p.mu.
+func (p *Provider) storable() error {
+	if (p.closed || p.refusing) && p.dir != "" {
+		return ErrClosed
+	}
+	return nil
+}
+
+// readable reports whether columns can still be read. Solid columns stay in
+// memory after Close; append-mode ones are in a file that is closed. Callers
+// hold p.mu.
+func (p *Provider) readable() error {
+	if p.closed && p.conf.appendMode {
+		return ErrClosed
+	}
+	return nil
+}
+
+// pending reports whether anything is waiting to be saved. Callers hold p.mu.
+func (p *Provider) pending() bool {
+	if p.metaDirty {
+		return true
+	}
+	for _, ds := range p.dims {
+		if ds.dirty {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadColumn returns a copy of the stored column at pos, falling back to the
@@ -302,6 +365,10 @@ func (p *Provider) LoadColumn(pos world.ChunkPos, dim world.Dimension) (*chunk.C
 	if p.conf.appendMode {
 		key := [2]int32{pos[0], pos[1]}
 		p.mu.Lock()
+		if err := p.readable(); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
 		ds := p.dim(dim)
 		iw := ds.iw
 		if e, ok := ds.cache.Get(key); ok {
@@ -406,7 +473,8 @@ func adaptColumnRange(col *chunk.Column, reg world.BlockRegistry, rng cube.Range
 }
 
 // StoreColumn stores a copy of col at pos, applying the configured skip mask
-// and filters. Read-only providers ignore the call.
+// and filters. Read-only providers ignore the call. After Close it returns
+// ErrClosed, except on an in-memory provider.
 func (p *Provider) StoreColumn(pos world.ChunkPos, dim world.Dimension, col *chunk.Column) error {
 	return p.storeColumn(pos, dim, col, nil)
 }
@@ -461,11 +529,23 @@ func (p *Provider) storeColumn(pos world.ChunkPos, dim world.Dimension, col *chu
 		bs := p.base.columnSidecar(pos, dim)
 		unknown, unkTicks, unkStates = bs.unknown, bs.ticks, bs.states
 		bioUnknown, bioNames = bs.bioUnknown, bs.bioNames
+		// Checked after reading: a closed template answers with nothing, and
+		// storing that would drop what the chunk really carries.
+		p.base.mu.Lock()
+		err := p.base.readable()
+		p.base.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	if p.conf.skip&SkipChunkUserData != 0 {
 		userData = nil
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.storable(); err != nil {
+		return err
+	}
 	// The sidecar is carried as-is: encoding re-validates every entry against
 	// the placeholder block, so positions the server overwrote drop out.
 	ds.cols[key] = format.Column{
@@ -474,7 +554,6 @@ func (p *Provider) storeColumn(pos world.ChunkPos, dim world.Dimension, col *chu
 		UnknownBiomes: bioUnknown, UnknownBiomeNames: bioNames,
 	}
 	ds.dirty = true
-	p.mu.Unlock()
 	return nil
 }
 
@@ -720,8 +799,12 @@ func (p *Provider) Columns(dim world.Dimension) iter.Seq2[world.ChunkPos, *chunk
 // alone, held every column in the dimension at once.
 func (p *Provider) columnsAppend(dim world.Dimension, yield func(world.ChunkPos, *chunk.Column) bool) {
 	p.mu.Lock()
-	iw := p.dim(dim).iw
+	iw, err := p.dim(dim).iw, p.readable()
 	p.mu.Unlock()
+	if err != nil {
+		p.noteIterErr(err)
+		return
+	}
 	if iw == nil {
 		return
 	}
@@ -773,8 +856,11 @@ func (p *Provider) IterError() error {
 func (p *Provider) snapshotDim(dim world.Dimension) ([]format.Column, error) {
 	if p.conf.appendMode {
 		p.mu.Lock()
-		iw := p.dim(dim).iw
+		iw, err := p.dim(dim).iw, p.readable()
 		p.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		if iw == nil {
 			return nil, nil
 		}

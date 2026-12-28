@@ -39,6 +39,9 @@ func (p *Provider) createIndexed(ds *dimState) error {
 func (p *Provider) storeAppend(pos world.ChunkPos, dim world.Dimension, c *chunk.Column, side *sidecar) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := p.storable(); err != nil {
+		return err
+	}
 	ds := p.dim(dim)
 	if ds.iw == nil {
 		if err := p.createIndexed(ds); err != nil {

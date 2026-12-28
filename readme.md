@@ -38,7 +38,9 @@ defer w.Close() // stores every loaded chunk, then saves and closes p
 
 Close the `World`, not the provider. A running `World` holds its loaded chunks
 itself and hands them over only when it saves, so closing `p` alone writes none
-of what changed in them.
+of what changed in them. When several worlds share one provider, close the one
+created first last: closing it closes the provider, and a later store returns
+`pile.ErrClosed`.
 
 Options: `pile.ReadOnly()`, `pile.Compression(...)`, `pile.AppendMode()`,
 `pile.Skip(pile.SkipEntities|...)`, `pile.FilterEntity(...)`,
@@ -86,6 +88,9 @@ cannot know about, since the conversion has to happen where that registry is:
 n, err := pile.ImportMCDB("./mcdb-world", "./maps/lobby", pile.Registry(myRegistry))
 n, err := pile.ExportMCDB("./maps/lobby", "./mcdb-world")
 ```
+
+An export writes block states your registry does not know under their own names.
+dragonfly loads such a leveldb world only once those states are registered.
 
 ## Two file modes
 
