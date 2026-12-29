@@ -96,7 +96,7 @@ func cmdDiff(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: pile diff <world-a> <world-b> [--max-decoded n]")
+		return errors.New("usage: pile diff [--max-decoded n] <world-a> <world-b>")
 	}
 	reg := world.DefaultBlockRegistry
 	reg.Finalize()
@@ -239,7 +239,7 @@ func cmdUpgrade(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pile upgrade <dir|file> [--max-decoded n]")
+		return errors.New("usage: pile upgrade [--max-decoded n] <dir|file>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {

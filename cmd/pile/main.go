@@ -160,6 +160,6 @@ every command that decodes chunk content also takes:
   --max-decoded n       refuse a file whose decode would exceed n bytes of live
                         state, e.g. 256MiB. Set it for files you did not write:
                         a valid file of a few kilobytes can decode into
-                        gigabytes. 0, the default, is the format's own ceiling
+                        gigabytes. The default is 5 GiB. Flags go before paths
 `)
 }

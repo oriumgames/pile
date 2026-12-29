@@ -42,7 +42,7 @@ func cmdInspect(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pile inspect <file.pile> [--max-decoded n]")
+		return errors.New("usage: pile inspect [--max-decoded n] <file.pile>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {
@@ -143,7 +143,7 @@ func cmdVerify(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pile verify <dir|file> [--max-decoded n]")
+		return errors.New("usage: pile verify [--max-decoded n] <dir|file>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {
@@ -208,7 +208,7 @@ func cmdStats(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: pile stats <dir|file> [--max-decoded n]")
+		return errors.New("usage: pile stats [--max-decoded n] <dir|file>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {

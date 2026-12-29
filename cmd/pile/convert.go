@@ -21,7 +21,7 @@ func cmdConvert(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: pile convert [--permissive] <src> <dst> [--max-decoded n]")
+		return errors.New("usage: pile convert [--permissive] [--max-decoded n] <src> <dst>")
 	}
 	src, dst := fs.Arg(0), fs.Arg(1)
 	switch {

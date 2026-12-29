@@ -1,346 +1,250 @@
 # pile CLI
 
-Tooling for pile worlds and structures: conversion, inspection, maintenance,
-map surgery and distribution.
+Converts, inspects, edits and distributes pile worlds and structures.
 
-```
+```sh
 go install github.com/oriumgames/pile/cmd/pile@latest
 ```
 
-A "world" argument is a directory holding `overworld.pile` (plus optional
-`nether.pile`, `end.pile`). Commands accepting `<dir|file>` operate on every
-`*.pile` file in a directory or on a single file. All rewrites are atomic
-(temp file + rename); destructive commands make automatic backups unless told
-otherwise.
+A *world* is a directory that holds `overworld.pile` and, optionally,
+`nether.pile` and `end.pile`. A command that takes `<dir|file>` works on every
+`*.pile` file in a directory, or on one file. Files are replaced atomically: the
+new content goes to a temporary file, which is then renamed over the old one.
 
-**Flags come before the paths.** Go's flag package stops reading flags at the
-first argument that is not one, so `pile prune world --dry-run` silently leaves
-`--dry-run` unset and fails on its argument count, while
-`pile prune --dry-run world` works. Every signature below is written in the
-order that works.
+**Flags come before the paths.** `pile prune --dry-run world` works.
+`pile prune world --dry-run` does not: everything after the first path is read as
+another path, and the command stops with a usage error.
 
-## `--max-decoded`
+## Commands
 
-Every command that decodes chunk content takes `--max-decoded n`: the ceiling,
-in bytes, on the live decoded state one file may produce. It is
-`pile.MaxDecodedBytes` on the command line. The default, 0, is the format's own
-ceiling, which is set at what the format can *represent* — a legal file of about
-a kilobyte decodes into more than a gigabyte — rather than at what a workstation
-wants to spend.
+### Convert
 
-**Set it whenever the file came from somebody else.** A file refused under it
-fails with `format.ErrDecodeBudget`, which is not a claim that the file is
-corrupt; the file is bigger than you asked for.
+| command | what it does |
+|---------|--------------|
+| `pile convert [--permissive] <src> <dst>` | Convert a leveldb world (mcdb) to pile, or a pile world to leveldb. The direction is detected from `<src>`. An existing leveldb destination is refused. `--permissive` accepts blocks this build does not know; see [Worlds with custom blocks](#worlds-with-custom-blocks). |
+| `pile mode <dir\|file> <solid\|indexed>` | Switch files between solid mode (small worlds, rewritten on every save) and indexed mode (large worlds, appended to). |
 
-```sh
-pile inspect suspect/overworld.pile             # header + metadata only, no chunks
-pile verify  suspect --max-decoded 67108864     # full decode, bounded at 64 MiB
-```
+These commands open solid worlds only: `convert` (from pile), `edit`, `extract`,
+`paste`, `export`, `replace` and the snapshot commands. Run `pile mode <world> solid`
+first if the world is indexed, and `pile mode <world> indexed` afterwards.
 
-The ceiling charges everything a decode produces: columns, section storages, and
-the block entities, entities and scheduled updates inside them. A file refused
-under it reports a decode-budget error rather than a corruption error, so a
-ceiling set too low is distinguishable from a bad file.
+### Inspect
 
-This is a resource bound, not an authenticity check. A pile file's hashes detect
-corruption, not tampering.
+| command | what it does |
+|---------|--------------|
+| `pile inspect <file.pile>` | Print the header, flags, settings and sizes without decoding chunks. Indexed files also show generation, chunk count and garbage ratio. |
+| `pile verify <dir\|file>` | Decode everything and check every hash. On a directory, also warn when the dimension files carry different metadata. |
+| `pile stats <dir\|file>` | Count chunks, sections and entities, and print bytes per chunk. |
+| `pile check [--allow ns,ns] <dir\|file>` | List block states this build cannot resolve; they would load as placeholder blocks. Exits 1 if there are any. `--allow` names namespaces that are expected to be unknown. |
+| `pile blocks [--custom] [--quiet] <mcdb-world\|dir\|file>` | List the block identifiers a world uses and the values each property takes. It reads only the palettes, so it works on worlds `convert` cannot open. `--custom` leaves out `minecraft:` blocks. `--quiet` prints bare identifiers. |
+| `pile hash [--quiet] <dir\|file> [<dir\|file>...]` | Print a content hash per dimension. Equal content gives an equal hash, whatever the compression or mode. With several arguments it exits 1 if they differ; `--quiet` prints nothing. |
+| `pile render [-o map.png] [--dim d] [--bg #rrggbb] [--bounds x1,z1,x2,z2] <world>` | Draw a top-down PNG. The background is transparent unless `--bg` is set. `--bounds` draws one block box. |
+| `pile version` | Print the pile, wire format and dragonfly versions. Include it in bug reports. |
 
-## Conversion
+### Maintain
 
-| command | |
-|---------|---|
-| `pile convert [--permissive] <src> <dst>` | Convert between dragonfly's leveldb world (mcdb) and pile, both directions, detected from `<src>`. Output is garbage-free: pile output is a canonical solid write; mcdb output is written into a fresh database (refuses an existing one). `--permissive` converts a world built on a behaviour pack — see below. |
-| `pile mode <dir\|file> <solid\|indexed>` | Convert files between solid mode (small worlds, deterministic full-rewrite saves) and indexed mode (large worlds, append saves). |
+| command | what it does |
+|---------|--------------|
+| `pile compact [--recover] <dir\|file>` | Rewrite indexed files without garbage. A file whose newest checkpoint is damaged is refused, because compacting would drop every chunk the damage hides. `--recover` accepts the older state and keeps the original as `<file>.damaged`. |
+| `pile upgrade <dir\|file>` | Re-encode at the current Minecraft block version, so servers do not upgrade states on every load. |
+| `pile prune (--bounds x1,z1,x2,z2 \| --empty) [--dry-run] [--no-backup] <world>` | Drop chunks outside a block box, chunks that hold nothing, or both. |
 
-## Inspection
+### Edit
 
-| command | |
-|---------|---|
-| `pile inspect <file.pile>` | Header, flags, decoded settings, sizes; no chunk decode. Indexed files additionally show generation, chunk count and garbage ratio. |
-| `pile verify <dir\|file>` | Full decode with checksum verification; per-record verification for indexed files. On a world directory it also compares the metadata each dimension file carries and warns when they disagree. |
-| `pile stats <dir\|file>` | Chunk/section/entity counts, bytes per chunk. |
-| `pile check [--allow ns,ns] <dir\|file>` | List block states that do not resolve against the current registry (they would load as placeholder blocks). Exits 1 if any. Run before deploying maps after a dragonfly upgrade. `--allow customnamespace` treats a namespace as expected — a world whose blocks come from a behaviour pack has states this binary can never resolve, and without it the command is useless for exactly the worlds most worth checking. |
-| `pile render [-o map.png] [--dim d] [--bg #rrggbb] [--bounds x1,z1,x2,z2] <world>` | Top-down PNG preview, height-shaded, dye-colored wool/concrete/terracotta. Background is transparent unless `--bg`. `--bounds` renders one block box, which is how you get a picture out of a world holding several builds — see below. |
-| `pile blocks [--custom] [--quiet] <mcdb-world\|dir\|file>` | List the block identifiers a world uses and the property values each takes. Needs **no registry**, because it reads the palettes without decoding a chunk — so it works on the worlds `pile convert` cannot open. Takes an mcdb world or a pile one. `--custom` lists only what is outside `minecraft:`; `--quiet` prints bare identifiers. |
-| `pile hash [--quiet] <dir\|file> [<dir\|file>...]` | Content identity per dimension. Identical content gives an identical hash whatever the compression or file mode, so this is what "a file hash is a map version" means in practice. With two or more arguments and `--quiet`, exits 1 if they differ — the deploy check. |
-| `pile version` | pile, wire format and dragonfly versions. The first three lines of any bug report. |
+| command | what it does |
+|---------|--------------|
+| `pile edit [--print] [--apply file.json] [--no-backup] <world>` | Open the settings and user data as JSON in `$VISUAL` or `$EDITOR`, and write back what you save. `--print` only prints the JSON. `--apply` reads it from a file. |
+| `pile move (--by dx,dy,dz \| --spawn-to x,y,z \| --center) [--clip] [--dry-run] [--no-backup] [--keep-user-data] <world>` | Move a whole world: blocks, biomes, entities, block entities, scheduled updates and spawn. |
+| `pile replace (--from name \| --unresolved) [--to name] [--dry-run] [--no-backup] <world>` | Replace blocks throughout a world. `--unresolved` takes every state this build cannot resolve. `--to` defaults to `minecraft:air`. |
+| `pile extract --min x,y,z --max x,y,z [--dim d] [--skip-air] <world> <out.pile>` | Cut a region into a structure file, with its block entities and entities. |
+| `pile paste --at x,y,z [--dim d] [--skip-air] <structure.pile> <world>` | Build a structure into a world. |
+| `pile origin (--set x,y,z \| --zero \| --center) <structure.pile>` | Change a structure's paste anchor. The blocks are not touched. |
 
-## Maintenance
+### Snapshots
 
-| command | |
-|---------|---|
-| `pile compact [--recover] <dir\|file>` | Rewrite indexed files without garbage (also retrains the shared compression dictionary). Solid files are always canonical already. A file whose newest checkpoint is damaged is refused, because compacting it would drop every chunk the damage hides; `--recover` accepts the older state and keeps the original as `<file>.damaged`. |
-| `pile upgrade <dir\|file>` | Re-encode at the current Minecraft block version so servers never pay state-upgrade cost at load. |
-| `pile prune (--bounds x1,z1,x2,z2 \| --empty) [--dry-run] [--no-backup] <world>` | Drop chunks outside a block box, or — with `--empty` — chunks that hold no blocks at all. Either may be given, or both. Backup in `snapshots/pre-prune`. See below. |
+| command | what it does |
+|---------|--------------|
+| `pile snapshot <world> <name>` | Save the current state in `snapshots/<name>`. |
+| `pile snapshots <world>` | List snapshots. |
+| `pile rollback [--backup name] <world> <name>` | Restore a snapshot. The current state is first kept as `pre-rollback`; `--backup ""` skips that. |
+| `pile unsnapshot <world> <name>` | Delete a snapshot. |
 
-## Snapshots
+`edit`, `move`, `replace`, `prune` and `apply` save the world in
+`snapshots/pre-<command>` before they change it, unless you pass `--no-backup`.
+Restoring `pre-rollback` keeps the current state as `pre-rollback-2`, or the next
+free number.
 
-`move`, `prune` and `apply` back the world up to `snapshots/pre-<command>`
-before touching it. These are how you reach those, and your own.
+### Distribute
 
-| command | |
-|---------|---|
-| `pile snapshot <world> <name>` | Save the current state into `snapshots/<name>`. |
-| `pile snapshots <world>` | List them. |
-| `pile rollback [--backup name] <world> <name>` | Restore one. The current state is kept as `pre-rollback` first, so picking the wrong snapshot is itself recoverable; `--backup ""` skips that. Restoring `pre-rollback` itself keeps the current state as `pre-rollback-2`, or the next free number. |
-| `pile unsnapshot <world> <name>` | Delete one. |
+| command | what it does |
+|---------|--------------|
+| `pile diff <world-a> <world-b>` | Report added, removed and modified chunks per dimension, and metadata changes. |
+| `pile patch -o file.pilepatch <old> <new>` | Write a binary update that holds only the changes from `<old>` to `<new>`. |
+| `pile apply [--force] [--no-backup] <world> <file.pilepatch>` | Apply an update. A world that does not match the patch's base is refused unless you pass `--force`. |
+| `pile export [--dim d] <world> <out-dir>` | Unpack a world into `structure.pile` and an editable `data.json`. |
+| `pile import <export-dir> <world-dir>` | Build a world from an export. An existing destination is refused. |
 
-### Why the metadata is checked across files
+## Examples
 
-Every dimension file carries its own copy of the world's settings and user
-data, so that a single `.pile` is self-describing — you can hand
-somebody `nether.pile` and it still knows its name and spawn. The provider reads
-the **overworld's** copy and ignores the rest.
-
-Nothing in the format requires the copies to agree, and no reader could enforce
-it, because a reader only ever sees one file. So a world whose files disagree is
-valid, loads, and silently uses one copy. `pile verify` is the only place that
-sees all of them at once, which is why the check lives there — and why
-`pile edit` takes a world directory rather than a single file: it rewrites every
-dimension's copy together.
-
-## Editing a world's metadata
-
-| command | |
-|---------|---|
-| `pile edit [--print] [--apply file.json] [--no-backup] <world>` | Open the world's settings and user data as JSON in `$VISUAL`/`$EDITOR`, and write back what you save. `--print` dumps the JSON and changes nothing; `--apply` reads it from a file instead of opening an editor, which is what a script wants. Backs up to `snapshots/pre-edit` first. |
-
-Chunks are not in the file. This is for moving a spawn point or adjusting an
-application's own configuration — editing blocks as JSON would be a worse tool
-than the game.
-
-Settings go through typed fields rather than raw NBT, so an `int32` does not
-come back a `float64` — the failure that took a server down earlier in this
-project. A user data blob that you do not change is written back as the same
-bytes it went in as, rather than reflowed by the marshaller, so changing the
-spawn does not move the world's `ContentHash`. A blob that is not JSON is shown
-as base64 and restored from it.
-
-Everything an edit can get wrong is checked before the world is opened, so a
-refusal means nothing was written. A JSON syntax error keeps your edit in a temp
-file and tells you the path, so the cost of a typo is fixing the typo.
-
-## Map surgery
-
-| command | |
-|---------|---|
-| `pile move (--by dx,dy,dz \| --spawn-to x,y,z \| --center) [--clip] [--dry-run] [--no-backup] [--keep-user-data] <world>` | Translate a whole world: blocks, biomes, entities, block entities, scheduled ticks and spawn move as one unit. Lossless by default: a move that would push content outside the vertical range is refused with exact counts unless `--clip`. A world carrying user data is refused unless `--keep-user-data`, because pile cannot find a coordinate in an opaque blob and would leave every position it holds behind — see below. `--center` rounds its offset to the chunk grid, so it keeps the re-key fast path and the column count; use `--by` for an exact offset. Chunk-aligned horizontal moves take a re-key fast path. Backup in `snapshots/pre-move`. |
-| `pile extract --min x,y,z --max x,y,z [--dim d] [--skip-air] <world> <out.pile>` | Cut a region into a structure file (blocks, block entities, entities). |
-| `pile paste --at x,y,z [--dim d] [--skip-air] <structure.pile> <world>` | Build a structure file into a world. |
-| `pile origin (--set x,y,z \| --zero \| --center) <structure.pile>` | Change a structure's paste anchor. Pure metadata, content untouched. |
-
-| `pile replace (--from name \| --unresolved) [--to name] [--dry-run] [--no-backup] <world>` | Rewrite block states throughout a world. `--unresolved` takes every state this build cannot resolve — the custom blocks a `--permissive` conversion brought across. `--to` defaults to `minecraft:air`, so the bare form deletes them. Backup in `snapshots/pre-replace`. |
-
-### Converting a world that uses a behaviour pack
-
-dragonfly's chunk decoder resolves every palette entry against the block
-registry and fails outright on one it does not know, so a single block stops the
-conversion at whichever chunk happens to hold it:
-
-```
-cannot get runtime ID of block state cubecraft:portal_side{...}
-```
-
-There are two reasons that happens and the refusal tells them apart, because the
-right answer differs:
-
-- **A behaviour pack's block** — a `namespace:` other than `minecraft:`. This
-  build could never have known it, and `--permissive` is the whole answer.
-- **A vanilla `minecraft:` block** — the world and the block list are different
-  ages. Minecraft split blocks like `minecraft:carpet` into
-  `minecraft:blue_carpet`, so a world written before that no longer resolves. A
-  lobby here had 200 such states across 34 identifiers. `--permissive` still
-  converts, but a *vanilla* block kept as a placeholder will not render or
-  behave. Upgrading the world — open it once in a current Minecraft, or run it
-  through chunker — is the fix worth doing.
-
-`--permissive` scans the source's own palettes first and registers every state
-the build does not know, as dragonfly's bare placeholder. The conversion then
-runs, and the identifiers survive: pile stores a palette entry as its name and
-properties, so the file carries the real `cubecraft:portal_side`, and `pile
-check` lists it as unresolved rather than silently substituting something.
-
-A server that registers those blocks properly resolves them from the same file.
-This does **not** make the block behave — a placeholder has no model, no
-collision and no behaviour. It moves the world; implementing the pack is a
-separate job.
-
-The other direction needs no flag. `pile convert` from pile to leveldb writes
-those states under their own names, so converting back takes `--permissive`
-again. A biome this build does not know stops it: leveldb stores biomes by number
-and pile only has the name.
-
-`pile blocks --custom <world>` lists what a world needs registered, and works
-on worlds `pile convert` cannot open, because it reads palettes without
-decoding a chunk.
-
-If you would rather not register them, `pile replace` is the other half:
+Convert a leveldb world and check the result:
 
 ```sh
-pile check world                                  # what is unresolved
-pile replace --unresolved --dry-run world         # what would go, and how many blocks
-pile replace --unresolved world                   # delete them (--to defaults to air)
-pile replace --from cubecraft:portal_side --to minecraft:obsidian world
+pile convert ./worlds/lobby ./maps/lobby
+pile verify ./maps/lobby
+pile stats ./maps/lobby
 ```
 
-An identifier on its own takes every state of that block; written as
-`name[k=v,k=v]` it takes only the state matching. Matching is by what the file
-says, not by what the registry knows, so it works on states nothing implements.
+Move a world so that its spawn sits at the origin:
 
-### When a world holds more than one build
-
-An exported world is not always one map. A CubeCraft BedWars export here held
-**five separate builds** — two quad maps, a garden, an arena — spread over
-20 752 blocks of Z, all of them real blocks, so `--empty` had nothing to drop
-and the bounding box was honest:
-
-```
-world too large to render (4240x20752 blocks)
+```sh
+pile move --spawn-to 0,65,0 --dry-run ./maps/lobby
+pile move --spawn-to 0,65,0 ./maps/lobby
 ```
 
-The refusal lists them, so you do not have to find them yourself:
+Cut a building out as a structure anchored at its center:
+
+```sh
+pile extract --min -12,60,-12 --max 12,80,12 ./maps/lobby ./spawn.pile
+pile origin --center ./spawn.pile
+```
+
+Ship an update as a patch:
+
+```sh
+pile patch -o lobby-v2.pilepatch ./maps/lobby-v1 ./maps/lobby-v2
+pile apply /srv/maps/lobby lobby-v2.pilepatch
+```
+
+Change settings in a text editor:
+
+```sh
+pile export ./maps/lobby ./lobby-src
+$EDITOR ./lobby-src/data.json
+pile import ./lobby-src ./maps/lobby-new
+```
+
+## Files from other people
+
+A small file can legally decode into gigabytes. Every command that decodes chunks
+takes `--max-decoded`, a limit on the memory one file may use once decoded. It
+accepts plain bytes or a suffix such as `64MiB`. The default is 5 GiB.
+
+```sh
+pile inspect suspect/overworld.pile
+pile verify --max-decoded 64MiB suspect
+```
+
+A file over the limit is refused with a decode budget error. That error does not
+mean the file is corrupt.
+
+Hashes in a pile file detect corruption. They do not detect tampering.
+
+## Worlds with custom blocks
+
+`pile convert` stops at the first block state it does not know:
+
+```
+cannot get runtime ID of block state example:portal_side{...}
+```
+
+The error says which of two causes applies:
+
+- **A block from a behaviour pack**, in a namespace other than `minecraft:`. Use
+  `--permissive`, or convert in your own server as shown below.
+- **An old `minecraft:` block.** Minecraft has since renamed or split it, as it did
+  when `minecraft:carpet` became `minecraft:blue_carpet` and others. Open the world
+  once in a current Minecraft, then convert it. `--permissive` also works, but the
+  block stays a placeholder that does not render or behave.
+
+`--permissive` registers every unknown state as a placeholder for the duration of
+the conversion. The pile file stores each block by name and properties, so nothing
+is lost: a server that registers the real block loads it from the same file.
+Converting back to leveldb keeps the names too, and needs no flag. A biome this
+build does not know does stop that direction, because leveldb stores biomes by
+number.
+
+If your server already registers the blocks, you can convert there instead:
+
+```go
+n, err := pile.ImportMCDB("./the-world", "./maps/lobby", pile.Registry(myRegistry))
+```
+
+`pile blocks --custom ./the-world` lists what the registry has to cover, with the
+property values of each block. Declare all of them. Bedrock clients build their
+block list from the declared properties, so a missing value shifts every block that
+comes after it.
+
+After conversion, `verify`, `stats`, `inspect`, `hash` and `blocks` work as usual.
+Give `check` the pack's namespace, so that it reports only unexpected blocks:
+
+```sh
+pile check --allow example ./maps/lobby
+```
+
+To remove custom blocks instead of registering them:
+
+```sh
+pile check world
+pile replace --unresolved --dry-run world
+pile replace --unresolved world
+pile replace --from example:portal_side --to minecraft:obsidian world
+```
+
+A bare identifier matches every state of the block. `name[k=v,k=v]` matches only
+that state.
+
+## Moving a world
+
+A move that would push content out of the vertical range is refused, with counts,
+unless you pass `--clip`. `--center` rounds to whole chunks; use `--by` for an exact
+offset.
+
+A world with user data is also refused, by `--dry-run` as well. User data is an
+opaque blob, so pile cannot find the coordinates in it, and any position your
+application stored there would be wrong after the move. Pass `--keep-user-data` to
+copy it unchanged, then correct the positions yourself.
+
+## Editing metadata
+
+`pile edit` checks the JSON before it opens the world, so a refused edit writes
+nothing. If the JSON has a syntax error, your text is kept in a temporary file and
+the path is printed. User data that is not JSON is shown as base64. User data you
+do not change is written back byte for byte.
+
+Every dimension file has its own copy of the settings and user data, so that a
+single file is complete. Pile reads the overworld's copy. `pile edit` rewrites all
+of them together, and `pile verify` warns when they differ.
+
+## Worlds that hold several builds
+
+Some exported worlds hold separate builds far apart, and are too large to draw as
+one image. `pile render` then lists each build with the flag that draws it:
 
 ```
 world too large to render (4240x20752 blocks)
 its content sits in 5 separate places; render one with --bounds:
   --bounds 256,-640,655,-209              563 chunks  (400x432 px)
   --bounds 3872,2864,4127,3119            211 chunks  (256x256 px)
-  --bounds -64,6896,127,7103               83 chunks  (192x208 px)
-  --bounds -112,19888,111,20111            66 chunks  (224x224 px)
-  --bounds 0,19088,15,19103                 1 chunk   (16x16 px)
+  ...
 ```
-
-Copy one back in:
 
 ```sh
 pile render --bounds 256,-640,655,-209 -o map.png world
 ```
 
-The counts are columns that will draw something, so they can be lower than the
-chunks stored in the box.
+`pile prune --bounds` takes the same box, to keep only that build.
 
-`pile prune --bounds` takes the same box if you want to keep only one for good.
+## Empty chunks
 
-### Why a converted world is mostly air
-
-Bedrock writes a chunk record for every chunk that has ever entered simulation
-— render distance around spawn, anywhere a builder flew — and in a void map
-that record holds no blocks. It is not the same as never storing the chunk: a
-stored empty chunk says "this is void", where an absent one sends the server to
-its generator. So `pile convert` keeps them, and so does the game.
-
-They arrive in bulk. A converted Skywars map here held **10 225 columns of
-which 68 contained a single block**, with the map itself 87 000 blocks from a
-pad of empty spawn chunks.
-
-On disk they are free: all 10 157 of them cost 700 bytes, because they are
-identical and compress to nothing. In memory they are not — loading that world
-holds 55 MB, against 1.6 MB for the same map with the air dropped. That is the
-number that matters if you keep minigame maps resident, and it multiplies by
-the number of instances.
+Bedrock stores a chunk for every place that was ever loaded, even in a void world,
+and `pile convert` keeps them. A stored empty chunk means "this is void"; a missing
+chunk makes the server generate one. Empty chunks take almost no disk space, but
+each one uses memory while the world is loaded.
 
 ```sh
-pile prune --empty --dry-run world   # says what would go
-pile prune --empty world             # backs up to snapshots/pre-prune first
+pile prune --empty --dry-run world
+pile prune --empty world
 ```
 
-A chunk survives if it holds any block, any block entity, any entity, any
-scheduled update or any chunk user data. Emptiness is dragonfly's own
-definition, so a waterlogged section whose layer 0 is uniform air has two
-storages and stays.
-
-### Why moving refuses a world with user data
-
-`pile move` translates everything it understands: blocks, biomes, entities,
-block entities, scheduled ticks and the spawn point. User data is the one thing
-it cannot, because the format stores it as an opaque blob and pile has no way to
-find a coordinate inside one.
-
-So a move would shift every block while every position your application stored —
-spawn points, region corners, NPC locations — stayed exactly where it was, all
-of them now pointing at whatever occupies the old coordinates. Nothing would
-report it. You would find out when somebody stood in an arena that had moved out
-from under its own boundary.
-
-`--keep-user-data` is you saying you will re-anchor it yourself. The blob is
-copied through untouched. `--dry-run` reports the refusal too, since a dry run
-promising a move that would in fact be refused is the same silent failure one
-step earlier.
-
-## Distribution
-
-| command | |
-|---------|---|
-| `pile diff <world-a> <world-b>` | Chunk-level change report (added/removed/modified per dimension, metadata changes) using exact canonical comparison. |
-| `pile patch -o file.pilepatch <old> <new>` | Binary update containing only changed/added chunks, removals and new metadata. |
-| `pile apply [--force] [--no-backup] <world> <file.pilepatch>` | Apply a patch: `apply(old, patch(old→new)) == new`, chunk-for-chunk. Refuses a target whose content does not match the patch's base world (override with `--force`); backs up to `snapshots/pre-apply` first. |
-| `pile export [--dim d] <world> <out-dir>` | Unpack a world into `structure.pile` + human-editable `data.json` (settings, origin; user data inlined when it is JSON). |
-| `pile import <export-dir> <world-dir>` | Rebuild a world from an export. Refuses an existing destination. |
-
-## Examples
-
-```sh
-# Convert an mcdb lobby and check the result
-pile convert ./worlds/lobby ./maps/lobby
-pile verify ./maps/lobby
-pile stats  ./maps/lobby
-
-# Fix a lobby built at odd coordinates so spawn sits at the origin
-pile move ./maps/lobby --spawn-to 0,65,0 --dry-run
-pile move ./maps/lobby --spawn-to 0,65,0
-
-# Cut the spawn building into a reusable structure anchored at its center
-pile extract ./maps/lobby ./structures/spawn.pile --min -12,60,-12 --max 12,80,12
-pile origin  ./structures/spawn.pile --center
-
-# Ship a map update to servers as a small patch
-pile patch ./maps/lobby-v1 ./maps/lobby-v2 -o lobby-v2.pilepatch
-pile apply /srv/maps/lobby lobby-v2.pilepatch
-
-# Editable round trip: tweak settings in a text editor
-pile export ./maps/lobby ./lobby-src
-$EDITOR ./lobby-src/data.json
-pile import ./lobby-src ./maps/lobby-new
-```
-
-## Converting a world whose blocks come from a behaviour pack
-
-`pile convert` links the vanilla block registry, and dragonfly's decoder refuses
-a block state it cannot resolve rather than substituting anything. So a world
-using a pack's blocks cannot be converted by this binary at all — no flag fixes
-that, because Go cannot load your block types into a prebuilt program.
-
-The conversion belongs in your own server, where your registry exists:
-
-```sh
-pile blocks --custom ./the-world     # what your registry has to cover
-```
-
-```go
-// then, in your server, with the pack's blocks already registered:
-n, err := pile.ImportMCDB("./the-world", "./maps/lobby", pile.Registry(myRegistry))
-```
-
-That is a one-time step. A `.pile` file stores block **names and properties**,
-never runtime IDs, so the converted world loads under a different registry, a
-different dragonfly, or a build where the pack has changed — and any state that
-stops resolving is preserved verbatim through load and save rather than lost.
-
-`pile blocks` prints the property schema per identifier for a reason: a custom
-block is announced to the client once per *identifier*, and the client generates
-the state list itself from the declared properties. Declare fewer states than
-you registered and the client's palette is shorter than the server's, which
-shows up as every block past the first custom one rendering as something else.
-
-Afterwards, the same commands work on the converted world — `verify`, `stats`,
-`inspect`, `hash` and `blocks` never resolve a block state, so a pack's blocks
-do not trouble them. `check` does resolve, by design, so give it the namespace:
-
-```sh
-pile check --allow customnamespace ./maps/lobby
-```
-
-Without it the command reports every one of the pack's states and exits 1, which
-is true and useless. With it, it answers the question that is actually worth
-asking about a converted world: do the *vanilla* blocks still resolve, or did a
-dragonfly upgrade take one away?
+A chunk is kept if it holds a block, a block entity, an entity, a scheduled update
+or user data.

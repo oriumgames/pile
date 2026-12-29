@@ -86,7 +86,7 @@ func cmdMode(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 || (fs.Arg(1) != "solid" && fs.Arg(1) != "indexed") {
-		return errors.New("usage: pile mode <dir|file> <solid|indexed> [--max-decoded n]")
+		return errors.New("usage: pile mode [--max-decoded n] <dir|file> <solid|indexed>")
 	}
 	files, err := pileFiles(fs.Arg(0))
 	if err != nil {

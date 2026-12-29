@@ -15,8 +15,8 @@ import (
 // because its argument may be an untrusted file. A refused file fails with
 // format.ErrDecodeBudget, which does not wrap format.ErrCorrupt.
 //
-// Zero, the default, is the format's own ceiling. A lower default would refuse
-// worlds an operator legitimately has.
+// Zero, the default, leaves the library's own default of 5 GiB in place. A larger
+// value raises the limit, up to the most the format allows.
 type decodeLimit struct{ max *int64 }
 
 // addDecodeLimit registers --max-decoded on a flag set. The value takes a size
@@ -24,7 +24,7 @@ type decodeLimit struct{ max *int64 }
 func addDecodeLimit(fs *flag.FlagSet) decodeLimit {
 	d := decodeLimit{max: new(int64)}
 	fs.Var(sizeValue{d.max}, "max-decoded",
-		"refuse a file whose decode would exceed this much live state, e.g. 256MiB (0: the format's own ceiling)")
+		"refuse a file whose decode would exceed this much live state, e.g. 256MiB (0: the default, 5 GiB)")
 	return d
 }
 
