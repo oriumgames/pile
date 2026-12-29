@@ -1,91 +1,107 @@
-0528d6ba Decoders MUST reject a file that breaks any of these, because two entries a reader cannot tell apart leave their order decided by nothing.
-078b2b7d That is deducible from the field order, but the whole table's identity depends on it, so writers MUST assign ids in exactly that sequence.
-0b740420 Readers MUST compute that rounding and the resulting product in at least 64 bits and check it against the cell ceiling of §8 **before** allocating anything:
-0f2361c9 **Who enforces a rule.** Every `MUST` below is one of two kinds, and which one is stated wherever it is not obvious.
-126cf2d4 Writers MUST additionally refuse content that their own readers would reject.
-12bc11b2 A section MUST be absent when **every** one of its layers is uniform air, and MUST be present otherwise.
-13221d37 Writers MUST set the flag whenever the file holds at least one section whose biomes are uniform and the chosen reference fits the 16 bits available; they MUST leave it clear otherwise, including when the reference does not fit.
-1870ce37 every block-entity (§4.4) and scheduled-update position a record carries MUST lie inside the span that record declares, and decoders MUST reject one that does not.
-1e589410 Identical bytes MUST share one entry, and decoders MUST reject a table that repeats a blob or that carries one no record references:
-2062adb1 Decoders MUST upgrade each entry from its own version when it has an override, and from the palette's version otherwise.
-230b214c one entry per biome, and decoders MUST reject a repeated name, for the reason §3.1 gives for block states.
-249dada6 every one MUST contain a namespace and a colon, and a bare name such as `plains` is invalid rather than a second spelling of `minecraft:plains`.
-27ea7bc1 Counting first breaks the loop, and writers MUST count that way or two of them will disagree on the palette order, on `defaultBiomeRef` and therefore on every byte downstream.
-2811e0b4 Compound keys MUST be unique and in strictly ascending bytewise order, and the root compound MUST be unnamed:
-2a4c2ef2 The override indices MUST strictly ascend, and decoders MUST reject a table whose running index does not increase, including one whose accumulated sum wraps.
-2b1d7218 MUST be zero (indexed dictionary presence is signalled by the directory, §5.5)
-2ce6e9db Bits 2-7 of `flags` MUST be zero, and decoders MUST reject a light entry that sets one, for the reason every reserved field has:
-2e70d107 **The column ceiling is one number for both modes.** Decoders MUST refuse a solid body declaring more chunk records than the ceiling above, and an indexed directory declaring more entries, and the two are deliberately the same value:
-2ed66e73 it is pure garbage that two writers could differ on, and decoders MUST reject one.
-33a5a48c Writers MUST sort the biome palette by (writer-only, for the same reason §3.1 gives):
-34f2544c - Each index selects a local palette entry; decoders MUST reject an index greater than or equal to `paletteN`.
-398afbcf These are the values a conforming decoder MUST enforce.
-3bc3297f reference counts are not stored, so a reader cannot verify the order and MUST NOT try):
-43ff86c5 Decoders MUST NOT panic on any input; every violation is a clean error.
-4e0f8a1e Writers MUST reject a world holding two columns at one position, and readers MUST reject a file whose record keys do not strictly ascend:
-51ab5d05 An NBT string -- a value or a compound key -- MUST NOT exceed 32 767 bytes, and decoders MUST reject a blob carrying a longer one.
-5240768e - References MUST ascend strictly, so a section has exactly one encoding and cannot carry duplicate or unused entries.
-56fab33d **Recovery is bounded by its total work and not by its factors.** A reader MUST stop recovery, and refuse the file, once the directory entries it has parsed during one open reach the ceiling above, counted across every checkpoint candidate it tries rather than per candidate.
-58866f01 - An absent frame reference MUST have offset, length and hash all zero; a non-zero offset or hash with a zero length is invalid.
-5ab4d3d6 refs sorted ascending; indices remapped accordingly; the palette contains only entries actually used by the indices; a storage whose used palette collapses to one entry MUST be written uniform (width 0).
-5befe4df Because the prologue is the authority, a writer that has opened a file with a damaged physical header MUST hash **new** checkpoints against the canonical header image rebuilt from the semantic fields, never against the damaged bytes it found on disk.
-5ed7d87f Property keys ascend bytewise and are unique, and decoders MUST reject a repeated or out-of-order key.
-62b04284 a structure is always solid, so `kind = 1` with `mode = 1` MUST be rejected, and so MUST any value of either field this table does not list.
-648be581 MUST be zero; readers MUST reject files with any reserved or unknown bit set, so those bits stay available for future features
-658096bb A structure header MUST set no flags other than `Uncompressed`, its settings blob MUST be empty, and its biome palette MUST have zero entries.
-673fb00d A decoder MUST NOT treat a uniform-air layer 0 as an absent section:
-6a0a223a Each of `originX`, `originY` and `originZ` MUST be within int32 range, and decoders MUST reject a structure whose origin falls outside it, so that one anchor has one encoding and a reader is never handed a coordinate its own array cannot address.
-6dd8dd9c only meaningful when bit 3 is set, and MUST be zero when it is clear
-6fbfdbc2 **The NBT container budget charges every container nested inside another.** Decoders MUST charge a compound or a list that is an element of a list, and a compound or a list that is a field of a compound, and MUST NOT charge the blob's own root compound, which is the blob rather than something inside it.
-70802cc1 Decoders MUST therefore bound the **result** as well as the input, and the decoded ceilings above exist for exactly that.
-718f271d MUST be non-zero, for the reason §3.1 gives for overrides:
-781a9694 Such a refusal MUST be reported distinguishably from a refusal for invalidity, because the file may be entirely conforming and another reader, or the same reader with a wider limit, will accept it.
-787dd1f6 Decoders MUST reject lengths > 65 535, and MUST reject bytes that are not valid UTF-8:
-7984f33b Sections whose biomes are uniformly that biome MUST be omitted from `biomePresence`, and decoders MUST fill absent sections with the default.
-7b480f2f Decoders MUST reject files that violate this, so one structure has exactly one valid envelope.
-7b6bfb2d Readers MUST refuse a frame that asks for more.
-7c4f5f2c record frames, palette segment frames and meta frames are compressed with the dictionary; the **directory frame and the dictionary frame itself MUST be compressed without it** (they are read before the dictionary can be loaded).
-7f907b36 - **How a field is spelled is a rule.** When one of these fields *is* present it MUST carry the tag and shape stated below.
-80e86ca1 A caller-supplied ceiling MUST NOT raise any limit in this section; it may only tighten one.
-8498fc02 bits 5–7 MUST be zero in every file, world or structure.
-871174ff An override's `version` MUST be non-zero and MUST differ from the palette's own version, and decoders MUST reject either:
-8745186e - The **window size** MUST NOT exceed 8 MiB.
-89ca9097 The directory MUST list the segments in the order they were written, since entry indices are cumulative across segments and reordering the list renumbers every palette reference in the file.
-8e623ce0 Writers MUST store `UniqueID` as a long and readers MUST take it verbatim.
-90e4364e A layer holding a preserved unresolved state MUST NOT be treated as all air, whatever its placeholder resolves to:
-920faee4 Writers targeting deterministic output MUST:
-929864f4 `flags` MUST NOT be zero for a present section, since an entry with no arrays is a second encoding of an absent one.
-9c7d6645 The narrowest sufficient width is the only valid one, so writers MUST select it and decoders MUST reject any other.
-a4590032 Readers MUST reject unknown versions and unknown flag bits (they may change payload meaning).
-a9ee3ac1 Writers MUST drop **trailing** all-air layers, since a layer past the last stored one already reads as air, and MUST keep internal ones, encoded as an ordinary uniform section blob referencing air.
-ad7fe57e In **mode 0** — that is, in a solid world and in a structure alike — writers MUST sort the palette by (writer-only:
-af37ce22 In a **solid** file the directory, generation and previous-footer words carry no information and MUST be zero; readers MUST reject a non-zero value.
-af4b369f The ceiling is therefore 255, and decoders MUST reject a larger `layerN`.
-afea490c two entries that compare equal at every step encode identical bytes at the same version and are therefore the same state, which writers MUST merge into one entry whose reference count is the sum.
-b108c77f Bytes past that point are a second encoding of the same content, since the frame's length and hash are recorded in the directory and the content is unchanged by them, so decoders MUST reject a frame of any kind that carries them.
-b5904bd9 MUST be minimal:
-b970a5c4 MUST be minimal
-ba81d481 Decoders MUST enforce the palette limits **cumulatively** across segments and MUST reject duplicate segment references (both are allocation amplifiers).
-bcbf4d91 Decoders MUST enforce (reference values):
-bd83e312 Nothing may follow the last record, and decoders MUST reject a body with bytes left over once the last record has been read; the same holds for a structure body (§6) after its last entity.
-bf4e7d6b Readers MUST enforce this exactly as writers do:
-c176f73b The box need not be a multiple of 16, so edge cells have padding, and two structures that differ only in that padding are the same structure and MUST encode identically.
-c5770076 At most one block entity may occupy a position and at most one scheduled update may name a given position, firing tick and block reference; a structure's block entities are subject to the same rule and MUST additionally lie inside the declared box.
-cd420726 Writers MUST count occurrences rather than distinct blobs, since the two disagree whenever deduplication succeeds.
-cf48aa12 Readers MUST reject a directory whose prologue disagrees with the constraints of §5.7, and SHOULD report a mismatch against an otherwise intact physical header (the reference implementation exposes `HeaderDamaged`; rewriting the file repairs it).
-cf8e4eb4 Padding bits above `n` MUST be zero
-d2702006 Flags `Stats` and `DefaultBiome` MUST be clear in an indexed file, and readers MUST reject one that sets either:
-d3997566 It is a name rather than a palette reference because the palette may legitimately be empty (a file written with biomes skipped), so a reference would be out of range in exactly the files that need it; and a name rather than a numeric id because ids are a property of the running game version, and one file MUST NOT decode to different biomes on two of them.
-dce0103c Decoders MUST keep them apart, and encoders MUST re-emit each value with the tag it was decoded from.
-ddf5c7be Decoders MUST reject a palette that carries both:
-e01f257a Decoders MUST reject blobs that violate them.
-e0479882 In **mode 0** it MUST be clear when no section carries any, since a solid file's flag and content are written together and setting it over a light-free world is a second encoding of that world.
-e23c42de a writer emits all five, but a compound missing one is **valid** and a reader MUST NOT reject it, while a key that is present MUST carry the tag named here.
-e72263a7 - `width` MUST be 0 iff `paletteN == 1`; then every position holds `ref[0]`.
-f1047fc4 The tag of each listed field is fixed and writers MUST reject a blob carrying the wrong one:
-f61eb7d5 a layer that never reaches the file contributes nothing, and writers MUST NOT count it.
-f930c4ef Decoders MUST reject lengths > 16 777 216 (16 MiB)
-fa104a93 Readers MUST ignore keys they do not know, so a later version can add one without invalidating this one's files.
-fcf0a219 Writers MUST NOT trim leading or trailing empty sections, and an empty chunk carries its dimension's full span with every presence bit clear.
-fd0cd567 A dictionary means nothing to a file whose frames are stored raw, so when flag `Uncompressed` is set the directory's dictionary reference MUST be absent, and a reader MUST reject a file that carries both.
-ff694fe9 Readers that preserve unresolved biomes MUST report the elided sections through the same mechanism they use for stored ones, or a read and rewrite renames the biome to the reader's fallback.
+00e4bb54 `[R]` A name or a string value MUST be at most 32,767 bytes long, because Bedrock readers take the length as a signed 16-bit number.
+022f4222 `[R]` The body MUST end with the last entity.
+0a12cff3 `[R]` A block entity MUST lie inside the box.
+0b4bfb06 the last layer of a present cell MUST NOT be air.
+0d3b1d04 `[W]` `DefaultBiome` MUST be set when the file has a section with uniform biomes and the chosen reference is at most 65,535.
+129ef30e A reader MUST NOT check rule 5, since the counts behind the order are not stored.
+15d56baa `[R]` `flags` MUST NOT be zero.
+1763a278 `[R]` A structure MUST be solid:
+1973e1cc `[R]` The stored bytes of each frame MUST match its hash.
+1a397535 `[R]` All block segments together, and all biome segments together, MUST stay within the palette limit of §8.
+1b6e8519 `[R]` A palette segment MUST NOT be absent.
+1bb1e212 `[R]` A listed field that is present MUST have the listed tag.
+1e2da884 `[R]` The hash in the footer MUST match the file.
+247b719f `[R]` The window size of a Zstandard frame MUST NOT exceed 8 MiB.
+26039e90 Every running sum of `offsetDelta` MUST itself lie between 16 and the file size.
+26d6c17c `[R]` A frame, once decompressed, MUST end where its content ends.
+28a04d59 `[R]` A frame MUST start at offset 16 or later and end inside the file.
+28c84dbd `[R]` Property keys in an entry MUST be unique and in ascending bytewise order.
+2ab81e9b `[R]` These four fields MUST follow the rules of §2.1 and §2.3 for an indexed world.
+3005ce7e `[W]` A section whose layers are all air MUST be absent, and air layers above the last other layer MUST be dropped.
+350fe560 `[R]` `defaultBiomeRef` MUST be zero when `DefaultBiome` is clear.
+3916ab9b `[W]` Entities MUST be in the order above.
+39811c69 `[R]` Every xxHash64 in this format MUST use seed 0.
+3af74536 `[R]` The `blockRef` of an update MUST be inside the block palette.
+3f286a23 `[R]` The unused high bits in the last byte of a bitset MUST be zero.
+4111d178 `[R]` Each origin value MUST fit in a 32-bit signed integer.
+43735a85 `[W]` In a solid world or a structure, entries MUST be sorted as described below.
+442f126d `[R]` The body MUST end with the last record.
+447914f1 A reader MUST report either one, and MUST NOT go on to an older checkpoint because of it.
+4808fecc `[R]` Every entry of `ref` MUST be used by at least one index.
+4960d1de Readers MUST therefore also enforce the limits above on what a file decodes into.
+4ae2e0ca A reader MUST NOT treat a section as absent because its layer 0 is air.
+4d0979de `[R]` The settings blob MUST be empty and the biome palette MUST have no entries.
+4f1ea554 `[R]` Nesting depth and container count MUST stay within the limits of §8.1.
+513d332b `[R]` A `uvarint` or `svarint` MUST use the fewest bytes that hold its value, and the value MUST fit in 64 bits.
+55be30e1 `[W]` A writer MUST refuse content that would break a limit, including the limits on whole bodies and frames.
+57f0bd8f `[W]` A writer MUST write each value back with the tag it was read with.
+5bcb0054 `[R]` The root MUST be a compound with an empty name, and the blob MUST end with it.
+5cfa5928 A MUST about the content of a file is marked with who upholds it:
+6295327b `[R]` The last layer of a present section MUST NOT be air.
+63cbca28 `[R]` The names in a compound MUST be unique and in ascending bytewise order.
+68910a2c `[R]` An empty list MUST have element tag 0, and a list with elements MUST NOT.
+73a4b665 `[R]` In a solid world or a structure, the four fields from offset 8 to 39 MUST be zero.
+78a11453 **NBT containers.** Readers and writers MUST count each compound and each list that is a field of a compound or an element of a list.
+7e69b1fb `[R]` A file that exceeds one of these limits is invalid, and a reader MUST refuse it.
+80b26946 An absent section MUST decode by the name `minecraft:plains`, not by a numeric biome id, because the ids change between game versions.
+80e3885a `[R]` `blockVersion` MUST NOT be zero.
+83b2609a `[W]` An air layer below another layer MUST be stored, because layer numbers have meaning:
+856cc224 `[R]` A name MUST NOT repeat.
+8621178d - `[W]` Layers and sections that are dropped because they are air (§4.3) MUST NOT be counted.
+87d92007 `[R]` In a structure, every flag except `Uncompressed` MUST be clear.
+8924f256 `[R]` `width` MUST be 0 when `paletteN` is 1, 1 when it is 2 to 256, and 2 when it is larger.
+8c739cdf `[R]` With `DefaultBiome` set, `defaultBiomeRef` MUST be inside the biome palette.
+8ed6ac20 `[R]` Every name MUST contain a colon.
+8f4c0e45 `[R]` Entries MUST be sorted by strictly ascending Morton key, and positions MUST fit in 32-bit signed integers.
+92d14036 `[R]` In a solid world, `StoreLight` MUST be clear when no section has light.
+93d8c50e `[R]` Two entries with the same name, the same properties and the same block version MUST NOT both be present.
+93f7a2cc `[R]` A field listed in §7.1 MUST have the listed tag when it is present, because a time stored as an Int is a second encoding of the same setting.
+94b95583 `[R]` Sections MUST lie between -2048 and 2047, so that every block Y fits in 16 bits.
+96c5dd48 `[W]` The default MUST be the biome that is the only biome of the most sections, and among equals the one with the lowest palette reference.
+976389c2 `[R]` A dictionary frame MUST hold a dictionary in the format of RFC 8878, section 5, of at most 1 MiB.
+9bc2b5f3 A refusal MUST be reported as different from an invalid file.
+9cf6c514 `[R]` Two blobs in the table MUST NOT have the same bytes.
+9eaaa237 `[R]` A `blob` MUST be at most 16,777,216 bytes long.
+9fb50d40 `[R]` Every blob MUST be used at least once.
+a46847e7 `[R]` Blobs MUST be numbered in the order of first use:
+a62c235d `[R]` With `DefaultBiome` set, a section that consists only of the default biome MUST be absent.
+ac52b191 `[R]` Flag `Uncompressed` MUST agree with how the directory frame itself is stored.
+ac943229 `[W]` A segment's version MUST NOT be zero, and a segment MUST NOT repeat an entry of an earlier one.
+acd08aad `[W]` A record MUST declare the full height of its dimension, even when sections at the top or bottom, or all of them, are empty.
+ad57bd36 `[R]` A file without an intact checkpoint MUST be refused.
+aeb617a5 `[R]` A settings or stats blob that is not empty MUST be valid NBT (§1.5).
+b0b7f04d `[R]` Bits 2 to 7 of `flags` MUST be zero.
+b15ca2ea `[W]` After opening a file with a damaged header, a writer MUST hash new checkpoints with the header image rebuilt from the directory, not with the bytes in the file.
+b1611c84 `[R]` Overridden indices MUST strictly ascend, MUST be below `count`, and the running sum MUST NOT wrap past 64 bits.
+b6613a50 `[R]` An absent `frameRef` MUST have offset 0 and hash 0.
+b9a17981 `[R]` Every index MUST be below `paletteN`.
+bad0ce1d - `[W]` Local palettes MUST be counted once for every layer that uses them, before equal blobs are merged (§3.4).
+bf4f5ba2 `[R]` A reader MUST add up every `chunkN` it reads except the first, and refuse the file when the sum exceeds 16,777,216.
+c116c967 `[W]` Sections MUST be counted before the default biome is left out (§4.7).
+c66f510f `[R]` An override's version MUST NOT be zero and MUST differ from the palette version.
+c73f4b4a Readers MUST NOT crash on any input.
+c8f0d1ee `[R]` The number of cells MUST stay within the limit of §8.
+ccd1a010 A reader SHOULD report a header that differs from these fields, and MUST NOT refuse the file for it when the magic and the version are intact.
+cd5f38c3 `[R]` In an indexed world, `Stats` and `DefaultBiome` MUST be clear.
+d1019c13 `[R]` A segment MUST have at least one entry.
+d4378ecc It MUST be clear otherwise.
+d47f161d `[R]` With flag `Uncompressed` set, a dictionary MUST NOT be present.
+d6b4533f `[R]` The directory MUST list segments in ascending order of file offset, with no repeats.
+d6e4b5d7 `[W]` A writer MUST store `UniqueID` as a Long, and a reader MUST keep its value unchanged, including zero.
+d79c001c `[R]` Reserved bits MUST be zero.
+d8da64fd `[R]` The decompressed size MUST stay within the limits of §8, and so MUST the size of a body or frame that is stored uncompressed.
+d8fc37c7 `[R]` References MUST strictly ascend and MUST be inside the global palette.
+daa75a42 `[R]` The magic, the version, the kind and the mode MUST have the values listed.
+db0f402b `[R]` The Y of every block entity and scheduled update MUST lie inside the sections that the record declares.
+dc0a6ada A reader MUST accept a compound with fields missing, and MUST ignore fields it does not know.
+e6195085 `[R]` Counts MUST NOT be negative, and every tag MUST be one of those listed above.
+e95d0492 `[R]` A `string` MUST be at most 65,535 bytes long and MUST be valid UTF-8.
+ec49088f `[R]` Records MUST be sorted by strictly ascending Morton key, so that a position cannot repeat.
+ee43b1d2 A caller's limit MUST NOT raise a limit of this section.
+efdd22b4 An overridden entry MUST be upgraded from its own version, not from the palette version.
+f1281a59 `[W]` Positions of a cell that lie outside the box MUST be air in every layer.
+f33f61fd `[R]` The directory frame and the dictionary frame MUST be compressed without the dictionary, since they are read before it.
+f9cd7d45 `[W]` An unknown default biome MUST be kept for the sections that were absent because of it.
+fc380971 `[W]` In a solid world, names MUST be sorted by reference count, highest first, then by name in bytewise order.
+fe18ee42 `[R]` Block entities and scheduled updates MUST be in strictly ascending order, in worlds and in structures.
+fe2dc9bf `[R]` The chunk position MUST fit in 32-bit signed integers; compute the sums in 64 bits.
