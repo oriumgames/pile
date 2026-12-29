@@ -1,151 +1,238 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
-	"flag"
 	"fmt"
 	"hash/fnv"
 	"image"
 	"image/color"
 	"image/png"
+	"maps"
 	"math"
-	"os"
 	"slices"
 	"strings"
 
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/oriumgames/pile"
 	"github.com/oriumgames/pile/format"
 )
 
-func cmdRender(args []string) error {
-	fs := flag.NewFlagSet("render", flag.ContinueOnError)
-	out := fs.String("o", "map.png", "output PNG file")
-	dimFlag := fs.String("dim", "overworld", "dimension to render")
-	bgFlag := fs.String("bg", "", "background color as #rrggbb (default: transparent)")
-	boundsFlag := fs.String("bounds", "", "render only the block box x1,z1,x2,z2")
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
+// maxImage is the largest width and height of an image.
+const maxImage = 8192
+
+func cmdRender(c *call) error {
+	out := c.String("o", "map.png", "the image to write")
+	dim := c.String("dim", format.Overworld, "the dimension to draw")
+	background := c.String("bg", "", "color of empty places: #rrggbb; without it they are transparent")
+	within := c.String("bounds", "", "draw only the chunks that touch x1,z1,x2,z2")
+	noMarkers := c.Bool("no-markers", false, "leave out the markers")
+	if err := c.parse(1, 1); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile render [-o map.png] [--dim overworld] [--bg #rrggbb] <world-dir>")
+	var bg color.RGBA
+	if *background != "" {
+		var err error
+		if bg, err = parseHexColor(*background); err != nil {
+			return err
+		}
 	}
-	var bg *color.RGBA
-	if *bgFlag != "" {
-		c, err := parseHexColor(*bgFlag)
+	box, err := parseArea(*within)
+	if err != nil {
+		return err
+	}
+	p, err := c.read(c.path[0])
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	d, err := dimension(p, *dim)
+	if err != nil {
+		return err
+	}
+	// Empty chunks can lie far away, so the size of the image depends on those
+	// that have blocks.
+	var drawn []world.ChunkPos
+	for ch, err := range d.Chunks() {
 		if err != nil {
 			return err
 		}
-		bg = &c
-	}
-	dim, err := parseDim(*dimFlag)
-	if err != nil {
-		return err
-	}
-	reg := world.DefaultBlockRegistry
-	reg.Finalize()
-	wf, err := pile.LoadWorldFiles(fs.Arg(0), reg, limit.providerOpts()...)
-	if err != nil {
-		return err
-	}
-	df := wf.Dim(dim)
-	if df == nil || len(df.Columns) == 0 {
-		return fmt.Errorf("no chunks in %s", *dimFlag)
-	}
-
-	// Without --bounds the box covers the whole world. It is in block
-	// coordinates, which do not fit an int32: chunk X math.MinInt32 starts at
-	// block -34 359 738 368. The image is sized from the columns that draw
-	// something, since worlds can hold many empty ones far away, and in int64,
-	// since an int32 span wraps negative and passes the size check.
-	x1, z1, x2, z2 := math.MinInt, math.MinInt, math.MaxInt, math.MaxInt
-	if *boundsFlag != "" {
-		if _, err := fmt.Sscanf(*boundsFlag, "%d,%d,%d,%d", &x1, &z1, &x2, &z2); err != nil {
-			return fmt.Errorf("invalid bounds %q: %w", *boundsFlag, err)
-		}
-		if x2 < x1 {
-			x1, x2 = x2, x1
-		}
-		if z2 < z1 {
-			z1, z2 = z2, z1
-		}
-	}
-	air := reg.AirRuntimeID()
-	drawn := make([]format.Column, 0, len(df.Columns))
-	for _, c := range df.Columns {
-		bx0, bx1 := int(c.X)*16, int(c.X)*16+15
-		bz0, bz1 := int(c.Z)*16, int(c.Z)*16+15
-		if bx1 < x1 || bx0 > x2 || bz1 < z1 || bz0 > z2 {
-			continue
-		}
-		if columnDraws(c.Col.Chunk, air) {
-			drawn = append(drawn, c)
+		if len(ch.Blocks.Storages) > 0 && box.touches(ch.X, ch.Z) {
+			drawn = append(drawn, world.ChunkPos{ch.X, ch.Z})
 		}
 	}
 	if len(drawn) == 0 {
-		if *boundsFlag != "" {
-			return fmt.Errorf("nothing to render in %s within (%d,%d)..(%d,%d)",
-				*dimFlag, x1, z1, x2, z2)
-		}
-		return fmt.Errorf("nothing to render in %s: all %d columns are air",
-			*dimFlag, len(df.Columns))
+		return errors.New("there are no blocks to draw")
 	}
-
-	minCX, minCZ := int64(drawn[0].X), int64(drawn[0].Z)
-	maxCX, maxCZ := minCX, minCZ
-	for _, c := range drawn {
-		minCX, maxCX = min(minCX, int64(c.X)), max(maxCX, int64(c.X))
-		minCZ, maxCZ = min(minCZ, int64(c.Z)), max(maxCZ, int64(c.Z))
+	img := newPicture(drawn)
+	if img == nil {
+		return tooLargeError(drawn)
 	}
-	spanX, spanZ := (maxCX-minCX+1)*16, (maxCZ-minCZ+1)*16
-	if spanX > 8192 || spanZ > 8192 {
-		return tooLargeError(spanX, spanZ, drawn)
-	}
-	w, h := int(spanX), int(spanZ)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	if bg != nil {
+	if *background != "" {
 		for i := 0; i < len(img.Pix); i += 4 {
 			img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = bg.R, bg.G, bg.B, 255
 		}
 	}
-
-	for _, c := range drawn {
-		ch := c.Col.Chunk
-		r := ch.Range()
-		ox := int((int64(c.X) - minCX) * 16)
-		oz := int((int64(c.Z) - minCZ) * 16)
-		for x := range uint8(16) {
-			for z := range uint8(16) {
-				y := ch.HighestBlock(x, z)
-				rid := ch.Block(x, y, z, 0)
-				if rid == air {
-					continue
-				}
-				name, props, _ := reg.RuntimeIDToState(rid)
-				base := blockColor(name, props)
-				// Shade by height: higher is brighter.
-				f := 0.55 + 0.55*float64(int(y)-r[0])/float64(r.Height())
-				img.Set(ox+int(x), oz+int(z), shade(base, f))
+	for _, pos := range drawn {
+		ch, err := d.Chunk(pos[0], pos[1])
+		if err != nil {
+			return err
+		}
+		img.chunk(ch, p.Registry())
+	}
+	names := map[string]color.RGBA{}
+	if !*noMarkers {
+		for _, m := range d.AllMarkers() {
+			col := markerColor(m.Name)
+			if img.marker(m.Value, col) {
+				names[m.Name] = col
 			}
 		}
 	}
-
-	f, err := os.Create(*out)
-	if err != nil {
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
 		return err
 	}
-	if err := png.Encode(f, img); err != nil {
-		_ = f.Close()
+	if err := writeOutput(*out, b.Bytes()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
+	size := img.Bounds().Size()
+	printf("%d x %d blocks: %s\n", size.X, size.Y, *out)
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		col := names[name]
+		printf("  #%02x%02x%02x  %s\n", col.R, col.G, col.B, name)
 	}
-	fmt.Printf("rendered %dx%d map to %s\n", w, h, *out)
 	return nil
+}
+
+// picture is a map with one pixel for each column of blocks.
+type picture struct {
+	*image.RGBA
+	x, z int // the block at the first pixel
+}
+
+// newPicture returns an image that has space for some chunks, or nil if it would
+// be too large.
+func newPicture(chunks []world.ChunkPos) *picture {
+	b := boxOf(chunks)
+	if b.x2-b.x1 >= maxImage || b.z2-b.z1 >= maxImage {
+		return nil
+	}
+	return &picture{image.NewRGBA(image.Rect(0, 0, b.x2-b.x1+1, b.z2-b.z1+1)), b.x1, b.z1}
+}
+
+// chunk draws the highest block of every column. Higher ones are brighter.
+func (img *picture) chunk(ch *format.Chunk, reg *format.Registry) {
+	bottom, height := int(ch.MinSection)<<4, float64(int(ch.Sections)<<4)
+	colors := map[*format.State]color.RGBA{}
+	for i := range 256 {
+		x, z := uint8(i>>4), uint8(i&15)
+		for _, s := range slices.Backward(ch.Blocks.Storages) {
+			if s.Layer != 0 {
+				continue
+			}
+			y := s.Section<<4 + 15
+			for ; y >= s.Section<<4 && ch.Block(x, y, z, 0, reg).IsAir(); y-- {
+			}
+			if y < s.Section<<4 {
+				continue
+			}
+			state := ch.Block(x, y, z, 0, reg)
+			col, ok := colors[state]
+			if !ok {
+				col = blockColor(state.Name, state.Properties)
+				colors[state] = col
+			}
+			img.SetRGBA(int(ch.X)<<4+int(x)-img.x, int(ch.Z)<<4+int(z)-img.z, shade(col, 0.55+0.55*float64(y-bottom)/height))
+			break
+		}
+	}
+}
+
+// marker draws all places in the value of a marker and reports whether there are
+// any. Positions in a list are the points of a path.
+func (img *picture) marker(v any, col color.RGBA) (found bool) {
+	switch v := v.(type) {
+	case []any:
+		var last any
+		for _, e := range v {
+			found = img.marker(e, col) || found
+			if a, ok := point(last); ok {
+				if b, ok := point(e); ok {
+					img.line(a, b, col)
+				}
+			}
+			last = e
+		}
+	case map[string]any:
+		for _, e := range v {
+			found = img.marker(e, col) || found
+		}
+	case pile.Box:
+		a, c := [2]float64{float64(v.Min[0]), float64(v.Min[2])}, [2]float64{float64(v.Max[0]), float64(v.Max[2])}
+		b, d := [2]float64{c[0], a[1]}, [2]float64{a[0], c[1]}
+		img.line(a, b, col)
+		img.line(b, c, col)
+		img.line(c, d, col)
+		img.line(d, a, col)
+		return true
+	default:
+		at, ok := point(v)
+		if ok {
+			img.line([2]float64{at[0] - 2, at[1]}, [2]float64{at[0] + 2, at[1]}, col)
+			img.line([2]float64{at[0], at[1] - 2}, [2]float64{at[0], at[1] + 2}, col)
+		}
+		return ok
+	}
+	return found
+}
+
+func point(v any) ([2]float64, bool) {
+	switch v := v.(type) {
+	case pile.Pos:
+		return [2]float64{v[0], v[2]}, true
+	case pile.Block:
+		return [2]float64{float64(v[0]), float64(v[2])}, true
+	}
+	return [2]float64{}, false
+}
+
+// line draws the part of a line that is in the image.
+func (img *picture) line(a, b [2]float64, col color.RGBA) {
+	size := img.Bounds().Size()
+	low, high := 0.0, 1.0
+	for i, edge := range [2][2]float64{{float64(img.x), float64(img.x + size.X)}, {float64(img.z), float64(img.z + size.Y)}} {
+		d := b[i] - a[i]
+		if d == 0 {
+			if a[i] < edge[0] || a[i] >= edge[1] {
+				return
+			}
+			continue
+		}
+		t0, t1 := (edge[0]-a[i])/d, (edge[1]-a[i])/d
+		low, high = max(low, min(t0, t1)), min(high, max(t0, t1))
+	}
+	if low > high {
+		return
+	}
+	dx, dz := b[0]-a[0], b[1]-a[1]
+	steps := math.Ceil(max(math.Abs(dx), math.Abs(dz)) * (high - low))
+	for i := 0.0; i <= steps; i++ {
+		t := low + (high-low)*i/max(steps, 1)
+		img.SetRGBA(int(math.Floor(a[0]+dx*t))-img.x, int(math.Floor(a[1]+dz*t))-img.z, col)
+	}
+}
+
+// markerColor returns a bright color for a name.
+func markerColor(name string) color.RGBA {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	sum := h.Sum32()
+	c := [3]uint8{255, uint8(sum >> 8), 0}
+	i := sum % 6
+	order := [6][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}[i]
+	return color.RGBA{c[order[0]], c[order[1]], c[order[2]], 255}
 }
 
 // dyeColors maps the 16 Bedrock "color" state property values to display
@@ -272,99 +359,61 @@ func shade(c color.RGBA, f float64) color.RGBA {
 	return color.RGBA{R: cl(float64(c.R) * f), G: cl(float64(c.G) * f), B: cl(float64(c.B) * f), A: 255}
 }
 
-// columnDraws reports whether a column would put any pixel in the image. It
-// applies the same test as the render loop, so the image is sized over the
-// columns that matter.
-func columnDraws(ch *chunk.Chunk, air uint32) bool {
-	for x := range uint8(16) {
-		for z := range uint8(16) {
-			if ch.Block(x, ch.HighestBlock(x, z), z, 0) != air {
-				return true
-			}
-		}
+// box is an area with some of the chunks.
+type box struct {
+	area
+	chunks int
+}
+
+func boxOf(chunks []world.ChunkPos) box {
+	b := box{area{math.MaxInt, math.MaxInt, math.MinInt, math.MinInt}, len(chunks)}
+	for _, c := range chunks {
+		x, z := int(c[0])<<4, int(c[1])<<4
+		b.x1, b.z1, b.x2, b.z2 = min(b.x1, x), min(b.z1, z), max(b.x2, x+15), max(b.z2, z+15)
 	}
-	return false
+	return b
 }
 
-// contentBox is one group of columns that sit together, in block coordinates.
-type contentBox struct {
-	x1, z1, x2, z2 int
-	columns        int
-}
-
-// bounds renders the box as the --bounds argument that selects it.
-func (b contentBox) bounds() string {
-	return fmt.Sprintf("%d,%d,%d,%d", b.x1, b.z1, b.x2, b.z2)
-}
-
-// tooLargeError refuses an oversized world and lists the boxes that hold its
-// content, so the reader knows what to pass to --bounds.
-func tooLargeError(spanX, spanZ int64, drawn []format.Column) error {
+// tooLargeError lists the areas that have blocks, to choose --bounds from.
+func tooLargeError(chunks []world.ChunkPos) error {
+	all := boxOf(chunks)
 	var b strings.Builder
-	fmt.Fprintf(&b, "world too large to render (%dx%d blocks)\n", spanX, spanZ)
-	boxes := contentClusters(drawn)
-	if len(boxes) < 2 {
-		fmt.Fprintf(&b, "its content really is that spread out; "+
-			"render part of it with --bounds x1,z1,x2,z2")
-		return errors.New(b.String())
-	}
-	fmt.Fprintf(&b, "its content sits in %d separate places; render one with --bounds:\n", len(boxes))
-	shown := min(len(boxes), 12)
-	for _, c := range boxes[:shown] {
-		noun := "chunks"
-		if c.columns == 1 {
-			noun = "chunk "
+	fmt.Fprintf(&b, "%d x %d blocks are too many for one image, at most %d x %d; use --bounds", all.x2-all.x1+1, all.z2-all.z1+1, maxImage, maxImage)
+	if boxes := clusters(chunks); len(boxes) > 1 {
+		b.WriteString(". Areas with blocks:")
+		for i, x := range boxes {
+			if i == 12 {
+				fmt.Fprintf(&b, "\n  and %d more", len(boxes)-i)
+				break
+			}
+			fmt.Fprintf(&b, "\n  --bounds %-28s %s", x.area, plural(x.chunks, "chunk"))
 		}
-		fmt.Fprintf(&b, "  --bounds %-28s %5d %s  (%dx%d px)\n",
-			c.bounds(), c.columns, noun, c.x2-c.x1+1, c.z2-c.z1+1)
 	}
-	if shown < len(boxes) {
-		fmt.Fprintf(&b, "  ... and %d more\n", len(boxes)-shown)
-	}
-	return errors.New(strings.TrimRight(b.String(), "\n"))
+	return errors.New(b.String())
 }
 
-// contentClusters groups columns that sit near each other, largest first. It
-// splits on gaps in Z, then on gaps in X within each group. The result is only
-// a hint for --bounds, so merging two diagonally separated builds costs a wider
-// box and nothing else.
-func contentClusters(cols []format.Column) []contentBox {
-	const gap = 32 // chunks; half a kilometre of nothing separates two builds
-
-	byZ := slices.Clone(cols)
-	slices.SortFunc(byZ, func(a, b format.Column) int { return cmp.Compare(a.Z, b.Z) })
-
-	var out []contentBox
-	for _, band := range splitOnGap(byZ, gap, func(c format.Column) int32 { return c.Z }) {
-		byX := slices.Clone(band)
-		slices.SortFunc(byX, func(a, b format.Column) int { return cmp.Compare(a.X, b.X) })
-		for _, grp := range splitOnGap(byX, gap, func(c format.Column) int32 { return c.X }) {
-			box := contentBox{columns: len(grp),
-				x1: math.MaxInt, z1: math.MaxInt, x2: math.MinInt, z2: math.MinInt}
-			for _, c := range grp {
-				box.x1 = min(box.x1, int(c.X)*16)
-				box.x2 = max(box.x2, int(c.X)*16+15)
-				box.z1 = min(box.z1, int(c.Z)*16)
-				box.z2 = max(box.z2, int(c.Z)*16+15)
-			}
-			out = append(out, box)
+// clusters groups chunks that lie near each other, largest group first. It cuts
+// at wide gaps along Z and then along X, so two groups that overlap in both
+// directions count as one.
+func clusters(chunks []world.ChunkPos) []box {
+	var out []box
+	for _, band := range splitAtGaps(chunks, 1) {
+		for _, group := range splitAtGaps(band, 0) {
+			out = append(out, boxOf(group))
 		}
 	}
-	slices.SortFunc(out, func(a, b contentBox) int { return cmp.Compare(b.columns, a.columns) })
+	slices.SortStableFunc(out, func(a, b box) int { return cmp.Compare(b.chunks, a.chunks) })
 	return out
 }
 
-// splitOnGap cuts a slice, already sorted by key, wherever consecutive keys are
-// more than gap apart.
-func splitOnGap(sorted []format.Column, gap int32, key func(format.Column) int32) [][]format.Column {
-	if len(sorted) == 0 {
-		return nil
-	}
-	var out [][]format.Column
+func splitAtGaps(chunks []world.ChunkPos, axis int) (out [][]world.ChunkPos) {
+	const gap = 32 // chunks
+	chunks = slices.Clone(chunks)
+	slices.SortStableFunc(chunks, func(a, b world.ChunkPos) int { return cmp.Compare(a[axis], b[axis]) })
 	start := 0
-	for i := 1; i <= len(sorted); i++ {
-		if i == len(sorted) || key(sorted[i])-key(sorted[i-1]) > gap {
-			out = append(out, sorted[start:i])
+	for i := 1; i <= len(chunks); i++ {
+		if i == len(chunks) || int(chunks[i][axis])-int(chunks[i-1][axis]) > gap {
+			out = append(out, chunks[start:i])
 			start = i
 		}
 	}

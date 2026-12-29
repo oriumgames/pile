@@ -1,11 +1,18 @@
 package pile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"iter"
+	"io/fs"
+	"math"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
@@ -14,856 +21,877 @@ import (
 	"github.com/google/uuid"
 	"github.com/oriumgames/pile/format"
 	"github.com/oriumgames/pile/internal/staging"
+	"github.com/oriumgames/pile/internal/store"
 )
 
-// ErrReadOnly is returned by Save, SetChunkUserData, Snapshot, DeleteSnapshot
-// and Rollback on a provider opened with ReadOnly, and by ImportMCDB when given
-// that option. StoreColumn, SaveSettings and SetUserData silently do nothing
-// instead; use IsReadOnly to check first.
-var ErrReadOnly = errors.New("pile: provider is read-only")
-
-// The errors a caller branches on, some re-exported from the format and leveldb
-// packages. Those are the same values, so errors.Is works against either name.
+// Errors to test for with errors.Is.
 var (
-	// ErrNotFound reports that no column is stored at a position. It is
-	// dragonfly's leveldb.ErrNotFound, which world.Provider requires of
-	// LoadColumn whatever the storage.
+	// ErrReadOnly is returned by methods that change a world opened with
+	// ReadOnly. StoreColumn, SaveSettings and SetUserData do nothing instead, so
+	// that dragonfly can run such a world without complaints.
+	ErrReadOnly = errors.New("pile: world is read-only")
+	// ErrNotFound reports that no chunk is stored at a position. It is
+	// dragonfly's leveldb.ErrNotFound, which world.Provider requires.
 	ErrNotFound = leveldb.ErrNotFound
-	// ErrCorrupt reports that a file is not a valid pile file. Every decode
-	// failure wraps it except ErrDecodeBudget.
+	// ErrCorrupt reports data that is not valid. If LoadColumn returns it, that
+	// chunk is damaged; others may be fine.
 	ErrCorrupt = format.ErrCorrupt
-	// ErrDecodeBudget reports that a decode exceeded the MaxDecodedBytes
-	// ceiling. It does not wrap ErrCorrupt: the file is larger than allowed,
-	// not broken, and must not be quarantined as corrupt.
+	// ErrUnsupported reports data that this version of pile cannot read, usually because
+	// it needs a newer one.
+	ErrUnsupported = format.ErrUnsupported
+	// ErrLeftOut is returned when a chunk was stored without some of its entities,
+	// because their data cannot be stored.
+	ErrLeftOut = format.ErrLeftOut
+	// ErrDecodeBudget reports data larger than MaxDecodedBytes allows. It does
+	// not match ErrCorrupt.
 	ErrDecodeBudget = format.ErrDecodeBudget
-	// ErrDamaged reports an append-mode world whose newest checkpoint was
-	// written completely and no longer verifies. RecoverDamaged accepts an
-	// older state, possibly an empty one. A torn write from a crash is not
-	// damage and recovers by itself.
-	ErrDamaged = errors.New("pile: world file is damaged")
-	// ErrClosed is returned when a closed provider can no longer write a store
-	// or, in append mode, serve a load. It does not match ErrNotFound, which
-	// dragonfly answers by generating the chunk anew.
+	// ErrDamaged reports a file that cannot be opened because the part that says
+	// where everything is was damaged. Repair recovers what is left. A crash
+	// while saving is not damage: the save before it is then opened.
+	ErrDamaged = store.ErrDamaged
+	// ErrInUse is returned by Open if the world is already open for writing, here or
+	// in another program. It is free again after Close, or when that program ends.
+	// Worlds can always be opened with ReadOnly.
+	ErrInUse = errors.New("pile: the world is already open")
+	// ErrChanged is returned by saves if something else saved to the file since the
+	// world was opened, such as a second server. Nothing is overwritten then. The
+	// world cannot be saved to that file any more; SaveAs keeps it.
+	ErrChanged = store.ErrChanged
+	// ErrOldVersion reports a world or structure made by version 2 of pile,
+	// which Upgrade converts.
+	ErrOldVersion = errors.New("pile: made by pile version 2")
+	// ErrWrongKind reports a structure opened as a world, or the reverse.
+	ErrWrongKind = errors.New("pile: wrong kind of file")
+	// ErrClosed is returned once a provider is closed. It does not match
+	// ErrNotFound, which makes dragonfly generate the chunk anew.
 	ErrClosed = errors.New("pile: provider is closed")
 )
 
-// Provider implements world.Provider backed by pile files, one per dimension.
-// By default the whole world is held in memory and saves atomically rewrite
-// each changed file in full; AppendMode reads and appends columns on demand.
-// It is safe for concurrent use.
+// Provider stores a world, with all its dimensions, in one file. It implements
+// dragonfly's world.Provider and is safe for concurrent use.
+//
+// Chunks are read from the file when they are needed. Changes are kept in memory
+// until the next Save, or Close, which writes only what changed.
 type Provider struct {
-	conf config
-	dir  string
-	// base is the read-only template an instance was created from, or nil.
-	// Columns not stored locally are served from it.
+	conf  config
+	reg   *format.Registry
+	path  string // empty if the world is only in memory
+	cache *groupCache
+	// base is the template of an instance. Chunks that the instance did not
+	// change are read from it.
 	base *Provider
 
-	mu sync.Mutex
-	// saveMu serializes save work (encoding and file I/O), which runs outside
-	// p.mu so a save never stalls loads and stores. It is taken before p.mu.
-	saveMu   sync.Mutex
+	// saveMu is held during a save. It is taken before mu. Files are written
+	// without holding mu, so the world goes on during a save.
+	saveMu sync.Mutex
+	mu     sync.Mutex
+
+	file   *store.File // nil if nothing was saved yet
+	groups []*group    // of file
+	dims   map[string]*dimension
+	// changedBytes is the memory taken by all changed chunks.
+	changedBytes int
+
 	settings *world.Settings
-	// settingsExtra holds settings keys this build does not know, so an older
-	// server cannot erase a newer one's fields.
-	settingsExtra map[string]any
-	userData      []byte
-	dims          map[int]*dimState
+	userData []byte
+	markers  []format.Marker
+	extra    []format.Part
+	// metaGen counts the changes of the four above, and savedGen is its value at
+	// the last save.
+	metaGen, savedGen uint64
+	savedHash         uint64 // of the world data in the file
+	savedClock        format.Clock
 
-	metaDirty bool
-	closed    bool
-	// closing marks a Close in progress: background saves stop, but the
-	// provider stays usable if the close fails.
-	closing bool
-	// refusing is set for the last save of a Close that stores kept outrunning.
-	refusing bool
-	// settingsGen counts SaveSettings calls; see lockWithSettings.
-	settingsGen uint64
-	savePending bool
-	saveRunning bool
-	// lastSaveErr holds a failed background save's error until the next Save or
-	// Snapshot returns it. A successful Close clears it.
-	lastSaveErr error
-	// iterErr holds the first error of a Columns iteration; see IterError.
-	iterErr error
+	closed   bool
+	closing  bool // no more saves in the background
+	refusing bool // the last save of Close runs
+	saving   bool // a save in the background runs
+	saveNext bool // and another is to follow
+	saveErr  error
+	iterErr  error
+	// unread holds chunks that LoadColumn could not load. See StoreColumn.
+	unread map[place]error
+	// claimed is set if the path of the world is in newWorlds.
+	claimed *runtime.Cleanup
+	// closeFailed is set if Close failed. AutoSave then tries it again.
+	closeFailed bool
+	// loaded holds the settings as they were in the file.
+	loaded format.Settings
+	// lastStore is when a chunk was changed last.
+	lastStore time.Time
+	saves     int  // how often the file was written
+	rewrite   bool // the next save writes the file anew
 }
 
-// dimState holds one dimension's columns: an in-memory map in solid mode, an
-// IndexedWorld handle in append mode.
-type dimState struct {
-	dim   world.Dimension
-	cols  map[[2]int32]format.Column
-	dirty bool
-	// onDisk is true when a file for this dimension exists.
-	onDisk bool
-
-	// iw is the open indexed file (append mode), nil until one exists.
-	iw *format.IndexedWorld
-	// meta holds the user data and sidecars overwrites carry across.
-	meta *metaCache
-	// cache is the optional decoded-column LRU (append mode).
-	cache *columnCache
-}
-
-// sidecar bundles a column's preserved unknown-state data (§9).
-type sidecar struct {
-	unknown    []format.UnknownBlock
-	ticks      []format.UnknownTick
-	states     []format.BlockState
-	bioUnknown []format.UnknownBlock
-	bioNames   []string
+// dimension holds the chunks of a dimension.
+type dimension struct {
+	saved *index
+	// changed holds chunks that are not saved yet. nil means deleted.
+	changed map[chunkPos]*format.Chunk
 }
 
 var _ world.Provider = (*Provider)(nil)
 
-// Open creates a provider for the world directory dir, loading any existing
-// pile files in it. The directory is created on first save when absent.
-func Open(dir string, opts ...Option) (*Provider, error) {
-	conf := defaultConfig()
-	for _, o := range opts {
-		o(&conf)
+// Open opens the world in a file such as maps/lobby.pile. If there is none, the
+// world is empty and the file is made by the first save, unless ReadOnly is
+// given: then it is an error that matches fs.ErrNotExist.
+//
+// Worlds of pile version 2, which are directories, are refused with
+// ErrOldVersion. Upgrade converts them.
+func Open(path string, opts ...Option) (*Provider, error) {
+	// The first save of another provider can make the file while this opens it.
+	for range 100 {
+		if p, err := tryOpen(path, opts); p != nil || err != nil {
+			return p, err
+		}
 	}
-	conf.registry.Finalize()
+	return nil, fmt.Errorf("pile: open %s: the file cannot be locked", path)
+}
 
-	p := &Provider{
-		conf:     conf,
-		dir:      dir,
-		settings: defaultSettings(),
-		dims:     make(map[int]*dimState),
+// tryOpen opens a world. It returns nil and no error if it has to be tried again.
+func tryOpen(path string, opts []Option) (*Provider, error) {
+	p := newProvider(opts)
+	// The program may change its working directory while the world is open.
+	full, err := filepath.Abs(followLink(path))
+	if err != nil {
+		return nil, fmt.Errorf("pile: open %s: %w", path, err)
 	}
-	if err := checkInterruptedRollback(dir); err != nil {
+	p.path = full
+	lock, err := p.lock()
+	if err != nil {
 		return nil, err
 	}
-	if err := p.loadFromDisk(); err != nil {
-		p.closeIndexed()
+	f, err := openStore(p.path, store.World, p.conf.limits)
+	if errors.Is(err, fs.ErrNotExist) && !p.conf.readOnly {
+		if !p.claim() {
+			return nil, fmt.Errorf("%w: %s", ErrInUse, p.path)
+		}
+		if _, err := os.Stat(p.path); err == nil {
+			p.unclaim() // somebody made it in the meantime
+			return nil, nil
+		}
+		return p, nil
+	}
+	if err != nil {
+		lock.Unlock()
 		return nil, err
+	}
+	if lock == nil && !p.conf.readOnly {
+		_ = f.Close() // there was no file yet that could be locked
+		return nil, nil
+	}
+	f.SetLock(lock)
+	if err := p.load(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, ErrCorrupt) {
+			return nil, damagedError(path, fmt.Errorf("%w: %w", ErrDamaged, err))
+		}
+		return nil, fmt.Errorf("pile: open %s: %w", path, err)
 	}
 	return p, nil
 }
 
-// closeIndexed closes every open indexed file and returns the first error.
-func (p *Provider) closeIndexed() error {
-	var firstErr error
-	for _, ds := range p.dims {
-		if ds.iw == nil {
-			continue
-		}
-		if err := ds.iw.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		ds.iw = nil
-	}
-	return firstErr
-}
+// newWorlds holds the paths of open worlds that had no file when they were opened,
+// so that there was nothing to lock.
+var (
+	newWorldsMu sync.Mutex
+	newWorlds   = map[string]bool{}
+)
 
-// checkDamage refuses a dimension file opened by falling back past a damaged
-// checkpoint, unless RecoverDamaged was given. A writable provider first keeps a
-// copy: the lost columns are still in the file until the next compaction.
-func (c config) checkDamage(iw *format.IndexedWorld, path string) error {
-	damage := iw.Damage()
-	if damage == nil {
-		return nil
-	}
-	if !c.recoverDamaged {
-		return fmt.Errorf("%w: %s: the newest checkpoint cannot be used and an older one holds %d columns; "+
-			"restore a backup, or accept the older state with RecoverDamaged: %w", ErrDamaged, path, iw.ChunkCount(), damage)
-	}
-	if c.readOnly {
-		return nil
-	}
-	if _, err := staging.KeepDamaged(path); err != nil {
-		return fmt.Errorf("pile: keep a copy of damaged %s: %w", path, err)
-	}
-	return nil
-}
-
-// loadFromDisk (re)initialises the provider's state from its directory.
-func (p *Provider) loadFromDisk() error {
-	p.dims = make(map[int]*dimState)
-	p.settings = defaultSettings()
-	p.settingsExtra = nil
-	p.userData = nil
-
-	dims, err := worldDimensions(p.dir)
+// isNewWorld reports whether a world is open that is to be saved at a path where there
+// was nothing.
+func isNewWorld(path string) bool {
+	full, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return false
 	}
-	var meta *format.Meta
-	for _, dim := range dims {
-		id, _ := world.DimensionID(dim)
-		ds := &dimState{dim: dim, cols: make(map[[2]int32]format.Column), meta: newMetaCache(p.conf.cacheColumns), cache: newColumnCache(p.conf.cacheColumns)}
-		p.dims[id] = ds
-
-		path := p.dimPath(dim)
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-
-		if p.conf.appendMode {
-			iw, err := format.OpenIndexed(path, p.conf.registry, p.conf.readOnly, p.conf.readOpts()...)
-			if errors.Is(err, format.ErrUnsupportedMode) {
-				return fmt.Errorf("pile: %s is a solid file; convert it with `pile mode %s indexed` before using AppendMode", path, p.dir)
-			} else if err != nil {
-				return fmt.Errorf("pile: open %s: %w", path, err)
-			}
-			ds.iw = iw
-			ds.onDisk = true
-			if err := p.conf.checkDamage(iw, path); err != nil {
-				return err
-			}
-			if id == 0 || meta == nil {
-				s, u := iw.Meta()
-				meta = &format.Meta{Settings: s, UserData: u}
-			}
-			continue
-		}
-
-		file, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("pile: open %s: %w", path, err)
-		}
-		d, err := format.ReadWorld(file, p.conf.registry, p.conf.readOpts()...)
-		if errors.Is(err, format.ErrUnsupportedMode) {
-			return fmt.Errorf("pile: %s is an indexed file; open the world with pile.AppendMode()", path)
-		} else if err != nil {
-			return fmt.Errorf("pile: read %s: %w", path, err)
-		}
-		ds.onDisk = true
-		for _, c := range d.Columns {
-			ds.cols[[2]int32{c.X, c.Z}] = c
-		}
-		// World metadata is duplicated in every dimension file; the overworld
-		// wins, otherwise the first file found.
-		if id == 0 || meta == nil {
-			meta = &format.Meta{Settings: d.Settings, UserData: d.UserData}
-		}
-	}
-	if meta != nil {
-		s, extra, err := settingsFromNBT(meta.Settings)
-		if err != nil {
-			return fmt.Errorf("pile: decode settings: %w", err)
-		}
-		p.settingsExtra = extra
-		p.settings, p.userData = s, meta.UserData
-	}
-	return nil
+	newWorldsMu.Lock()
+	defer newWorldsMu.Unlock()
+	return newWorlds[full]
 }
 
-// dimPath returns the file path for a dimension.
-func (p *Provider) dimPath(dim world.Dimension) string {
-	return DimPath(p.dir, dim)
+func (p *Provider) claim() bool {
+	newWorldsMu.Lock()
+	defer newWorldsMu.Unlock()
+	if newWorlds[p.path] {
+		return false
+	}
+	newWorlds[p.path] = true
+	// Like the lock of a file, it does not outlive a provider that nobody has.
+	c := runtime.AddCleanup(p, func(path string) {
+		newWorldsMu.Lock()
+		defer newWorldsMu.Unlock()
+		delete(newWorlds, path)
+	}, p.path)
+	p.claimed = &c
+	return true
 }
 
-// Dir returns the world directory.
-func (p *Provider) Dir() string { return p.dir }
-
-// IsReadOnly reports whether the provider was opened read-only.
-func (p *Provider) IsReadOnly() bool { return p.conf.readOnly }
-
-// Settings returns the world settings. The pointer is the provider's own, not a
-// copy: dragonfly mutates it as the world runs and passes it back to
-// SaveSettings. Any other caller that changes it must also call SaveSettings, or
-// the change is not marked for saving.
-func (p *Provider) Settings() *world.Settings {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.settings
-}
-
-// SaveSettings stores the world settings, persisted on the next save.
-func (p *Provider) SaveSettings(s *world.Settings) {
-	if p.conf.readOnly {
+func (p *Provider) unclaim() {
+	if p.claimed == nil {
 		return
 	}
-	p.mu.Lock()
-	p.settings = s
-	p.settingsGen++
-	p.metaDirty = true
-	p.mu.Unlock()
+	p.claimed.Stop()
+	p.claimed = nil
+	newWorldsMu.Lock()
+	defer newWorldsMu.Unlock()
+	delete(newWorlds, p.path)
 }
 
-// lockWithSettings returns the encoded world settings with p.mu held, even when
-// it fails.
-//
-// p.mu is never held while taking the settings' own mutex: dragonfly's tick
-// holds that mutex while loading a chunk, which takes p.mu, so the opposite
-// order deadlocks. The settings are encoded without p.mu, and again if they
-// were replaced meanwhile.
-func (p *Provider) lockWithSettings() ([]byte, error) {
-	p.mu.Lock()
-	for {
-		s, extra, gen := p.settings, p.settingsExtra, p.settingsGen
-		p.mu.Unlock()
-		b, err := settingsToNBT(s, extra)
-		p.mu.Lock()
-		if p.settings == s && p.settingsGen == gen {
-			return b, err
+// lock makes sure that nothing else has the world open for writing. It returns nil
+// if there is no file yet or the world is read-only.
+func (p *Provider) lock() (*staging.FileLock, error) {
+	if p.conf.readOnly {
+		return nil, nil
+	}
+	return lockWorld(p.path)
+}
+
+func lockWorld(path string) (*staging.FileLock, error) {
+	l, err := staging.Lock(path)
+	if errors.Is(err, staging.ErrLocked) {
+		return nil, fmt.Errorf("%w: %s", ErrInUse, path)
+	}
+	return l, nil // opening the file tells about all other errors
+}
+
+// OpenBytes opens a world from the content of a file. It is not saved anywhere:
+// Save does nothing, and Bytes returns the world with its changes. b must not be
+// changed afterwards.
+func OpenBytes(b []byte, opts ...Option) (*Provider, error) {
+	p := newProvider(opts)
+	f, err := store.OpenBytes(b, p.conf.limits)
+	if err == nil {
+		err = checkKind(f, store.World)
+	}
+	if errors.Is(err, store.ErrVersion2) {
+		return nil, ErrOldVersion
+	}
+	if err != nil {
+		return nil, err
+	}
+	return p, p.load(f)
+}
+
+// NewMemory returns an empty world that is only in memory. Save and Close do
+// nothing. Use SaveAs or Bytes to keep it.
+func NewMemory(opts ...Option) *Provider { return newProvider(opts) }
+
+func newProvider(opts []Option) *Provider {
+	conf := newConfig(opts)
+	return &Provider{
+		conf: conf, reg: format.SharedRegistry(conf.blocks), cache: newGroupCache(conf.memoryLimit),
+		dims: map[string]*dimension{}, settings: defaultSettings(),
+	}
+}
+
+// followLink returns the file that a symbolic link leads to. Saves often replace
+// the file, and must not replace the link instead.
+func followLink(path string) string {
+	at := path
+	for range 40 {
+		if st, err := os.Lstat(at); err != nil || st.Mode()&fs.ModeSymlink == 0 {
+			return at // the file, or where it will be
+		}
+		if to, err := filepath.EvalSymlinks(at); err == nil {
+			return to
+		}
+		to, err := os.Readlink(at)
+		if err != nil {
+			return path
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(filepath.Dir(at), to)
+		}
+		at = to
+	}
+	return path // a circle
+}
+
+// openStore opens a file of the given kind and explains what went wrong.
+func openStore(path string, kind uint8, lim format.Limits) (*store.File, error) {
+	if st, err := os.Stat(path); err == nil && st.IsDir() {
+		if isOldWorld(path) {
+			return nil, oldVersionError(path)
+		}
+		return nil, fmt.Errorf("pile: %s is a directory, but a world is one file", path)
+	} else if errors.Is(err, fs.ErrNotExist) {
+		if dir := strings.TrimSuffix(path, fileExt); dir != path && isOldWorld(dir) {
+			return nil, oldVersionError(dir)
 		}
 	}
-}
-
-// storable reports whether a change can still reach the disk. An in-memory
-// provider writes nothing, so closing it does not matter. Callers hold p.mu.
-func (p *Provider) storable() error {
-	if (p.closed || p.refusing) && p.dir != "" {
-		return ErrClosed
+	f, err := store.Open(path, lim)
+	switch {
+	case errors.Is(err, store.ErrVersion2):
+		if old := filepath.Dir(path); isOldDimension(filepath.Base(path)) {
+			return nil, oldVersionError(old)
+		}
+		return nil, oldVersionError(path)
+	case errors.Is(err, ErrDamaged):
+		return nil, damagedError(path, err)
+	case errors.As(err, new(*fs.PathError)):
+		return nil, fmt.Errorf("pile: %w", err) // it names the path itself
+	case err != nil:
+		return nil, fmt.Errorf("pile: open %s: %w", path, err)
 	}
-	return nil
-}
-
-// readable reports whether columns can still be read. Solid columns stay in
-// memory after Close; the append-mode file is closed. Callers hold p.mu.
-func (p *Provider) readable() error {
-	if p.closed && p.conf.appendMode {
-		return ErrClosed
+	if err := checkKind(f, kind); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("pile: open %s: %w", path, err)
 	}
-	return nil
+	return f, nil
 }
 
-// pending reports whether anything is waiting to be saved. Callers hold p.mu.
-func (p *Provider) pending() bool {
-	if p.metaDirty {
+func damagedError(path string, err error) error {
+	return fmt.Errorf("pile: open %s: %w; go back to a snapshot with `pile rollback %s <name>`, or save what is left with `pile repair`", path, err, path)
+}
+
+const fileExt = ".pile"
+
+func checkKind(f *store.File, kind uint8) error {
+	switch {
+	case f.Kind == kind:
+		return nil
+	case kind == store.World:
+		return fmt.Errorf("%w: it is a structure, not a world", ErrWrongKind)
+	}
+	return fmt.Errorf("%w: it is a world, not a structure", ErrWrongKind)
+}
+
+func oldVersionError(path string) error {
+	return fmt.Errorf("%w: %s; run `pile upgrade %s`", ErrOldVersion, path, path)
+}
+
+// isOldDimension reports whether name is that of a file in a version 2 world.
+func isOldDimension(name string) bool {
+	switch name {
+	case "overworld.pile", "nether.pile", "end.pile":
 		return true
 	}
-	for _, ds := range p.dims {
-		if ds.dirty {
+	var id int
+	_, err := fmt.Sscanf(name, "dim%d.pile", &id)
+	return err == nil && id > 2 && name == fmt.Sprintf("dim%d.pile", id)
+}
+
+// isOldWorld reports whether dir is a world of pile version 2.
+func isOldWorld(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if isOldDimension(e.Name()) {
 			return true
 		}
 	}
 	return false
 }
 
-// LoadColumn returns a copy of the stored column at pos, falling back to the
-// template for instances. If there is none, the error matches ErrNotFound. A
-// closed append-mode provider returns ErrClosed.
-func (p *Provider) LoadColumn(pos world.ChunkPos, dim world.Dimension) (*chunk.Column, error) {
-	if err := checkDim(dim); err != nil {
-		return nil, err
-	}
-	var col *chunk.Column
-	if p.conf.appendMode {
-		key := [2]int32{pos[0], pos[1]}
-		p.mu.Lock()
-		if err := p.readable(); err != nil {
-			p.mu.Unlock()
-			return nil, err
-		}
-		ds := p.dim(dim)
-		iw := ds.iw
-		if e, ok := ds.cache.Get(key); ok {
-			ds.meta.Put(key, chunkMeta{ud: e.ud, side: e.side})
-			cloned := cloneColumn(e.col)
-			p.mu.Unlock()
-			col = cloned
-		} else {
-			p.mu.Unlock()
-			if iw == nil {
-				return nil, leveldb.ErrNotFound
-			}
-			// Capture the record's identity before decoding, so a StoreColumn
-			// that lands meanwhile is not undone by caching this stale result.
-			id, _ := iw.RecordID(pos[0], pos[1])
-			fc, err := iw.Column(pos[0], pos[1])
-			if errors.Is(err, format.ErrNoColumn) {
-				return nil, leveldb.ErrNotFound
-			} else if err != nil {
-				return nil, err
-			}
-			side := sidecarOf(fc)
-			p.mu.Lock()
-			now, still := iw.RecordID(pos[0], pos[1])
-			fresh := still && now == id
-			if fresh {
-				ds.meta.Put(key, chunkMeta{ud: fc.UserData, side: side})
-			}
-			if ds.cache != nil {
-				if fresh {
-					// The cache owns fc.Col; hand the caller a copy.
-					ds.cache.Put(key, cacheEntry{col: fc.Col, ud: fc.UserData, side: side})
-				}
-				col = cloneColumn(fc.Col)
-			} else {
-				col = fc.Col
-			}
-			p.mu.Unlock()
-			if ds.cache != nil && fresh {
-				p.readahead(dim, pos)
-			}
-		}
-	} else {
-		p.mu.Lock()
-		ds := p.dim(dim)
-		c, ok := ds.cols[[2]int32{pos[0], pos[1]}]
-		if ok {
-			// Clone under the lock: a concurrent store can replace the column.
-			col = cloneColumn(c.Col)
-		}
-		p.mu.Unlock()
-		switch {
-		case ok:
-		case p.base != nil:
-			bc, err := p.base.LoadColumn(pos, dim)
-			if err != nil {
-				return nil, err
-			}
-			col = bc
-		default:
-			return nil, leveldb.ErrNotFound
-		}
-	}
-	if p.conf.loadSkip&SkipEntities != 0 {
-		col.Entities = nil
-	}
-	if p.conf.loadSkip&SkipBlockEntities != 0 {
-		col.BlockEntities = nil
-	}
-	if p.conf.loadSkip&SkipScheduledTicks != 0 {
-		col.ScheduledBlocks = nil
-	}
-	adaptColumnRange(col, p.conf.registry, dim.Range())
-	return col, nil
+// opened is what is decoded of a file when it is opened.
+type opened struct {
+	world *format.World
+	hash  uint64
+	// single is the content of the only group, if there is no chunk list.
+	single *format.Group
 }
 
-// adaptColumnRange re-bases a column onto the dimension's vertical range when
-// the stored range differs, clipping content outside it. Dragonfly's sub chunk
-// indexing trusts the dimension range and panics otherwise.
-func adaptColumnRange(col *chunk.Column, reg world.BlockRegistry, rng cube.Range) {
-	if col.Chunk.Range() == rng {
-		return
+func (p *Provider) decode(f *store.File) (o opened, err error) {
+	if o.world, err = format.DecodeWorld(f.WorldData, f.Compressed, false, p.conf.limits); err != nil {
+		return o, err
 	}
-	col.Chunk = format.AdaptRange(col.Chunk, reg, rng)
-	keepBE := col.BlockEntities[:0]
-	for _, be := range col.BlockEntities {
-		if be.Pos.Y() >= rng[0] && be.Pos.Y() <= rng[1] {
-			keepBE = append(keepBE, be)
+	if f.Single {
+		// Only the group itself knows which chunks it holds.
+		if o.single, err = decodeGroup(&f.Groups[0], false, p.reg, p.conf.limits); err != nil {
+			return o, err
 		}
 	}
-	col.BlockEntities = keepBE
-	keepST := col.ScheduledBlocks[:0]
-	for _, st := range col.ScheduledBlocks {
-		if st.Pos.Y() >= rng[0] && st.Pos.Y() <= rng[1] {
-			keepST = append(keepST, st)
-		}
-	}
-	col.ScheduledBlocks = keepST
+	o.hash, err = o.world.Hash()
+	return o, err
 }
 
-// StoreColumn stores a copy of col at pos, applying the configured skip mask
-// and filters. Read-only providers ignore the call. After Close it returns
-// ErrClosed, except on an in-memory provider.
-func (p *Provider) StoreColumn(pos world.ChunkPos, dim world.Dimension, col *chunk.Column) error {
-	return p.storeColumn(pos, dim, col, nil)
-}
-
-// storeColumn is StoreColumn with an optional explicit sidecar, for callers that
-// bring their own preserved states. A nil sidecar inherits the previous column's.
-func (p *Provider) storeColumn(pos world.ChunkPos, dim world.Dimension, col *chunk.Column, side *sidecar) error {
-	if err := checkDim(dim); err != nil {
+// load takes over the state of a file.
+func (p *Provider) load(f *store.File) error {
+	o, err := p.decode(f)
+	if err != nil {
 		return err
-	}
-	if p.conf.readOnly {
-		return nil
-	}
-	if p.conf.filterCol != nil && !p.conf.filterCol(pos, dim) {
-		return nil
-	}
-	c := cloneColumn(col)
-	safeCompact(c.Chunk, p.conf.registry.AirRuntimeID())
-	if p.conf.skip&SkipEntities != 0 {
-		c.Entities = nil
-	} else if p.conf.filterEnt != nil {
-		c.Entities = filterSlice(c.Entities, p.conf.filterEnt)
-	}
-	if p.conf.skip&SkipBlockEntities != 0 {
-		c.BlockEntities = nil
-	} else if p.conf.filterBE != nil {
-		c.BlockEntities = filterSlice(c.BlockEntities, p.conf.filterBE)
-	}
-	if p.conf.skip&SkipScheduledTicks != 0 {
-		c.ScheduledBlocks = nil
-	}
-
-	if p.conf.appendMode {
-		return p.storeAppend(pos, dim, c, side)
-	}
-	p.mu.Lock()
-	ds := p.dim(dim)
-	key := [2]int32{pos[0], pos[1]}
-	prev, had := ds.cols[key]
-	userData := prev.UserData
-	unknown, unkTicks, unkStates := prev.Unknown, prev.UnknownTicks, prev.UnknownStates
-	bioUnknown, bioNames := prev.UnknownBiomes, prev.UnknownBiomeNames
-	p.mu.Unlock()
-	if side != nil {
-		unknown, unkTicks, unkStates = side.unknown, side.ticks, side.states
-		bioUnknown, bioNames = side.bioUnknown, side.bioNames
-	} else if !had && p.base != nil {
-		// First store over a template chunk: inherit its metadata and preserved
-		// states.
-		userData = p.base.ChunkUserData(pos, dim)
-		bs := p.base.columnSidecar(pos, dim)
-		unknown, unkTicks, unkStates = bs.unknown, bs.ticks, bs.states
-		bioUnknown, bioNames = bs.bioUnknown, bs.bioNames
-		// Checked after reading: a closed template answers with nothing, and
-		// storing that would drop what the chunk really carries.
-		p.base.mu.Lock()
-		err := p.base.readable()
-		p.base.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	if p.conf.skip&SkipChunkUserData != 0 {
-		userData = nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.storable(); err != nil {
-		return err
-	}
-	// The sidecar is carried as-is: encoding checks every entry against the
-	// placeholder block, so positions the server overwrote drop out.
-	ds.cols[key] = format.Column{
-		X: pos[0], Z: pos[1], Col: c, UserData: userData,
-		Unknown: unknown, UnknownTicks: unkTicks, UnknownStates: unkStates,
-		UnknownBiomes: bioUnknown, UnknownBiomeNames: bioNames,
-	}
-	ds.dirty = true
+	p.take(f, o)
 	return nil
 }
 
-// columnSidecar returns a stored column's preserved unknown-state data.
-func (p *Provider) columnSidecar(pos world.ChunkPos, dim world.Dimension) sidecar {
-	key := [2]int32{pos[0], pos[1]}
-	if p.conf.appendMode {
-		p.mu.Lock()
-		ds := p.dim(dim)
-		if m, ok := ds.meta.Get(key); ok {
-			p.mu.Unlock()
-			return m.side
-		}
-		iw := ds.iw
-		p.mu.Unlock()
-		if iw == nil {
-			return sidecar{}
-		}
-		id, ok := iw.RecordID(pos[0], pos[1])
-		if !ok {
-			return sidecar{}
-		}
-		fc, err := iw.Column(pos[0], pos[1])
-		if err != nil {
-			return sidecar{}
-		}
-		side := sidecarOf(fc)
-		p.publishMeta(ds, iw, key, id, chunkMeta{ud: fc.UserData, side: side})
-		return side
+// take makes the decoded file f the state of the provider. Callers hold p.mu.
+func (p *Provider) take(f *store.File, o opened) {
+	var contents []*decoded
+	if f.Single {
+		describe(&f.Groups[0], o.single)
+		contents = []*decoded{{}}
+		p.cache.put(contents[0], o.single)
 	}
-	p.mu.Lock()
-	c, ok := p.dim(dim).cols[key]
-	p.mu.Unlock()
-	if ok {
-		return sidecarOf(c)
+	groups, indexes := newIndexes(f, contents)
+	w := o.world
+	p.file, p.groups = f, groups
+	p.dims = make(map[string]*dimension, len(indexes))
+	for name, x := range indexes {
+		p.dims[name] = &dimension{saved: x}
 	}
-	if p.base != nil {
-		return p.base.columnSidecar(pos, dim)
-	}
-	return sidecar{}
+	p.changedBytes = 0
+	p.settings, p.userData, p.markers, p.extra = loadSettings(w), w.UserData, w.Markers, w.Extra
+	p.loaded = w.Settings
+	p.metaGen++
+	p.savedGen, p.savedHash, p.savedClock = p.metaGen, o.hash, w.Clock
 }
 
-// publishMeta records a decoded record's per-chunk metadata, unless a store
-// replaced the record while it was decoded outside p.mu. The next store without
-// an explicit sidecar would otherwise inherit the stale one.
-func (p *Provider) publishMeta(ds *dimState, iw *format.IndexedWorld, key [2]int32, id uint64, m chunkMeta) {
+// SetBlockRegistry changes the block registry. Dragonfly calls it with that of
+// the world when the world starts. Do not call it while a world uses the
+// provider.
+func (p *Provider) SetBlockRegistry(blocks world.BlockRegistry) {
+	// A new world uses the provider, so AutoSave must not close it any more.
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if now, still := iw.RecordID(key[0], key[1]); !still || now != id {
+	p.closeFailed = false
+	p.mu.Unlock()
+	if blocks == nil || blocks == p.reg.Blocks() {
 		return
 	}
-	ds.meta.Put(key, m)
+	reg := format.SharedRegistry(blocks)
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reg, p.conf.blocks = reg, blocks
+	for _, d := range p.dims {
+		for pos, c := range d.changed {
+			if c != nil {
+				d.changed[pos] = c.With(reg)
+			}
+		}
+	}
+	p.cache.clear()
 }
 
-// sidecarOf collects a column's preserved-state fields.
-func sidecarOf(c format.Column) sidecar {
-	return sidecar{
-		unknown: c.Unknown, ticks: c.UnknownTicks, states: c.UnknownStates,
-		bioUnknown: c.UnknownBiomes, bioNames: c.UnknownBiomeNames,
+// Path returns the path of the world's file. It is empty for a world in memory.
+func (p *Provider) Path() string { return p.path }
+
+// IsReadOnly reports whether the world was opened with ReadOnly.
+func (p *Provider) IsReadOnly() bool { return p.conf.readOnly }
+
+// Settings returns the world's settings. It is not a copy: dragonfly changes
+// them as the world runs. A save writes them as they are at that moment.
+func (p *Provider) Settings() *world.Settings {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.settings
+}
+
+// SaveSettings replaces the settings of the world. They are written by the next
+// save.
+func (p *Provider) SaveSettings(s *world.Settings) {
+	if p.conf.readOnly || s == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.settings = s
+	p.metaGen++
+}
+
+// UserData returns a copy of the data your program stored with the world.
+func (p *Provider) UserData() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return cloneBytes(p.userData)
+}
+
+// SetUserData stores data of your program with the world. Pile does not look
+// into it: positions in it do not move along with the world. Use markers for
+// those.
+func (p *Provider) SetUserData(b []byte) {
+	if p.conf.readOnly {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.userData = cloneBytes(b)
+	p.metaGen++
+}
+
+// ref identifies the content that was found at a position.
+type ref struct {
+	chunk *format.Chunk
+	saved *decoded
+	gone  bool
+}
+
+// find looks a position up without reading the file. Callers hold p.mu.
+func (p *Provider) find(name string, pos chunkPos) (ref, *group) {
+	d := p.dims[name]
+	if d == nil {
+		return ref{}, nil
+	}
+	if c, ok := d.changed[pos]; ok {
+		return ref{chunk: c, gone: c == nil}, nil
+	}
+	if g := d.saved.find(pos); g != nil {
+		return ref{saved: g.dec}, g
+	}
+	return ref{}, nil
+}
+
+// chunkAt returns the chunk at a position. Its error matches ErrNotFound if
+// there is none.
+func (p *Provider) chunkAt(name string, pos chunkPos) (*format.Chunk, ref, error) {
+	var last *group
+	for {
+		p.mu.Lock()
+		if p.closed && p.path != "" {
+			p.mu.Unlock()
+			return nil, ref{}, ErrClosed
+		}
+		r, g := p.find(name, pos)
+		p.mu.Unlock()
+		switch {
+		case r.chunk != nil:
+			return r.chunk, r, nil
+		case g == nil && p.base != nil && !r.gone:
+			c, _, err := p.base.chunkAt(name, pos)
+			if err == nil && p.reg != p.base.reg {
+				c = c.With(p.reg)
+			}
+			return c, r, err
+		case g == nil:
+			return nil, r, ErrNotFound
+		}
+		d, err := p.read(g)
+		if errors.Is(err, store.ErrStale) && g != last {
+			last = g // a save replaced the file in the meantime
+			continue
+		}
+		var c *format.Chunk
+		if err == nil {
+			c, err = chunkIn(d, pos)
+		}
+		if err != nil {
+			return nil, r, fmt.Errorf("pile: read chunk (%d,%d) of %s: %w", pos[0], pos[1], name, err)
+		}
+		return c, r, nil
 	}
 }
 
-// filterSlice keeps elements for which keep returns true.
+// changeable reports whether a change can still be saved. Callers hold p.mu.
+func (p *Provider) changeable() error {
+	if (p.closed || p.refusing) && p.path != "" {
+		return ErrClosed
+	}
+	return nil
+}
+
+// change replaces the chunk at a position with what f makes of it. f gets nil if
+// there is no chunk, and returns nil to have none. It may be called again if the
+// chunk changed in the meantime.
+func (p *Provider) change(name string, pos chunkPos, f func(old *format.Chunk) (*format.Chunk, error)) error {
+	for {
+		old, r, err := p.chunkAt(name, pos)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			// Also if the old chunk is damaged. It is not written over, because
+			// it may still be possible to recover it.
+			return err
+		}
+		c, err := f(old)
+		if err != nil {
+			return err
+		}
+		p.mu.Lock()
+		if err := p.changeable(); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+		if c == old || c != nil && old != nil && c.Equal(old) {
+			p.mu.Unlock()
+			return nil
+		}
+		if now, _ := p.find(name, pos); now != r {
+			p.mu.Unlock()
+			continue
+		}
+		p.put(name, pos, c)
+		p.lastStore = time.Now()
+		limit := max(p.conf.memoryLimit, minUnsaved)
+		if p.path == "" || p.saveErr != nil || p.conf.manualSave {
+			limit = math.MaxInt64 // there is nowhere to save, it does not work, or nobody asked for it
+		}
+		unsaved := int64(p.changedBytes)
+		p.mu.Unlock()
+		switch {
+		case unsaved > 2*min(limit, math.MaxInt64/2):
+			// Chunks come in faster than they are written, as when a whole world
+			// is converted. Wait, or they would fill the memory.
+			p.saveNow()
+		case unsaved > limit:
+			p.SaveAsync()
+		}
+		return nil
+	}
+}
+
+// minUnsaved is how many bytes of changed chunks are always kept without
+// starting a save.
+const minUnsaved = 16 << 20
+
+// put stores a changed chunk. Callers hold p.mu.
+func (p *Provider) put(name string, pos chunkPos, c *format.Chunk) {
+	d := p.dims[name]
+	if d == nil {
+		d = &dimension{}
+		p.dims[name] = d
+	}
+	if d.changed == nil {
+		d.changed = map[chunkPos]*format.Chunk{}
+	}
+	if old := d.changed[pos]; old != nil {
+		p.changedBytes -= old.Memory()
+	}
+	if c != nil {
+		p.changedBytes += c.Memory()
+	}
+	d.changed[pos] = c
+	if c == nil && p.base == nil && d.saved.find(pos) == nil && p.path == "" {
+		delete(d.changed, pos)
+	}
+}
+
+// LoadColumn returns a copy of a stored chunk. Its error matches ErrNotFound if
+// there is none.
+func (p *Provider) LoadColumn(pos world.ChunkPos, dim world.Dimension) (*chunk.Column, error) {
+	name, err := dimensionName(dim)
+	if err != nil {
+		return nil, err
+	}
+	at := place{name, chunkPos(pos)}
+	c, _, err := p.chunkAt(name, at.pos)
+	var col *chunk.Column
+	if err == nil {
+		col, err = p.column(c, dim)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		if p.unread == nil {
+			p.unread = map[place]error{}
+		}
+		p.unread[at] = err
+	} else if p.unread != nil {
+		delete(p.unread, at)
+	}
+	return col, err
+}
+
+// column converts a chunk for dragonfly, leaving out what LoadSkip says.
+func (p *Provider) column(c *format.Chunk, dim world.Dimension) (_ *chunk.Column, err error) {
+	defer recovered(&err)
+	if m := p.conf.loadSkip; m != 0 {
+		n := *c
+		if m&SkipEntities != 0 {
+			n.Entities = nil
+		}
+		if m&SkipBlockEntities != 0 {
+			n.BlockEntities = nil
+		}
+		if m&SkipScheduledTicks != 0 {
+			n.Updates = nil
+		}
+		if m&SkipBiomes != 0 {
+			n.Biomes = format.Biomes{}
+		}
+		c = &n
+	}
+	return c.Column(p.reg, dim.Range())
+}
+
+// StoreColumn stores a copy of a chunk. If its content is the same as before,
+// nothing is saved for it. Read-only worlds ignore the call.
+//
+// It fails if the chunk before it is damaged in the file, or if the last LoadColumn
+// for it failed: what the server has then is not what was there. DeleteChunk allows
+// a new one.
+//
+// An entity, block entity or scheduled update whose data cannot be stored is left
+// out. The rest of the chunk is stored, and the error matches ErrLeftOut.
+func (p *Provider) StoreColumn(pos world.ChunkPos, dim world.Dimension, col *chunk.Column) error {
+	name, err := dimensionName(dim)
+	if err != nil {
+		return err
+	}
+	if p.conf.readOnly || p.conf.filterCol != nil && !p.conf.filterCol(pos, dim) {
+		return nil
+	}
+	p.mu.Lock()
+	unread := p.unread[place{name, chunkPos(pos)}]
+	p.mu.Unlock()
+	if unread != nil {
+		return fmt.Errorf("pile: chunk (%d,%d) of %s is not replaced, because it could not be loaded before: %w", pos[0], pos[1], name, unread)
+	}
+	col = p.filter(col)
+	var left error
+	err = p.change(name, chunkPos(pos), func(old *format.Chunk) (*format.Chunk, error) {
+		c, err := format.NewChunk(pos[0], pos[1], col, p.reg, old)
+		if left = nil; errors.Is(err, ErrLeftOut) {
+			left, err = err, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p.conf.loadSkip != 0 && old != nil {
+			if c, err = keepSkipped(c, old, p.conf.loadSkip, p.reg); err != nil {
+				return nil, err
+			}
+		}
+		if p.conf.skip&SkipBiomes != 0 {
+			c.Biomes = format.Biomes{}
+		}
+		if p.conf.skip&SkipChunkUserData != 0 {
+			c.UserData = nil
+		}
+		return c, nil
+	})
+	if errors.Is(err, ErrClosed) {
+		p.report(fmt.Errorf("pile: chunk (%d,%d) of %s came after Close and is lost; close the world that was created first last: %w", pos[0], pos[1], name, err))
+	}
+	return errors.Join(err, left)
+}
+
+// keepSkipped returns c with what was left out of old when it was loaded, which
+// would be deleted otherwise.
+func keepSkipped(c, old *format.Chunk, m SkipMask, reg *format.Registry) (*format.Chunk, error) {
+	e, err := format.Edit(c, false, reg)
+	if err != nil {
+		return nil, err
+	}
+	n := e.Edited()
+	inside := func(y int32) bool { return e.Contains(int(y)) }
+	if m&SkipEntities != 0 {
+		// Entities whose data is broken are in c already, see format.NewChunk.
+		n.Entities = append(slices.Clone(old.Entities), slices.DeleteFunc(slices.Clone(c.Entities), func(e format.Entity) bool {
+			return slices.ContainsFunc(old.Entities, func(o format.Entity) bool { return o.ID == e.ID && bytes.Equal(o.NBT, e.NBT) })
+		})...)
+	}
+	if m&SkipBlockEntities != 0 {
+		// Not where the block changed or has new data.
+		same := func(b format.BlockEntity) bool {
+			return inside(b.Y) && c.Block(b.X, int(b.Y), b.Z, 0, reg).Same(old.Block(b.X, int(b.Y), b.Z, 0, reg)) &&
+				!slices.ContainsFunc(c.BlockEntities, func(o format.BlockEntity) bool { return o.X == b.X && o.Y == b.Y && o.Z == b.Z })
+		}
+		n.BlockEntities = slices.Clone(c.BlockEntities)
+		for _, b := range old.BlockEntities {
+			if same(b) {
+				n.BlockEntities = append(n.BlockEntities, b)
+			}
+		}
+	}
+	if m&SkipScheduledTicks != 0 {
+		n.Updates = slices.Clone(c.Updates)
+		for _, u := range old.Updates {
+			u.Tick += c.Tick - old.Tick // as many ticks from now as before
+			if inside(u.Y) && !slices.ContainsFunc(n.Updates, func(o format.Update) bool {
+				return o.X == u.X && o.Y == u.Y && o.Z == u.Z && o.Tick == u.Tick && o.State.Same(u.State)
+			}) {
+				n.Updates = append(n.Updates, u)
+			}
+		}
+	}
+	if m&SkipBiomes != 0 {
+		n.Biomes = format.Biomes{Palette: old.Biomes.Palette}
+		for s := c.MinSection; len(old.Biomes.Sections) > 0 && s < c.MinSection+c.Sections; s++ {
+			// Sections added above or below continue the nearest.
+			i := max(0, min(s-old.MinSection, old.Sections-1))
+			n.Biomes.Sections = append(n.Biomes.Sections, old.Biomes.Sections[i])
+		}
+	}
+	return e.Chunk()
+}
+
+// filter returns col without what the options leave out.
+func (p *Provider) filter(col *chunk.Column) *chunk.Column {
+	if col == nil {
+		return nil
+	}
+	out := *col
+	if p.conf.skip&SkipEntities != 0 {
+		out.Entities = nil
+	} else if p.conf.filterEnt != nil {
+		out.Entities = filterSlice(col.Entities, p.conf.filterEnt)
+	}
+	if p.conf.skip&SkipBlockEntities != 0 {
+		out.BlockEntities = nil
+	} else if p.conf.filterBE != nil {
+		out.BlockEntities = filterSlice(col.BlockEntities, p.conf.filterBE)
+	}
+	if p.conf.skip&SkipScheduledTicks != 0 {
+		out.ScheduledBlocks = nil
+	}
+	return &out
+}
+
 func filterSlice[T any](in []T, keep func(T) bool) []T {
-	out := in[:0]
+	var out []T
 	for _, e := range in {
 		if keep(e) {
 			out = append(out, e)
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
 }
 
-// checkDim rejects dimensions pile cannot store. An unregistered one has no ID
-// of its own and would alias the overworld, silently merging worlds.
-func checkDim(dim world.Dimension) error {
-	if _, ok := world.DimensionID(dim); !ok {
-		return fmt.Errorf("pile: dimension %v is not registered", dim)
+func cloneBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
 	}
-	// Records store a section index and count, so an unaligned range cannot be
-	// reproduced exactly.
-	if r := dim.Range(); !format.AlignedRange(r) {
-		return fmt.Errorf("pile: dimension %v has vertical range %v; pile requires 16-block aligned ranges", dim, r)
-	}
-	return nil
+	return append([]byte(nil), b...)
 }
 
-// insertColumn stores a column without cloning it, taking ownership.
-func (p *Provider) insertColumn(dim world.Dimension, c format.Column) {
-	p.mu.Lock()
-	ds := p.dim(dim)
-	ds.cols[[2]int32{c.X, c.Z}] = c
-	ds.dirty = true
-	p.mu.Unlock()
-}
-
-// dim returns the state for a dimension, creating it for custom dimensions.
-func (p *Provider) dim(dim world.Dimension) *dimState {
-	id, _ := world.DimensionID(dim)
-	ds, ok := p.dims[id]
-	if !ok {
-		ds = &dimState{dim: dim, cols: make(map[[2]int32]format.Column), meta: newMetaCache(p.conf.cacheColumns), cache: newColumnCache(p.conf.cacheColumns)}
-		p.dims[id] = ds
+// ChunkUserData returns a copy of the data your program stored with a chunk, or
+// nil if there is none.
+func (p *Provider) ChunkUserData(pos world.ChunkPos, dim world.Dimension) []byte {
+	c, err := p.In(dim).Chunk(pos[0], pos[1])
+	if err != nil {
+		return nil
 	}
-	return ds
+	return cloneBytes(c.UserData)
 }
 
-// LoadPlayerSpawnPosition delegates to the configured SpawnStore; without
-// one, no spawn exists. Pile files never contain player data.
+// SetChunkUserData stores data of your program with a chunk. It does nothing if
+// the chunk is not stored.
+func (p *Provider) SetChunkUserData(pos world.ChunkPos, dim world.Dimension, b []byte) error {
+	name, err := dimensionName(dim)
+	if err != nil {
+		return err
+	}
+	if p.conf.readOnly {
+		return ErrReadOnly
+	}
+	b = cloneBytes(b)
+	return p.change(name, chunkPos(pos), func(old *format.Chunk) (*format.Chunk, error) {
+		if old == nil {
+			return nil, nil
+		}
+		c := *old
+		c.UserData = b
+		return &c, c.Check(false)
+	})
+}
+
+// LoadPlayerSpawnPosition asks the SpawnStore. Without one, no player has a
+// spawn position of their own.
 func (p *Provider) LoadPlayerSpawnPosition(id uuid.UUID) (cube.Pos, bool, error) {
-	if p.conf.spawns != nil {
-		return p.conf.spawns.LoadPlayerSpawn(id)
+	if p.conf.spawns == nil {
+		return cube.Pos{}, false, nil
 	}
-	return cube.Pos{}, false, nil
+	return p.conf.spawns.LoadPlayerSpawn(id)
 }
 
-// SavePlayerSpawnPosition delegates to the configured SpawnStore, if any.
+// SavePlayerSpawnPosition tells the SpawnStore, if there is one.
 func (p *Provider) SavePlayerSpawnPosition(id uuid.UUID, pos cube.Pos) error {
 	if p.conf.spawns == nil || p.conf.readOnly {
 		return nil
 	}
 	return p.conf.spawns.SavePlayerSpawn(id, pos)
-}
-
-// ChunkCount returns the number of stored columns in a dimension, including
-// base-provider columns not shadowed locally.
-func (p *Provider) ChunkCount(dim world.Dimension) int {
-	p.mu.Lock()
-	if p.conf.appendMode {
-		iw := p.dim(dim).iw
-		p.mu.Unlock()
-		if iw == nil {
-			return 0
-		}
-		return iw.ChunkCount()
-	}
-	own := len(p.dim(dim).cols)
-	p.mu.Unlock()
-	if p.base == nil {
-		return own
-	}
-	p.mu.Lock()
-	keys := make(map[[2]int32]struct{}, own)
-	for k := range p.dim(dim).cols {
-		keys[k] = struct{}{}
-	}
-	p.mu.Unlock()
-	for _, k := range p.base.dimKeys(dim) {
-		keys[k] = struct{}{}
-	}
-	return len(keys)
-}
-
-// dimKeys returns the column keys of a dimension.
-func (p *Provider) dimKeys(dim world.Dimension) [][2]int32 {
-	p.mu.Lock()
-	ds := p.dim(dim)
-	if p.conf.appendMode {
-		iw := ds.iw
-		p.mu.Unlock()
-		if iw == nil {
-			return nil
-		}
-		return iw.Positions()
-	}
-	defer p.mu.Unlock()
-	keys := make([][2]int32, 0, len(ds.cols))
-	for k := range ds.cols {
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-// Columns iterates over copies of all stored columns of a dimension,
-// including base-provider columns not shadowed locally.
-//
-// The set of positions is fixed when iteration starts, so storing at a new
-// position meanwhile is safe and not observed. Columns are produced one at a
-// time, so one overwritten during the iteration may be yielded with its new
-// content. Check IterError afterwards: an iteration that hits an error ends
-// early.
-func (p *Provider) Columns(dim world.Dimension) iter.Seq2[world.ChunkPos, *chunk.Column] {
-	return func(yield func(world.ChunkPos, *chunk.Column) bool) {
-		if p.conf.appendMode {
-			p.columnsAppend(dim, yield)
-			return
-		}
-		p.mu.Lock()
-		ds := p.dim(dim)
-		own := make(map[[2]int32]struct{}, len(ds.cols))
-		keys := make([][2]int32, 0, len(ds.cols))
-		for k := range ds.cols {
-			own[k] = struct{}{}
-			keys = append(keys, k)
-		}
-		p.mu.Unlock()
-		for _, k := range keys {
-			// Clone one at a time, so the whole dimension is never copied at once.
-			p.mu.Lock()
-			c, ok := ds.cols[k]
-			var col *chunk.Column
-			if ok {
-				col = cloneColumn(c.Col)
-			}
-			p.mu.Unlock()
-			if !ok {
-				continue
-			}
-			if !yield(world.ChunkPos{k[0], k[1]}, col) {
-				return
-			}
-		}
-		if p.base == nil {
-			return
-		}
-		p.base.Columns(dim)(func(pos world.ChunkPos, col *chunk.Column) bool {
-			if _, shadowed := own[[2]int32{pos[0], pos[1]}]; shadowed {
-				return true
-			}
-			return yield(pos, col)
-		})
-		p.noteIterErr(p.base.IterError())
-	}
-}
-
-// columnsAppend yields an append-mode dimension's columns, decoding one record
-// per step so the whole dimension is never held at once.
-func (p *Provider) columnsAppend(dim world.Dimension, yield func(world.ChunkPos, *chunk.Column) bool) {
-	p.mu.Lock()
-	iw, err := p.dim(dim).iw, p.readable()
-	p.mu.Unlock()
-	if err != nil {
-		p.noteIterErr(err)
-		return
-	}
-	if iw == nil {
-		return
-	}
-	for _, k := range iw.Positions() {
-		c, err := iw.Column(k[0], k[1])
-		if errors.Is(err, format.ErrNoColumn) {
-			// Removed since the key list was taken; not data loss.
-			continue
-		} else if err != nil {
-			// Skipping an unreadable record would silently lose data.
-			p.noteIterErr(fmt.Errorf("pile: read column (%d,%d): %w", k[0], k[1], err))
-			return
-		}
-		if !yield(world.ChunkPos{c.X, c.Z}, c.Col) {
-			return
-		}
-	}
-}
-
-// noteIterErr records the first error an iteration hit, for IterError.
-func (p *Provider) noteIterErr(err error) {
-	if err == nil {
-		return
-	}
-	p.mu.Lock()
-	if p.iterErr == nil {
-		p.iterErr = err
-	}
-	p.mu.Unlock()
-}
-
-// IterError returns and clears the first error a Columns iteration hit. Any
-// caller for which a short iteration means data loss (conversion, export,
-// backup) must check it after iterating.
-func (p *Provider) IterError() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	err := p.iterErr
-	p.iterErr = nil
-	return err
-}
-
-// snapshotDim returns deep copies of all columns of a dimension, merged with
-// the base provider (local columns win).
-func (p *Provider) snapshotDim(dim world.Dimension) ([]format.Column, error) {
-	if p.conf.appendMode {
-		p.mu.Lock()
-		iw, err := p.dim(dim).iw, p.readable()
-		p.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		if iw == nil {
-			return nil, nil
-		}
-		var out []format.Column
-		for _, k := range iw.Positions() {
-			c, err := iw.Column(k[0], k[1])
-			if err != nil {
-				// Skipping an unreadable record would silently lose data.
-				return nil, fmt.Errorf("pile: read column (%d,%d): %w", k[0], k[1], err)
-			}
-			out = append(out, c)
-		}
-		return out, nil
-	}
-	p.mu.Lock()
-	own := make(map[[2]int32]struct{}, len(p.dim(dim).cols))
-	snapshot := make([]format.Column, 0, len(p.dim(dim).cols))
-	for k, c := range p.dim(dim).cols {
-		own[k] = struct{}{}
-		snapshot = append(snapshot, format.Column{
-			X: c.X, Z: c.Z, Col: cloneColumn(c.Col), UserData: cloneBytes(c.UserData),
-			Unknown: c.Unknown, UnknownTicks: c.UnknownTicks, UnknownStates: c.UnknownStates,
-			UnknownBiomes: c.UnknownBiomes, UnknownBiomeNames: c.UnknownBiomeNames,
-		})
-	}
-	p.mu.Unlock()
-	if p.base != nil {
-		baseCols, err := p.base.snapshotDim(dim)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range baseCols {
-			if _, shadowed := own[[2]int32{c.X, c.Z}]; !shadowed {
-				snapshot = append(snapshot, c)
-			}
-		}
-	}
-	return snapshot, nil
-}
-
-// cloneBytes copies b, returning nil for empty input.
-func cloneBytes(b []byte) []byte {
-	if len(b) == 0 {
-		return nil
-	}
-	out := make([]byte, len(b))
-	copy(out, b)
-	return out
 }

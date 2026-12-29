@@ -1,15 +1,13 @@
 package main
 
 import (
-	"bytes"
+	"cmp"
 	"errors"
-	"flag"
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
+	"runtime/debug"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/df-mc/dragonfly/server/world"
@@ -17,291 +15,334 @@ import (
 	"github.com/oriumgames/pile/format"
 )
 
-// pileFiles resolves an argument to a list of pile files: either the file
-// itself or all *.pile files of a directory.
-func pileFiles(path string) ([]string, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !st.IsDir() {
-		return []string{path}, nil
-	}
-	matches, err := filepath.Glob(filepath.Join(path, "*.pile"))
-	if err != nil || len(matches) == 0 {
-		return nil, fmt.Errorf("no .pile files in %s", path)
-	}
-	sort.Strings(matches)
-	return matches, nil
-}
-
-func cmdInspect(args []string) error {
-	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
+func cmdInspect(c *call) error {
+	if err := c.parse(1, 1); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile inspect [--max-decoded n] <file.pile>")
-	}
-	files, err := pileFiles(fs.Arg(0))
+	p, s, err := c.readAny(c.path[0])
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		mode, err := pile.FileMode(f)
-		if err != nil {
-			return err
+	st, err := os.Stat(c.path[0])
+	if err != nil {
+		return err
+	}
+	line := func(name, f string, args ...any) { printf("%-12s %s\n", name, fmt.Sprintf(f, args...)) }
+	var markers []pile.Marker
+	var user int
+	if s != nil {
+		d, o := s.Dimensions(), s.Origin()
+		line("kind", "structure")
+		line("size", "%d bytes", st.Size())
+		line("blocks", "%d x %d x %d", d[0], d[1], d[2])
+		line("origin", "%d,%d,%d", o[0], o[1], o[2])
+		markers, user = s.AllMarkers(), len(s.UserData())
+	} else {
+		defer p.Close()
+		line("kind", "world")
+		line("size", "%d bytes", st.Size())
+		for _, name := range p.Dimensions() {
+			line("dimension", "%s: %s", name, plural(p.Dimension(name).Count(), "chunk"))
 		}
-		if mode == format.ModeIndexed {
-			if err := inspectIndexed(f, limit); err != nil {
-				return err
-			}
-			continue
-		}
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
-		m, err := format.ReadMeta(data, limit.readOpts()...)
-		if err != nil {
-			return fmt.Errorf("%s: %w", f, err)
-		}
-		fmt.Printf("%s:\n", f)
-		fmt.Printf("  size          %d bytes\n", len(data))
-		fmt.Printf("  kind          %s\n", kindName(m.Kind))
-		fmt.Printf("  mode          %s\n", modeName(m.Mode))
-		fmt.Printf("  flags         0x%08X\n", m.Flags)
-		fmt.Printf("  block version %d\n", m.BlockVersion)
-		printNBTBlob("settings", m.Settings)
-		fmt.Printf("  user data     %d bytes\n", len(m.UserData))
+		s := settingsOf(p.Settings())
+		mode, _ := world.GameModeByID(s.GameMode)
+		line("name", "%s", s.Name)
+		line("spawn", "%d,%d,%d", s.Spawn[0], s.Spawn[1], s.Spawn[2])
+		line("time", "%d, %s", s.Time, map[bool]string{true: "passing", false: "standing still"}[s.TimeCycle])
+		line("game mode", "%s", strings.TrimPrefix(fmt.Sprintf("%T", mode), "world."))
+		markers, user = p.AllMarkers(), len(p.UserData())
+	}
+	line("user data", "%d bytes", user)
+	line("markers", "%d", len(markers))
+	counts := map[string]int{}
+	for _, m := range markers {
+		counts[label(m)]++
+	}
+	for _, name := range slices.Sorted(maps.Keys(counts)) {
+		line("", "%s: %d", name, counts[name])
 	}
 	return nil
 }
 
-func inspectIndexed(f string, limit decodeLimit) error {
-	world.DefaultBlockRegistry.Finalize()
-	w, err := format.OpenIndexed(f, world.DefaultBlockRegistry, true, limit.readOpts()...)
-	if err != nil {
-		return fmt.Errorf("%s: %w", f, err)
+// label names a marker with its dimension, unless that is the overworld.
+func label(m pile.Marker) string {
+	if m.Dimension == "" || m.Dimension == format.Overworld {
+		return m.Name
 	}
-	defer w.Close()
-	st, _ := os.Stat(f)
-	settings, userData := w.Meta()
-	fmt.Printf("%s:\n", f)
-	fmt.Printf("  size          %d bytes\n", st.Size())
-	fmt.Printf("  kind          world\n")
-	fmt.Printf("  mode          indexed\n")
-	fmt.Printf("  generation    %d\n", w.Generation())
-	fmt.Printf("  chunks        %d\n", w.ChunkCount())
-	fmt.Printf("  garbage       %.0f%%\n", w.GarbageRatio()*100)
-	if damage := w.Damage(); damage != nil {
-		fmt.Printf("  DAMAGED       showing an older checkpoint: %v\n", damage)
-	}
-	printNBTBlob("settings", settings)
-	fmt.Printf("  user data     %d bytes\n", len(userData))
-	return nil
+	return m.Name + " in " + m.Dimension
 }
 
-func kindName(k uint8) string {
-	switch k {
-	case format.KindWorld:
-		return "world"
-	case format.KindStructure:
-		return "structure"
-	}
-	return fmt.Sprintf("unknown (%d)", k)
-}
-
-func modeName(m uint8) string {
-	switch m {
-	case format.ModeSolid:
-		return "solid"
-	case format.ModeIndexed:
-		return "indexed"
-	}
-	return fmt.Sprintf("unknown (%d)", m)
-}
-
-func printNBTBlob(name string, b []byte) {
-	if len(b) == 0 {
-		fmt.Printf("  %-13s (none)\n", name)
-		return
-	}
-	m, err := format.UnmarshalNBT(b)
-	if err != nil {
-		fmt.Printf("  %-13s %d bytes (undecodable: %v)\n", name, len(b), err)
-		return
-	}
-	fmt.Printf("  %-13s %v\n", name, m)
-}
-
-func cmdVerify(args []string) error {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
+func cmdVerify(c *call) error {
+	if err := c.parse(1, 1); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile verify [--max-decoded n] <dir|file>")
-	}
-	files, err := pileFiles(fs.Arg(0))
+	r, err := pile.Verify(c.path[0], c.options()...)
 	if err != nil {
 		return err
 	}
-	world.DefaultBlockRegistry.Finalize()
-	// Dimension files may validly hold differing metadata copies, but the
-	// provider uses only one, preferring the overworld's. Report the ignored
-	// ones.
-	meta := map[string]*format.Meta{}
-	for _, f := range files {
-		mode, err := pile.FileMode(f)
-		if err != nil {
-			return err
-		}
-		if mode == format.ModeIndexed {
-			w, err := openIndexed(f, world.DefaultBlockRegistry, true, limit)
-			if err != nil {
-				return err
-			}
-			n := 0
-			for _, k := range w.Positions() {
-				if _, err := w.Column(k[0], k[1]); err != nil {
-					_ = w.Close()
-					return fmt.Errorf("%s: chunk (%d,%d): %w", f, k[0], k[1], err)
-				}
-				n++
-			}
-			set, ud := w.Meta()
-			meta[f] = &format.Meta{Settings: set, UserData: ud}
-			_ = w.Close()
-			fmt.Printf("%s: ok (%d chunks, indexed)\n", f, n)
-			continue
-		}
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
-		d, err := format.ReadWorld(data, world.DefaultBlockRegistry, limit.readOpts()...)
-		if err != nil {
-			return fmt.Errorf("%s: %w", f, err)
-		}
-		meta[f] = &format.Meta{Settings: d.Settings, UserData: d.UserData}
-		fmt.Printf("%s: ok (%d chunks)\n", f, len(d.Columns))
+	printf("%s in %s, %d bytes", plural(r.Chunks, "chunk"), plural(r.Groups, "group"), r.Size)
+	if r.Unused > 0 {
+		printf(", %d of them no longer used", r.Unused)
 	}
-	if diffs := metadataDivergence(meta); len(diffs) > 0 {
-		fmt.Println()
-		fmt.Println("warning: this world's files carry different metadata.")
-		fmt.Println("The provider reads the overworld's copy, so the others are ignored;")
-		fmt.Println("`pile edit` rewrites all of them together and will resolve this.")
-		for _, d := range diffs {
-			fmt.Printf("  %s\n", d)
-		}
+	printf("\n")
+	if r.Recovered {
+		printf("the last save was not finished; this is the state before it\n")
 	}
-	return nil
-}
-
-func cmdStats(args []string) error {
-	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile stats [--max-decoded n] <dir|file>")
-	}
-	files, err := pileFiles(fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	world.DefaultBlockRegistry.Finalize()
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			return err
-		}
-		var d *format.WorldData
-		if mode, err := pile.FileMode(f); err != nil {
-			return err
-		} else if mode == format.ModeIndexed {
-			w, err := openIndexed(f, world.DefaultBlockRegistry, true, limit)
-			if err != nil {
-				return err
-			}
-			d = &format.WorldData{}
-			for _, k := range w.Positions() {
-				c, err := w.Column(k[0], k[1])
-				if err != nil {
-					_ = w.Close()
-					return fmt.Errorf("%s: chunk (%d,%d): %w", f, k[0], k[1], err)
-				}
-				d.Columns = append(d.Columns, c)
-			}
-			_ = w.Close()
-		} else if d, err = format.ReadWorld(data, world.DefaultBlockRegistry, limit.readOpts()...); err != nil {
-			return fmt.Errorf("%s: %w", f, err)
-		}
-		var ents, bes, ticks, sections int
-		for _, c := range d.Columns {
-			ents += len(c.Col.Entities)
-			bes += len(c.Col.BlockEntities)
-			ticks += len(c.Col.ScheduledBlocks)
-			for _, sub := range c.Col.Chunk.Sub() {
-				if !sub.Empty() {
-					sections++
-				}
-			}
-		}
-		fmt.Printf("%s:\n", f)
-		fmt.Printf("  file size        %d bytes\n", len(data))
-		fmt.Printf("  chunks           %d\n", len(d.Columns))
-		fmt.Printf("  filled sections  %d\n", sections)
-		fmt.Printf("  entities         %d\n", ents)
-		fmt.Printf("  block entities   %d\n", bes)
-		fmt.Printf("  scheduled ticks  %d\n", ticks)
-		if len(d.Columns) > 0 {
-			fmt.Printf("  bytes/chunk      %.1f\n", float64(len(data))/float64(len(d.Columns)))
-		}
-	}
-	return nil
-}
-
-// metadataDivergence reports which metadata blobs differ between a world's
-// dimension files. It compares against the overworld's copy or, without an
-// overworld, the first file's, because that is the copy the provider uses.
-func metadataDivergence(meta map[string]*format.Meta) []string {
-	if len(meta) < 2 {
+	if len(r.Problems) == 0 {
+		printf("no damage\n")
 		return nil
 	}
-	names := slices.Sorted(maps.Keys(meta))
-	ref := names[0]
-	for _, n := range names {
-		if strings.HasSuffix(n, "overworld.pile") {
-			ref = n
-			break
-		}
+	for _, p := range r.Problems {
+		printf("damaged: %v\n", p)
 	}
-	var out []string
-	for _, n := range names {
-		if n == ref {
-			continue
+	printf("%s cannot be read; `pile repair %s <new file>` may find earlier copies\n", plural(len(r.Damaged), "chunk"), c.path[0])
+	return errNo
+}
+
+func cmdStats(c *call) error {
+	if err := c.parse(1, 1); err != nil {
+		return err
+	}
+	p, s, err := c.readAny(c.path[0])
+	if err != nil {
+		return err
+	}
+	if p != nil {
+		defer p.Close()
+	}
+	var chunks, empty, sections, entities, blockEntities, updates int
+	kinds := map[string]int{}
+	if err := eachChunk(p, s, func(_ string, c *format.Chunk) error {
+		chunks++
+		if c.Empty() {
+			empty++
 		}
-		var fields []string
-		for _, f := range []struct {
-			name string
-			a, b []byte
-		}{
-			{"settings", meta[ref].Settings, meta[n].Settings},
-			{"user data", meta[ref].UserData, meta[n].UserData},
-		} {
-			if !bytes.Equal(f.a, f.b) {
-				fields = append(fields, f.name)
+		sections += len(c.Blocks.Storages)
+		entities += len(c.Entities)
+		blockEntities += len(c.BlockEntities)
+		updates += len(c.Updates)
+		count := func(nbt []byte, what, key string) error {
+			data, err := format.UnmarshalNBT(nbt)
+			if name, ok := data[key].(string); ok {
+				kinds[what+" "+name]++
+			}
+			return err
+		}
+		for _, e := range c.Entities {
+			if err := count(e.NBT, "entity", "identifier"); err != nil {
+				return err
 			}
 		}
-		if len(fields) > 0 {
-			out = append(out, fmt.Sprintf("%s differs from %s: %s",
-				filepath.Base(n), filepath.Base(ref), strings.Join(fields, ", ")))
+		for _, e := range c.BlockEntities {
+			if err := count(e.NBT, "block entity", "id"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	st, err := os.Stat(c.path[0])
+	if err != nil {
+		return err
+	}
+	line := func(name string, v any) { printf("%-24s %v\n", name, v) }
+	line("bytes", st.Size())
+	line("chunks", chunks)
+	line("empty chunks", empty)
+	if chunks > 0 {
+		line("bytes per chunk", fmt.Sprintf("%.1f", float64(st.Size())/float64(chunks)))
+	}
+	line("sections with blocks", sections)
+	line("scheduled updates", updates)
+	line("entities", entities)
+	line("block entities", blockEntities)
+	for _, k := range slices.SortedFunc(maps.Keys(kinds), func(a, b string) int {
+		return cmp.Or(cmp.Compare(kinds[b], kinds[a]), cmp.Compare(a, b))
+	}) {
+		line("  "+k, kinds[k])
+	}
+	return nil
+}
+
+// statesOf returns the block states of a file.
+func statesOf(p *pile.Provider, s *pile.Structure) ([]*format.State, error) {
+	if p != nil {
+		return p.BlockStates()
+	}
+	found := map[string]*format.State{}
+	for _, c := range s.Chunks() {
+		for _, st := range c.States() {
+			if st != format.Nothing {
+				found[st.String()] = st
+			}
 		}
 	}
-	return out
+	var out []*format.State
+	for _, k := range slices.Sorted(maps.Keys(found)) {
+		out = append(out, found[k])
+	}
+	return out, nil
+}
+
+// unknownStates returns the block states that this program does not know, but
+// for those in allowed namespaces.
+func unknownStates(p *pile.Provider, s *pile.Structure, allowed []string) ([]*format.State, error) {
+	states, err := statesOf(p, s)
+	return slices.DeleteFunc(states, func(s *format.State) bool {
+		ns, _, _ := strings.Cut(s.Name, ":")
+		return s.Known() || slices.Contains(allowed, ns)
+	}), err
+}
+
+func cmdCheck(c *call) error {
+	allow := c.String("allow", "", "namespaces of blocks to leave out, separated by commas")
+	if err := c.parse(1, 1); err != nil {
+		return err
+	}
+	p, s, err := c.readAny(c.path[0])
+	if err != nil {
+		return err
+	}
+	if p != nil {
+		defer p.Close()
+	}
+	unknown, err := unknownStates(p, s, strings.Split(*allow, ","))
+	if err != nil {
+		return err
+	}
+	if len(unknown) == 0 {
+		printf("all blocks are known\n")
+		return nil
+	}
+	printf("%s not known; a server that does not have them either shows a placeholder:\n", plural(len(unknown), "block state"))
+	for _, s := range unknown {
+		printf("  %s, written at version %s\n", s, versionText(s.Version))
+	}
+	return errNo
+}
+
+func versionText(v int32) string {
+	return fmt.Sprintf("%d.%d.%d.%d", v>>24&0xFF, v>>16&0xFF, v>>8&0xFF, v&0xFF)
+}
+
+func cmdBlocks(c *call) error {
+	custom := c.Bool("custom", false, "leave out blocks of minecraft itself")
+	quiet := c.Bool("quiet", false, "print only names")
+	if err := c.parse(1, 1); err != nil {
+		return err
+	}
+	var states []*format.State
+	if pile.IsMCDB(c.path[0]) {
+		var err error
+		if states, err = pile.MCDBBlockStates(c.path[0]); err != nil {
+			return err
+		}
+	} else {
+		p, s, err := c.readAny(c.path[0])
+		if err != nil {
+			return err
+		}
+		if p != nil {
+			defer p.Close()
+		}
+		if states, err = statesOf(p, s); err != nil {
+			return err
+		}
+	}
+	byName := map[string][]*format.State{}
+	for _, s := range states {
+		if !*custom || !strings.HasPrefix(s.Name, "minecraft:") {
+			byName[s.Name] = append(byName[s.Name], s)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		if *quiet {
+			printf("%s\n", name)
+			continue
+		}
+		// A server that registers the block has to declare these.
+		values := map[string][]string{}
+		for _, s := range byName[name] {
+			for k, v := range s.Properties {
+				if t := fmt.Sprint(v); !slices.Contains(values[k], t) {
+					values[k] = append(values[k], t)
+				}
+			}
+		}
+		line := fmt.Sprintf("%-44s %d", name, len(byName[name]))
+		for _, k := range slices.Sorted(maps.Keys(values)) {
+			slices.Sort(values[k])
+			line += "  " + k + "=" + strings.Join(values[k], ",")
+		}
+		printf("%s\n", line)
+	}
+	return nil
+}
+
+func cmdHash(c *call) error {
+	quiet := c.Bool("quiet", false, "print nothing; the exit status is 1 if the files differ")
+	if err := c.parse(1, 1<<20); err != nil {
+		return err
+	}
+	var first uint64
+	same := true
+	for i, path := range c.path {
+		p, s, err := c.readAny(path)
+		if err != nil {
+			return err
+		}
+		var h uint64
+		if s != nil {
+			h, err = s.Hash()
+		} else {
+			h, err = p.Hash()
+			err = errors.Join(err, p.Close())
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if i == 0 {
+			first = h
+		}
+		same = same && h == first
+		if !*quiet {
+			printf("%016x  %s\n", h, path)
+		}
+	}
+	if !same {
+		return errNo
+	}
+	return nil
+}
+
+func cmdVersion(c *call) error {
+	if err := c.parse(0, 0); err != nil {
+		return err
+	}
+	printf("pile       %s\n", moduleVersion("github.com/oriumgames/pile"))
+	printf("format     %d\n", format.Version)
+	printf("minecraft  %s\n", versionText(format.CurrentBlockVersion()))
+	printf("dragonfly  %s\n", moduleVersion("github.com/df-mc/dragonfly"))
+	return nil
+}
+
+// moduleVersion returns the version of a module this program was built with.
+func moduleVersion(path string) string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	if bi.Main.Path == path && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	for _, dep := range bi.Deps {
+		if dep.Path == path {
+			if dep.Replace != nil {
+				return dep.Replace.Version + " (replaced)"
+			}
+			return dep.Version
+		}
+	}
+	return "unknown"
 }

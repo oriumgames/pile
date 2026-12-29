@@ -3,376 +3,292 @@ package pile
 import (
 	"errors"
 	"fmt"
-	"github.com/oriumgames/pile/internal/staging"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/staging"
+	"github.com/oriumgames/pile/internal/store"
 )
 
-// snapshotsDirName is the directory inside a world holding its snapshots.
-const snapshotsDirName = "snapshots"
+// Snapshots are copies of the world's file, kept in a directory next to it:
+// maps/lobby.snapshots/before-event.pile belongs to maps/lobby.pile.
 
-// Prefixes of the directories publishSnapshot works in. They sit inside the
-// snapshots directory so that every step is a rename within one filesystem.
-const (
-	stagingPrefix  = ".staging-"
-	replacedPrefix = ".replaced-"
-)
+const snapshotsExt = ".snapshots"
 
-// ErrNoWorldFiles is returned by Snapshot when the world has no files on disk
-// to copy, and by Rollback when the snapshot holds none. Restoring nothing
-// would delete the world and call it a success.
-var ErrNoWorldFiles = errors.New("pile: no world files")
-
-// validateSnapshotName rejects names that would escape the snapshots
-// directory or collide with dimension files.
-func validateSnapshotName(name string) error {
-	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." ||
-		strings.HasPrefix(name, stagingPrefix) || strings.HasPrefix(name, replacedPrefix) {
-		return fmt.Errorf("pile: invalid snapshot name %q", name)
+// SnapshotPath returns the file of a snapshot of the world at path.
+func SnapshotPath(path, name string) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("pile: %q cannot be the name of a snapshot", name)
 	}
-	return nil
+	return filepath.Join(snapshotsDir(path), name+fileExt), nil
 }
 
-// Snapshot saves the current state and copies the world's files into
-// snapshots/<name>, replacing any snapshot of the same name. Not supported on
-// read-only or in-memory providers.
+func snapshotsDir(path string) string { return strings.TrimSuffix(path, fileExt) + snapshotsExt }
+
+// errMemory reports a snapshot of a world that has no file.
+var errMemory = errors.New("pile: the world is only in memory; use SaveAs")
+
+// Snapshot saves the world and keeps a copy of it under a name. It replaces a
+// snapshot with the same name.
 func (p *Provider) Snapshot(name string) error {
 	if p.conf.readOnly {
 		return ErrReadOnly
 	}
-	if p.dir == "" {
-		return errors.New("pile: in-memory provider cannot snapshot; use SaveAs")
+	if p.path == "" {
+		return errMemory
 	}
-	if err := validateSnapshotName(name); err != nil {
+	to, err := SnapshotPath(p.path, name)
+	if err != nil {
 		return err
 	}
-	// Hold saveMu across the save and the copies: a concurrent save writes files
-	// outside p.mu, which could mix dimensions of different generations.
-	p.saveMu.Lock()
+	p.saveMu.Lock() // no save may change the file while it is copied
 	defer p.saveMu.Unlock()
-	if err := p.saveHeld(); err != nil {
+	if err := p.save(); err != nil {
 		return err
 	}
 	p.mu.Lock()
-	if last := p.lastSaveErr; last != nil {
-		p.lastSaveErr = nil
-		p.mu.Unlock()
-		return last
-	}
+	saved := p.file != nil
 	p.mu.Unlock()
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var files []string
-	for _, ds := range p.dims {
-		if !ds.onDisk {
-			continue
-		}
-		src := p.dimPath(ds.dim)
-		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		files = append(files, src)
+	if !saved {
+		return fmt.Errorf("pile: snapshot %s: the world is empty", name)
 	}
-	if err := publishSnapshot(p.dir, name, files); err != nil {
+	if err := copyFile(p.path, to); err != nil {
 		return fmt.Errorf("pile: snapshot %s: %w", name, err)
 	}
 	return nil
 }
 
-// publishSnapshot copies files into snapshots/<name>, replacing any there.
-//
-// The copies are made in a staging directory and renamed into place once all are
-// durable. A snapshot under its own name is therefore complete, and a failed
-// copy leaves the previous one as it was.
-func publishSnapshot(dir, name string, files []string) error {
-	if len(files) == 0 {
-		return ErrNoWorldFiles
-	}
-	root := filepath.Join(dir, snapshotsDirName)
-	dst := filepath.Join(root, name)
-	partial := filepath.Join(root, stagingPrefix+name)
-	aside := filepath.Join(root, replacedPrefix+name)
-	if err := os.MkdirAll(root, 0o755); err != nil {
+// copyFile copies a file and puts the copy in place once it is complete.
+func copyFile(from, to string) error {
+	if err := staging.MkdirAll(filepath.Dir(to)); err != nil {
 		return err
 	}
-	if err := healSnapshot(dir, name); err != nil {
+	tmp := to + ".tmp"
+	err := staging.Copy(from, tmp)
+	if err == nil {
+		err = staging.Rename(tmp, to)
+	}
+	if err != nil {
+		_ = staging.Remove(tmp)
 		return err
 	}
-	if err := os.RemoveAll(partial); err != nil {
-		return err
-	}
-	if err := os.Mkdir(partial, 0o755); err != nil {
-		return err
-	}
-	fail := func(err error) error {
-		_ = os.RemoveAll(partial)
-		return err
-	}
-	for _, src := range files {
-		if err := staging.Copy(src, filepath.Join(partial, filepath.Base(src))); err != nil {
-			return fail(err)
-		}
-	}
-	if err := staging.SyncDir(partial); err != nil {
-		return fail(err)
-	}
-	if err := os.RemoveAll(aside); err != nil {
-		return fail(err)
-	}
-	replaced := true
-	if err := os.Rename(dst, aside); errors.Is(err, os.ErrNotExist) {
-		replaced = false
-	} else if err != nil {
-		return fail(err)
-	}
-	if err := os.Rename(partial, dst); err != nil {
-		if replaced {
-			err = errors.Join(err, os.Rename(aside, dst))
-		}
-		return fail(err)
-	}
-	if err := staging.SyncDir(root); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(aside); err != nil {
-		return err
-	}
-	return staging.SyncDir(dir)
+	return staging.Settle(to)
 }
 
-// healSnapshot finishes a replacement that a crash stopped between its two
-// renames, when the previous snapshot exists only under its aside name.
-func healSnapshot(dir, name string) error {
-	dst := filepath.Join(dir, snapshotsDirName, name)
-	aside := filepath.Join(dir, snapshotsDirName, replacedPrefix+name)
-	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+// autoSnapshot is the start of the names of snapshots that KeepSnapshots makes. The
+// time follows, so that they sort by age.
+const autoSnapshot = "auto-"
+
+const autoSnapshotTime = "20060102-150405"
+
+// keepSnapshots makes the next automatic snapshot if it is time, and deletes those
+// that are too many. Callers hold p.saveMu.
+func (p *Provider) keepSnapshots() error {
+	if p.conf.snapshotKeep < 1 || p.path == "" || p.file == nil {
 		return nil
 	}
-	if err := os.Rename(aside, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+	now := p.conf.now().UTC()
+	names, err := p.Snapshots()
+	if err != nil {
 		return err
+	}
+	names = slices.DeleteFunc(names, func(name string) bool {
+		_, err := time.Parse(autoSnapshotTime, strings.TrimPrefix(name, autoSnapshot))
+		return err != nil || !strings.HasPrefix(name, autoSnapshot)
+	})
+	name := autoSnapshot + now.Format(autoSnapshotTime)
+	// A clock that was wrong may have made some in the future, or it is wrong now. They
+	// neither count nor are deleted: nobody can tell which clock was right.
+	names = slices.DeleteFunc(names, func(n string) bool { return n > name })
+	if len(names) > 0 {
+		last, _ := time.Parse(autoSnapshotTime, strings.TrimPrefix(names[len(names)-1], autoSnapshot))
+		if now.Sub(last) < p.conf.snapshotEvery {
+			return nil
+		}
+	}
+	names = slices.DeleteFunc(names, func(n string) bool { return n == name }) // it is replaced
+	to, err := SnapshotPath(p.path, name)
+	if err != nil {
+		return err
+	}
+	if err := copyFile(p.path, to); err != nil {
+		return fmt.Errorf("pile: snapshot %s: %w", name, err)
+	}
+	// Only a copy that is whole may push out an older one.
+	if err := store.Check(to, p.conf.limits); err != nil {
+		return errors.Join(fmt.Errorf("pile: the world has damage, so no snapshot of it was kept: %w", err), staging.Remove(to))
+	}
+	for len(names) >= p.conf.snapshotKeep {
+		old, err := SnapshotPath(p.path, names[0])
+		if err != nil {
+			return err
+		}
+		if err := staging.Remove(old); err != nil {
+			return err
+		}
+		names = names[1:]
 	}
 	return nil
 }
 
-// Snapshots lists the world's snapshot names.
+// KeepSnapshot keeps the world as it is in its file now as a snapshot, without
+// opening it. It replaces one with the same name. A program that has the world open
+// should use Provider.Snapshot, which saves it before.
+func KeepSnapshot(path, name string) error {
+	path = followLink(path)
+	to, err := SnapshotPath(path, name)
+	if err != nil {
+		return err
+	}
+	if err := copyFile(path, to); err != nil {
+		return fmt.Errorf("pile: snapshot %s: %w", name, err)
+	}
+	return nil
+}
+
+// RestoreSnapshot puts a snapshot in the place of a world that cannot be opened.
+// Use Provider.Rollback for one that can. What is there now is kept: its name gets
+// .damaged at the end. No program may have the world open.
+func RestoreSnapshot(path, name string) error {
+	path = followLink(path)
+	from, err := SnapshotPath(path, name)
+	if err != nil {
+		return err
+	}
+	lock, err := lockWorld(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	fail := func(err error) error { return fmt.Errorf("pile: restore snapshot %s: %w", name, err) }
+	if err := store.Check(from, format.Limits{}); err != nil {
+		return fail(err)
+	}
+	tmp := path + ".rollback"
+	defer func() { _ = staging.Remove(tmp) }()
+	if err := staging.Copy(from, tmp); err != nil {
+		return fail(err)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		keep := path + ".damaged"
+		for i := 2; ; i++ {
+			if _, err := os.Lstat(keep); errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			keep = fmt.Sprintf("%s.damaged-%d", path, i)
+		}
+		if err := copyFile(path, keep); err != nil {
+			return fail(err)
+		}
+	}
+	if err := staging.PreserveMode(tmp, path); err != nil {
+		return fail(err)
+	}
+	if err := staging.Rename(tmp, path); err != nil {
+		return fail(err)
+	}
+	return staging.Settle(path)
+}
+
+// Snapshots returns the names of all snapshots, sorted.
 func (p *Provider) Snapshots() ([]string, error) {
-	if p.dir == "" {
+	if p.path == "" {
 		return nil, nil
 	}
-	entries, err := os.ReadDir(filepath.Join(p.dir, snapshotsDirName))
-	if errors.Is(err, os.ErrNotExist) {
+	return Snapshots(p.path)
+}
+
+// Snapshots returns the names of all snapshots of a world, sorted. It works also if
+// the world cannot be opened.
+func Snapshots(path string) ([]string, error) {
+	entries, err := os.ReadDir(snapshotsDir(followLink(path)))
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), stagingPrefix) {
-			continue
+		if name, ok := strings.CutSuffix(e.Name(), fileExt); ok && !e.IsDir() && name != "" {
+			names = append(names, name)
 		}
-		// An aside whose snapshot is missing stands in for it; see healSnapshot.
-		// Otherwise it is a duplicate, dropped by Compact.
-		names = append(names, strings.TrimPrefix(e.Name(), replacedPrefix))
 	}
 	slices.Sort(names)
-	return slices.Compact(names), nil
+	return names, nil
 }
 
-// DeleteSnapshot removes a snapshot.
+// DeleteSnapshot deletes a snapshot.
 func (p *Provider) DeleteSnapshot(name string) error {
 	if p.conf.readOnly {
 		return ErrReadOnly
 	}
-	if err := validateSnapshotName(name); err != nil {
-		return err
+	if p.path == "" {
+		return errMemory
 	}
-	if p.dir == "" {
-		return errors.New("pile: in-memory provider has no snapshots")
-	}
-	// Not while a rollback is reading it.
-	p.saveMu.Lock()
-	defer p.saveMu.Unlock()
-	root := filepath.Join(p.dir, snapshotsDirName)
-	if err := os.RemoveAll(filepath.Join(root, replacedPrefix+name)); err != nil {
-		return err
-	}
-	return os.RemoveAll(filepath.Join(root, name))
-}
-
-// isDimensionFile reports whether name is one DimPath produces.
-func isDimensionFile(name string) bool {
-	switch name {
-	case "overworld.pile", "nether.pile", "end.pile":
-		return true
-	}
-	var id int
-	if _, err := fmt.Sscanf(name, "dim%d.pile", &id); err != nil {
-		return false
-	}
-	return id > 2 && name == fmt.Sprintf("dim%d.pile", id)
-}
-
-// rollbackOldSuffix marks a dimension file Rollback moved aside.
-const rollbackOldSuffix = ".rollbackold"
-
-// checkInterruptedRollback refuses a directory where a crash during Rollback
-// left a dimension only under its aside name. Opening it anyway would start
-// that dimension empty.
-func checkInterruptedRollback(dir string) error {
-	entries, err := os.ReadDir(dir)
+	path, err := SnapshotPath(p.path, name)
 	if err != nil {
-		return nil // a missing directory is a new world; loading reports the rest
+		return err
 	}
-	for _, e := range entries {
-		name, ok := strings.CutSuffix(e.Name(), rollbackOldSuffix)
-		if !ok || !isDimensionFile(name) {
-			continue
-		}
-		if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("pile: an interrupted rollback left %s without its %s; rename it back to %s to keep that state, or remove it if the restored snapshot has no such dimension",
-				filepath.Join(dir, e.Name()), name, name)
-		}
-	}
-	return nil
+	return os.Remove(path)
 }
 
-// Rollback replaces the world's current state with a snapshot and reloads,
-// discarding all changes since, saved or not. When it fails, the world is as it
-// was before, unsaved changes included.
+// Rollback brings the world back to a snapshot. All changes since are lost,
+// saved or not; take another snapshot first to keep them. If it fails, the world
+// stays as it was.
 //
-// Do not call it while a dragonfly World is running on the provider. The World
-// writes its own copies of loaded chunks back on its next save, which undoes the
-// rollback for those chunks.
+// Do not use it on the world of a running server: dragonfly keeps loaded chunks
+// in memory and writes them over the result.
 func (p *Provider) Rollback(name string) error {
 	if p.conf.readOnly {
 		return ErrReadOnly
 	}
-	if p.dir == "" {
-		return errors.New("pile: in-memory provider has no snapshots")
+	if p.path == "" {
+		return errMemory
 	}
-	if err := validateSnapshotName(name); err != nil {
+	from, err := SnapshotPath(p.path, name)
+	if err != nil {
 		return err
 	}
-
-	// Serialize with any running save, which would write the old state over the
-	// restored files.
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
+	fail := func(err error) error { return fmt.Errorf("pile: rollback to %s: %w", name, err) }
+	tmp := p.path + ".rollback"
+	defer func() { _ = staging.Remove(tmp) }()
+	if err := staging.Copy(from, tmp); err != nil {
+		return fail(err)
+	}
+	// Make sure that the snapshot can be used before the world is given up.
+	if err := store.Check(tmp, p.conf.limits); err != nil {
+		return fail(err)
+	}
+	f, err := openStore(tmp, store.World, p.conf.limits)
+	if err != nil {
+		return fail(err)
+	}
+	state, err := p.decode(f)
+	if err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
+		_ = f.Close()
 		return ErrClosed
 	}
-	if err := healSnapshot(p.dir, name); err != nil {
-		return fmt.Errorf("pile: snapshot %q: %w", name, err)
-	}
-	src := filepath.Join(p.dir, snapshotsDirName, name)
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return fmt.Errorf("pile: snapshot %q: %w", name, err)
-	}
-
-	// Stage every file beside its destination first, while the world is still
-	// open and untouched, so a failed copy costs nothing.
-	type staged struct{ tmp, dst string }
-	var files []staged
-	cleanup := func() {
-		for _, f := range files {
-			_ = os.Remove(f.tmp)
-		}
-	}
-	for _, e := range entries {
-		if !e.Type().IsRegular() || !isDimensionFile(e.Name()) {
-			// Snapshots arrive with worlds from elsewhere, so the directory can
-			// hold anything. Opening a FIFO, for one, would block.
-			continue
-		}
-		f := staged{dst: filepath.Join(p.dir, e.Name())}
-		f.tmp = f.dst + ".rollback"
-		if err := staging.Copy(filepath.Join(src, e.Name()), f.tmp); err != nil {
-			_ = os.Remove(f.tmp)
-			cleanup()
-			return fmt.Errorf("pile: rollback %s: %w", name, err)
-		}
-		files = append(files, f)
-		// Before the original moves aside, or there is no mode left to copy.
-		if err := staging.PreserveMode(f.tmp, f.dst); err != nil {
-			cleanup()
-			return fmt.Errorf("pile: rollback %s: %w", name, err)
-		}
-	}
-	if len(files) == 0 {
-		return fmt.Errorf("pile: snapshot %q: %w", name, ErrNoWorldFiles)
-	}
-
-	// Move the current files aside, and delete them only once the restored world
-	// has been read back. The snapshot may come from someone else or not load at
-	// all, and then the current files must come back.
-	type parked struct{ path, aside string }
-	var park []parked
-	var placed []string
-	dims, settings, extra := p.dims, p.settings, p.settingsExtra
-	userData, metaDirty := p.userData, p.metaDirty
-	fail := func(err error) error {
-		err = fmt.Errorf("pile: rollback %s: %w", name, err)
-		_ = p.closeIndexed()
-		var undoErr error
-		for _, path := range slices.Backward(placed) {
-			undoErr = errors.Join(undoErr, os.Remove(path))
-		}
-		for _, pk := range slices.Backward(park) {
-			undoErr = errors.Join(undoErr, os.Rename(pk.aside, pk.path))
-		}
-		cleanup()
-		undoErr = errors.Join(undoErr, staging.SyncDir(p.dir))
-		if p.conf.appendMode {
-			// Closing the handles checkpointed them, so the files hold every
-			// stored column.
-			undoErr = errors.Join(undoErr, p.loadFromDisk())
-		} else {
-			// Columns not saved yet exist only here.
-			p.dims = dims
-		}
-		p.settings, p.settingsExtra, p.userData, p.metaDirty = settings, extra, userData, metaDirty
-		if undoErr != nil {
-			return errors.Join(err, fmt.Errorf("pile: restoring the world after the failed rollback also failed: %w", undoErr))
-		}
-		return fmt.Errorf("%w (the world is unchanged)", err)
-	}
-	// Release any open indexed files before replacing them.
-	if err := p.closeIndexed(); err != nil {
+	old := p.file
+	if err := f.Replaces(old, p.path); err != nil {
+		_ = f.Close()
 		return fail(err)
 	}
-	for _, ds := range dims {
-		path := p.dimPath(ds.dim)
-		aside := path + rollbackOldSuffix
-		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		_ = os.Remove(aside)
-		if err := os.Rename(path, aside); err != nil {
-			return fail(err)
-		}
-		park = append(park, parked{path: path, aside: aside})
+	if old != nil {
+		_ = old.Close()
 	}
-	for _, f := range files {
-		if err := os.Rename(f.tmp, f.dst); err != nil {
-			return fail(err)
-		}
-		placed = append(placed, f.dst)
-	}
-	if err := staging.SyncDir(p.dir); err != nil {
-		return fail(err)
-	}
-	if err := p.loadFromDisk(); err != nil {
-		return fail(fmt.Errorf("snapshot does not load: %w", err))
-	}
-	p.metaDirty = false
-	for _, pk := range park {
-		_ = os.Remove(pk.aside)
-	}
-	return staging.SyncDir(p.dir)
+	p.take(f, state)
+	return staging.Settle(p.path)
 }

@@ -1,0 +1,8 @@
+{
+"chunks": [],
+"clock": {"rainTicks":0,"raining":false,"thunderTicks":0,"thundering":false,"tick":0,"time":0},
+"markers": [],
+"settings": {"difficulty":2,"gameMode":1,"name":"Example","sleepTicks":100,"spawn":[8,65,-8],"tickRange":6,"timePasses":true,"weatherChanges":false},
+"unknownParts": [],
+"userData": ""
+}

@@ -1,618 +1,800 @@
-package format
+package format_test
 
 import (
 	"bytes"
 	"encoding/binary"
-	"maps"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"reflect"
-	"sync"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/df-mc/dragonfly/server/block"
+	_ "github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
-	_ "github.com/df-mc/dragonfly/server/world/biome" // populate the biome registry
-	"github.com/df-mc/dragonfly/server/world/chunk"
+	_ "github.com/df-mc/dragonfly/server/world/biome"
+	"github.com/oriumgames/pile/format"
+	"github.com/oriumgames/pile/internal/store"
 )
 
-var regOnce sync.Once
-
-func testRegistry(t testing.TB) world.BlockRegistry {
-	t.Helper()
-	regOnce.Do(world.DefaultBlockRegistry.Finalize)
-	return world.DefaultBlockRegistry
+// blockRegistry returns a registry that can make chunks for dragonfly.
+func blockRegistry() *format.Registry {
+	world.DefaultBlockRegistry.Finalize()
+	return format.NewRegistry(world.DefaultBlockRegistry)
 }
 
-var overworldRange = cube.Range{-64, 319}
+func random(seed uint64) *rand.Rand { return rand.New(rand.NewPCG(seed, 7)) }
 
-// rid returns the runtime ID of a block, failing the test if unregistered.
-func rid(t testing.TB, reg world.BlockRegistry, b world.Block) uint32 {
-	t.Helper()
-	return reg.BlockRuntimeID(b)
-}
-
-// buildTestColumn constructs a column exercising blocks, a second layer,
-// biomes, block entities, entities and scheduled ticks.
-func buildTestColumn(t testing.TB, reg world.BlockRegistry, x, z int32) Column {
-	t.Helper()
-	ch := chunk.New(reg, overworldRange)
-
-	stone := rid(t, reg, block.Stone{})
-	dirt := rid(t, reg, block.Dirt{})
-	bedrock := rid(t, reg, block.Bedrock{})
-
-	for bx := range uint8(16) {
-		for bz := range uint8(16) {
-			ch.SetBlock(bx, -64, bz, 0, bedrock)
-			for y := int16(-63); y < 0; y++ {
-				ch.SetBlock(bx, y, bz, 0, stone)
-			}
-			ch.SetBlock(bx, 0, bz, 0, dirt)
-		}
+// randomStates returns states to build chunks from: known ones, unknown ones and
+// some of older versions.
+func randomStates(reg *format.Registry, n int) []*format.State {
+	out := []*format.State{
+		reg.Air(), must(reg.State("minecraft:stone", nil, 0)), must(reg.State("minecraft:water", map[string]any{"liquid_depth": int32(3)}, 0)),
+		must(reg.State("minecraft:oak_log", map[string]any{"pillar_axis": "x"}, 0)),
 	}
-	// A sparse feature and a second layer entry.
-	ch.SetBlock(3, 5, 7, 0, stone)
-	ch.SetBlock(3, 5, 7, 1, dirt)
+	for i := len(out); i < n; i++ {
+		version := []int32{0, 17959425, 18090528}[i%3]
+		out = append(out, must(reg.State(fmt.Sprintf("test:block_%d", i/2), map[string]any{"n": int32(i), "on": uint8(i & 1), "s": "x"}, version)))
+	}
+	return out
+}
 
-	// A non-uniform biome region, if the biomes exist in the registry.
-	if desert, ok := world.BiomeByName("minecraft:desert"); ok {
-		for bx := range uint8(8) {
-			for bz := range uint8(16) {
-				for y := int16(-64); y < -48; y++ {
-					ch.SetBiome(bx, y, bz, uint32(desert.EncodeBiome()))
+// randomChunk returns a chunk with random content.
+func randomChunk(r *rand.Rand, x, z int32, min, sections int, structure bool, states []*format.State, reg *format.Registry) *format.Chunk {
+	var e *format.Editor
+	if structure {
+		e = format.NewStructureEditor(x, z, sections, reg)
+		states = append(states[:len(states):len(states)], format.Nothing)
+	} else {
+		e = format.NewEditor(x, z, min, sections, reg)
+	}
+	state := func() *format.State { return states[r.IntN(len(states))] }
+	lo := min << 4
+	pos := func() (uint8, int, uint8) { return uint8(r.IntN(16)), lo + r.IntN(sections<<4), uint8(r.IntN(16)) }
+	for s := range sections {
+		switch r.IntN(4) {
+		case 0: // one block everywhere
+			st := state()
+			must(0, e.SetSection(format.Storage{Section: min + s}, []*format.State{st}, nil))
+		case 1: // noise
+			index := new([4096]uint16)
+			for i := range index {
+				index[i] = uint16(r.IntN(len(states)))
+			}
+			must(0, e.SetSection(format.Storage{Section: min + s}, states, index))
+		case 2:
+			for range r.IntN(50) {
+				x, _, z := pos()
+				y := lo + s<<4 + r.IntN(16)
+				if st := state(); st != format.Nothing {
+					e.SetBlock(x, y, z, uint8(r.IntN(3)), st)
 				}
 			}
 		}
 	}
-
-	bePos := cube.Pos{int(x)*16 + 4, 0, int(z)*16 + 9}
-	col := &chunk.Column{
-		Chunk: ch,
-		BlockEntities: []chunk.BlockEntity{{
-			Pos: bePos,
-			Data: map[string]any{
-				"id": "minecraft:chest", "CustomName": "loot",
-				"x": int32(bePos.X()), "y": int32(bePos.Y()), "z": int32(bePos.Z()),
-			},
-		}},
-		Entities: []chunk.Entity{{
-			ID: 42,
-			Data: map[string]any{
-				"identifier": "minecraft:zombie",
-				// []any of float32 matches what NBT decoding produces, so the
-				// expectation survives the round trip via DeepEqual.
-				"Pos":      []any{float32(x)*16 + 1.5, float32(2), float32(z)*16 + 3.5},
-				"UniqueID": int64(42),
-			},
-		}},
-		Tick: 12345,
-		ScheduledBlocks: []chunk.ScheduledBlockUpdate{{
-			Pos: cube.Pos{int(x)*16 + 1, 10, int(z)*16 + 2}, Block: stone, Tick: 999,
-		}},
+	for range r.IntN(4) {
+		x, y, z := pos()
+		e.SetBlockEntity(x, y, z, map[string]any{"id": "Chest", "n": int32(r.IntN(9)), "l": []any{"a", "b"}})
 	}
-	return Column{X: x, Z: z, Col: col, UserData: []byte("chunk-meta")}
+	for i := range r.IntN(4) {
+		e.AddEntity(int64(r.IntN(5)-2), map[string]any{"identifier": "test:e", "i": int64(i), "Pos": []any{float32(1), float32(2), float32(3)}})
+	}
+	c := e.Edited()
+	if r.IntN(3) == 0 {
+		c.UserData = []byte(strings.Repeat("u", 1+r.IntN(300)))
+	}
+	if !structure {
+		c.Tick = r.Int64N(1000)
+		c.LegacyStates = r.IntN(4) == 0
+		for range r.IntN(5) {
+			x, y, z := pos()
+			c.Updates = append(c.Updates, format.Update{X: x, Y: int32(y), Z: z, Tick: r.Int64N(2000), State: states[r.IntN(len(states))]})
+		}
+		for range []int{0, 0, 1, 40}[r.IntN(4)] {
+			x, y, z := pos()
+			e.SetBiome(x, y, z, reg.Biome([]string{"minecraft:desert", "test:unknown", "unknown:77"}[r.IntN(3)]))
+		}
+	}
+	return must(e.Chunk())
 }
 
-func testWorld(t testing.TB, reg world.BlockRegistry) *WorldData {
-	settings, err := marshalNBT(map[string]any{"name": "test", "time": int64(6000)})
-	if err != nil {
-		t.Fatal(err)
+func randomGroup(r *rand.Rand, structure bool, reg *format.Registry) []*format.Chunk {
+	min, sections := r.IntN(8)-4, 1+r.IntN(5)
+	if structure {
+		min = 0
 	}
-	return &WorldData{
-		Settings: settings,
-		UserData: []byte("world-meta"),
-		Columns: []Column{
-			buildTestColumn(t, reg, 0, 0),
-			buildTestColumn(t, reg, 1, 0),
-			buildTestColumn(t, reg, -3, 7),
-		},
+	states := randomStates(reg, []int{4, 20, 400}[r.IntN(3)])
+	var chunks []*format.Chunk
+	seen := map[[2]int32]bool{}
+	for range 1 + r.IntN(9) {
+		p := [2]int32{int32(r.IntN(9)), int32(r.IntN(9))}
+		if !structure {
+			p[0], p[1] = p[0]-4, p[1]-4
+		}
+		if !seen[p] {
+			seen[p] = true
+			chunks = append(chunks, randomChunk(r, p[0], p[1], min, sections, structure, states, reg))
+		}
 	}
+	slices.SortFunc(chunks, func(a, b *format.Chunk) int { return format.Order(a.X, a.Z, b.X, b.Z) })
+	return chunks
 }
 
-func encode(t testing.TB, d *WorldData, reg world.BlockRegistry, level CompressionLevel) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: level}); err != nil {
-		t.Fatalf("WriteWorld: %v", err)
-	}
-	return buf.Bytes()
-}
-
-func TestRoundTrip(t *testing.T) {
-	reg := testRegistry(t)
-	for _, level := range []CompressionLevel{CompressionNone, CompressionDefault} {
-		d := testWorld(t, reg)
-		file := encode(t, d, reg, level)
-
-		got, err := ReadWorld(file, reg)
-		if err != nil {
-			t.Fatalf("ReadWorld (level %d): %v", level, err)
+// TestGroups writes random groups and reads them back.
+func TestGroups(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	for seed := range uint64(150) {
+		r := random(seed)
+		structure := seed%3 == 0
+		dim := []string{"overworld", "nether", "my:place"}[seed%3]
+		if structure {
+			dim = ""
 		}
-		if !bytes.Equal(got.Settings, d.Settings) || !bytes.Equal(got.UserData, d.UserData) {
-			t.Fatalf("meta blobs did not round trip")
-		}
-		if len(got.Columns) != len(d.Columns) {
-			t.Fatalf("got %d columns, want %d", len(got.Columns), len(d.Columns))
-		}
-		want := map[[2]int32]Column{}
-		for _, c := range d.Columns {
-			want[[2]int32{c.X, c.Z}] = c
-		}
-		for _, g := range got.Columns {
-			w, ok := want[[2]int32{g.X, g.Z}]
-			if !ok {
-				t.Fatalf("unexpected column (%d,%d)", g.X, g.Z)
+		chunks := randomGroup(r, structure, reg)
+		for _, c := range chunks {
+			if err := c.Check(structure); err != nil {
+				t.Fatalf("seed %d: %v", seed, err)
 			}
-			compareColumns(t, w, g)
+		}
+		stored, compressed := must2(format.EncodeGroup(dim, chunks, format.Compression(seed%4)))
+		// Another registry, so that nothing is equal just because it is shared.
+		g, err := format.DecodeGroup(stored, compressed, structure, format.NewRegistry(nil), format.Limits{})
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		if g.Dimension != dim || len(g.Chunks) != len(chunks) {
+			t.Fatalf("seed %d: got %d chunks of %q", seed, len(g.Chunks), g.Dimension)
+		}
+		for i, c := range g.Chunks {
+			if !c.Equal(chunks[i]) || !chunks[i].Equal(c) || c.Hash() != chunks[i].Hash() || c.Tick != chunks[i].Tick {
+				t.Fatalf("seed %d: chunk (%d,%d) changed", seed, c.X, c.Z)
+			}
+			if c.Memory() <= 0 {
+				t.Fatal("a chunk without a size")
+			}
+		}
+		// What was read is written as the same bytes.
+		again, _ := must2(format.EncodeGroup(dim, g.Chunks, format.Compression(seed%4)))
+		if !bytes.Equal(stored, again) {
+			t.Fatalf("seed %d: the same chunks were written as other bytes", seed)
 		}
 	}
 }
 
-// bothEmpty reports whether two slices are both absent, treating nil and
-// zero-length alike.
-func bothEmpty[T any](a, b []T) bool { return len(a) == 0 && len(b) == 0 }
-
-func compareColumns(t *testing.T, want, got Column) {
-	t.Helper()
-	wc, gc := want.Col.Chunk, got.Col.Chunk
-	if wc.Range() != gc.Range() {
-		t.Fatalf("column (%d,%d): range %v != %v", want.X, want.Z, gc.Range(), wc.Range())
+func must2[T, U any](t T, u U, err error) (T, U) {
+	if err != nil {
+		panic(err)
 	}
-	r := wc.Range()
-	for layer := range uint8(2) {
+	return t, u
+}
+
+// TestEqual changes one thing at a time.
+func TestEqual(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	chunk := func(change func(e *format.Editor)) *format.Chunk {
+		e := must(format.Edit(exampleChunk(0, 0, -1, 4, reg), false, reg))
+		change(e)
+		return must(e.Chunk())
+	}
+	stone := must(reg.State("minecraft:stone", nil, 0))
+	old := chunk(func(*format.Editor) {})
+	changes := map[string]func(e *format.Editor){
+		"block": func(e *format.Editor) { e.SetBlock(1, 40, 1, 0, stone) },
+		"layer": func(e *format.Editor) { e.SetBlock(1, 40, 1, 1, stone) },
+		"older state": func(e *format.Editor) {
+			e.SetBlock(5, 4, 4, 0, must(reg.State("example:wall", map[string]any{"kind": "tall", "at": int32(-1)}, 1)))
+		},
+		"biome":           func(e *format.Editor) { e.SetBiome(1, 40, 1, reg.Biome("a:b")) },
+		"block entity":    func(e *format.Editor) { e.SetBlockEntity(1, 1, 2, map[string]any{"id": "Sign"}) },
+		"no block entity": func(e *format.Editor) { e.SetBlockEntity(1, 1, 2, nil) },
+		"entity":          func(e *format.Editor) { e.AddEntity(9, map[string]any{}) },
+		"entity ID":       func(e *format.Editor) { c := e.Edited(); c.Entities = slices.Clone(c.Entities); c.Entities[0].ID-- },
+		"update":          func(e *format.Editor) { c := e.Edited(); c.Updates = slices.Clone(c.Updates); c.Updates[0].Tick++ },
+		"clock":           func(e *format.Editor) { e.Edited().Tick++ }, // the updates are then due in fewer ticks
+		"user data":       func(e *format.Editor) { e.Edited().UserData = []byte("Note") },
+		"legacy states":   func(e *format.Editor) { e.Edited().LegacyStates = true },
+	}
+	for name, change := range changes {
+		c := chunk(change)
+		if c.Equal(old) || old.Equal(c) {
+			t.Errorf("%s: a changed chunk is equal", name)
+		}
+		if c.Hash() == old.Hash() {
+			t.Errorf("%s: a changed chunk has the same hash", name)
+		}
+	}
+	// Changes that are taken back do not count, and neither does the clock if
+	// everything in the chunk moves with it.
+	same := chunk(func(e *format.Editor) {
+		before := e.Block(3, 5, 3, 0)
+		e.SetBlock(3, 5, 3, 0, must(reg.State("example:gone", nil, 0)))
+		e.SetBlock(3, 5, 3, 0, before)
+		c := e.Edited()
+		c.Updates = slices.Clone(c.Updates)
+		c.Tick += 70
+		for i := range c.Updates {
+			c.Updates[i].Tick += 70
+		}
+	})
+	if !same.Equal(old) || same.Hash() != old.Hash() {
+		t.Error("a chunk is not equal to itself")
+	}
+}
+
+// TestEditor compares an editor with a map that gets the same changes.
+func TestEditor(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	states := randomStates(reg, 300)
+	type key struct {
+		x, z, layer uint8
+		y           int
+	}
+	for seed := range uint64(10) {
+		r := random(seed)
+		var c *format.Chunk
+		blocks, biomes := map[key]*format.State{}, map[key]string{}
+		for range 4 {
+			e := format.NewEditor(3, -3, -2, 5, reg)
+			if c != nil {
+				e = must(format.Edit(c, false, reg))
+			}
+			for range 1500 {
+				k := key{uint8(r.IntN(16)), uint8(r.IntN(16)), uint8(r.IntN(3)), r.IntN(80) - 32}
+				s := states[r.IntN(len(states))]
+				e.SetBlock(k.x, k.y, k.z, k.layer, s)
+				blocks[k] = s
+				k.layer = 0
+				biomes[k] = []string{"minecraft:plains", "minecraft:desert", "a:b"}[r.IntN(3)]
+				e.SetBiome(k.x, k.y, k.z, reg.Biome(biomes[k]))
+			}
+			e.SetBlock(0, 48, 0, 0, states[1]) // above the chunk
+			e.SetBlock(0, -33, 0, 0, states[1])
+			c = must(e.Chunk())
+		}
+		e := must(format.Edit(c, false, reg))
 		for x := range uint8(16) {
 			for z := range uint8(16) {
-				for y := int16(r[0]); y <= int16(r[1]); y++ {
-					if w, g := wc.Block(x, y, z, layer), gc.Block(x, y, z, layer); w != g {
-						t.Fatalf("column (%d,%d): block at (%d,%d,%d) layer %d: got rid %d, want %d",
-							want.X, want.Z, x, y, z, layer, g, w)
+				for y := -32; y < 48; y++ {
+					for layer := range uint8(3) {
+						want := blocks[key{x, z, layer, y}]
+						if want == nil {
+							want = reg.Air()
+						}
+						if got := c.Block(x, y, z, layer, reg); !got.Same(want) || !e.Block(x, y, z, layer).Same(want) {
+							t.Fatalf("seed %d: (%d,%d,%d) layer %d is %v, want %v", seed, x, y, z, layer, got, want)
+						}
+					}
+					want := biomes[key{x, z, 0, y}]
+					if want == "" {
+						want = "minecraft:plains"
+					}
+					if got := e.Biome(x, y, z); got.Name != want {
+						t.Fatalf("seed %d: biome at (%d,%d,%d) is %s, want %s", seed, x, y, z, got.Name, want)
 					}
 				}
 			}
 		}
 	}
-	for x := range uint8(16) {
-		for z := range uint8(16) {
-			for y := int16(r[0]); y <= int16(r[1]); y++ {
-				if w, g := wc.Biome(x, y, z), gc.Biome(x, y, z); w != g {
-					t.Fatalf("column (%d,%d): biome at (%d,%d,%d): got %d, want %d",
-						want.X, want.Z, x, y, z, g, w)
+}
+
+// TestColumns converts random chunks to dragonfly's and back.
+func TestColumns(t *testing.T) {
+	t.Parallel()
+	reg := blockRegistry()
+	states := randomStates(reg, 40)
+	for seed := range uint64(60) {
+		r := random(seed)
+		c := randomChunk(r, int32(seed), -2, -1, 3, false, states, reg)
+		col, err := c.Column(reg, cube.Range{-16, 31})
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		back, err := format.NewChunk(c.X, c.Z, col, reg, c)
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		// Updates of unknown blocks load as updates of the placeholder.
+		if !back.Equal(c) {
+			t.Fatalf("seed %d: the chunk changed", seed)
+		}
+	}
+}
+
+func TestWorldData(t *testing.T) {
+	t.Parallel()
+	worlds := []*format.World{
+		{Settings: format.Settings{TickRange: 1}},
+		{
+			Settings: exampleWorld().Settings, Clock: format.Clock{Time: -5, Tick: 1 << 40, RainTime: 3, ThunderTime: 9, Raining: true},
+			UserData: []byte("data"), Markers: exampleMarkers(format.Overworld), Extra: []format.Part{{Type: 99, Data: []byte{1}}},
+		},
+		{Structure: &format.StructureInfo{Size: [3]int32{1, 2, 3}, Origin: [3]int32{-1, 0, 7}}, Markers: exampleMarkers("")},
+	}
+	for i, w := range worlds {
+		for c := format.CompressionBest; c <= format.CompressionNone; c++ {
+			stored, compressed := must2(format.EncodeWorld(w, c))
+			got, err := format.DecodeWorld(stored, compressed, w.Structure != nil, format.Limits{})
+			if err != nil {
+				t.Fatalf("world %d: %v", i, err)
+			}
+			if !reflect.DeepEqual(got, w) {
+				t.Fatalf("world %d changed:\n%+v\n%+v", i, got, w)
+			}
+			if _, err := format.DecodeWorld(stored, compressed, w.Structure == nil, format.Limits{}); !errors.Is(err, format.ErrCorrupt) {
+				t.Errorf("world %d as the other kind: %v", i, err)
+			}
+		}
+	}
+	h := must(worlds[1].Hash())
+	worlds[1].Clock.Time++
+	if must(worlds[1].Hash()) != h {
+		t.Error("the hash depends on the time")
+	}
+	worlds[1].Settings.Name += "x"
+	if must(worlds[1].Hash()) == h {
+		t.Error("the hash does not depend on the name")
+	}
+}
+
+// TestRefusedContent tries to write what no reader would accept.
+func TestRefusedContent(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	deep := any("x")
+	for range 70 {
+		deep = []any{deep}
+	}
+	for name, v := range map[string]any{
+		"infinite": math.Inf(1), "not a number": format.Pos{math.NaN(), 0, 0}, "too deep": deep,
+		"box": format.Box{Min: format.Block{1, 0, 0}}, "far block": format.Block{1 << 41, 0, 0},
+		"text": "a\xff", "long text": strings.Repeat("a", 1<<16), "type": struct{}{}, "long key": map[string]any{strings.Repeat("a", 1<<16): nil},
+	} {
+		if err := format.CheckMarkers([]format.Marker{{Name: "m", Dimension: format.Overworld, Value: v}}, false); err == nil {
+			t.Errorf("a marker with %s was accepted", name)
+		}
+	}
+	if format.CheckMarkers([]format.Marker{{Name: "m", Dimension: "nether"}}, true) == nil {
+		t.Error("a marker of a structure has a dimension")
+	}
+	for name, change := range map[string]func(c *format.Chunk){
+		"block entity outside": func(c *format.Chunk) { c.BlockEntities = []format.BlockEntity{{Y: 1000}} },
+		"entities out of order": func(c *format.Chunk) {
+			c.Entities = []format.Entity{{ID: 2, NBT: []byte{10, 0, 0, 0}}, {ID: 1, NBT: []byte{10, 0, 0, 0}}}
+		},
+		"update of nothing": func(c *format.Chunk) { c.Updates = []format.Update{{State: format.Nothing}} },
+		"nothing":           func(c *format.Chunk) { c.Blocks.Palette = append(slices.Clone(c.Blocks.Palette), format.Nothing) },
+		"user data":         func(c *format.Chunk) { c.UserData = make([]byte, 16<<20+1) },
+	} {
+		c := *exampleChunk(0, 0, 0, 2, reg)
+		change(&c)
+		if err := c.Check(false); err == nil {
+			t.Errorf("a chunk with %s was accepted", name)
+		}
+	}
+	a, b := exampleChunk(0, 0, 0, 2, reg), exampleChunk(1, 0, 0, 3, reg)
+	for name, chunks := range map[string][]*format.Chunk{"no chunks": nil, "two heights": {a, b}, "one chunk twice": {a, a}, "wrong order": {exampleChunk(1, 0, 0, 2, reg), a}} {
+		if _, _, err := format.EncodeGroup("nether", chunks, 0); err == nil {
+			t.Errorf("a group with %s was accepted", name)
+		}
+	}
+	if _, err := reg.State(strings.Repeat("a", 1<<16), nil, 0); err == nil {
+		t.Error("a block name of 65536 bytes was accepted")
+	}
+	if _, err := reg.State("a:b", map[string]any{"x": 1.5}, 0); err == nil {
+		t.Error("a block property with a fraction was accepted")
+	}
+}
+
+func TestMemoryLimit(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	var chunks []*format.Chunk
+	for _, p := range must1(format.PlanGroups(square(8))) {
+		chunks = append(chunks, must(format.NewEditor(p[0], p[1], -4, 24, reg).Chunk()))
+	}
+	stored, compressed := must2(format.EncodeGroup("overworld", chunks, 0))
+	if len(stored) > 2000 {
+		t.Fatalf("64 empty chunks take %d bytes", len(stored))
+	}
+	if _, err := format.DecodeGroup(stored, compressed, false, reg, format.Limits{MaxBytes: 4096}); !errors.Is(err, format.ErrDecodeBudget) || errors.Is(err, format.ErrCorrupt) {
+		t.Errorf("small limit: %v", err)
+	}
+	g := must(format.DecodeGroup(stored, compressed, false, reg, format.Limits{MaxBytes: 1 << 20}))
+	if g.Size > 1<<20 {
+		t.Errorf("the group occupies %d bytes, over the limit", g.Size)
+	}
+	w := &format.World{UserData: make([]byte, 1<<20)}
+	stored, compressed = must2(format.EncodeWorld(w, 0))
+	if _, err := format.DecodeWorld(stored, compressed, false, format.Limits{MaxBytes: 1 << 19}); !errors.Is(err, format.ErrDecodeBudget) {
+		t.Errorf("small limit for the world: %v", err)
+	}
+}
+
+// TestSmallFileMuchMemory reads small data that becomes as large as possible and
+// measures the memory.
+func TestSmallFileMuchMemory(t *testing.T) {
+	reg := format.NewRegistry(nil)
+	stone := must(reg.State("minecraft:stone", nil, 0))
+	var list []any
+	for range 100000 {
+		list = append(list, map[string]any{})
+	}
+	bombs := map[string]func(e *format.Editor){
+		"blocks": func(e *format.Editor) {
+			for s := range 24 {
+				check(t, e.SetSection(format.Storage{Section: s - 4}, []*format.State{stone}, nil))
+			}
+		},
+		"entities": func(e *format.Editor) {
+			for i := range 3000 {
+				e.AddEntity(int64(i), map[string]any{})
+			}
+		},
+		"data of a block": func(e *format.Editor) { e.SetBlockEntity(0, 0, 0, map[string]any{"l": list}) },
+	}
+	for name, fill := range bombs {
+		var chunks []*format.Chunk
+		for _, p := range must1(format.PlanGroups(square(8))) {
+			e := format.NewEditor(p[0], p[1], -4, 24, reg)
+			fill(e)
+			chunks = append(chunks, must(e.Chunk()))
+		}
+		stored, compressed := must2(format.EncodeGroup("overworld", chunks, 0))
+		const limit = 4 << 20
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := format.DecodeGroup(stored, compressed, false, reg, format.Limits{MaxBytes: limit})
+		if err == nil && name == "data of a block" {
+			_, err = format.UnmarshalNBT(chunks[0].BlockEntities[0].NBT)
+		}
+		runtime.ReadMemStats(&after)
+		if used := after.TotalAlloc - before.TotalAlloc; !errors.Is(err, format.ErrDecodeBudget) || used > 3*limit {
+			t.Errorf("%s: %d bytes of data took %d MB: %v", name, len(stored), used>>20, err)
+		}
+	}
+}
+
+// TestLongNames reads many files whose blocks and biomes have very long names, which
+// the registry of the server must not remember for ever.
+func TestLongNames(t *testing.T) {
+	reg := format.NewRegistry(nil)
+	used := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := used()
+	for i := range 40 {
+		e := format.NewEditor(0, 0, 0, 1, format.NewRegistry(nil))
+		for j := range 200 {
+			name := fmt.Sprintf("a:%d_%d_%s", i, j, strings.Repeat("x", 30000))
+			e.SetBlock(uint8(j&15), 0, uint8(j>>4), 0, must(reg.State(name, nil, 0)))
+			reg.Biome(name)
+		}
+		stored, compressed := must2(format.EncodeGroup("overworld", []*format.Chunk{must(e.Chunk())}, format.CompressionFast))
+		must(format.DecodeGroup(stored, compressed, false, reg, format.Limits{}))
+	}
+	if n := used() - before; n > 90<<20 {
+		t.Fatalf("%d MB stay in memory", n>>20)
+	}
+	runtime.KeepAlive(reg)
+}
+
+// TestManyEmptyLayers reads a group of two kilobytes that says it has millions of
+// sections.
+func TestManyEmptyLayers(t *testing.T) {
+	uv := func(b []byte, v uint64) []byte { return binary.AppendUvarint(b, v) }
+	b := []byte{0x21, 0x3c, 21, 1, 0}
+	b = uv(uv(uv(b, 4095), 4096), 1) // from section -2048
+	b = append(b, 0, 0)
+	b = append(b, 1, 3, 'a', ':', 'b', 0, 0, 0) // one block, no versions, no biomes
+	b = append(uv(b, 255), bytes.Repeat([]byte{255}, 255*512)...)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := format.DecodeGroup(b, false, false, format.NewRegistry(nil), format.Limits{})
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; !errors.Is(err, format.ErrCorrupt) || used > 4<<20 {
+		t.Fatalf("%d bytes: %v", used, err)
+	}
+}
+
+func must1[T any](v []T) T { return v[0] }
+
+func square(side int32) (out [][2]int32) {
+	for x := range side {
+		for z := range side {
+			out = append(out, [2]int32{x - side/2, z - side/2})
+		}
+	}
+	return out
+}
+
+func TestPlanGroups(t *testing.T) {
+	t.Parallel()
+	for _, side := range []int32{1, 11, 12, 22, 23, 60, 150} {
+		all := square(side)
+		random(uint64(side)).Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+		want := slices.Clone(all)
+		seen := map[[2]int32]bool{}
+		groups := format.PlanGroups(all)
+		for _, g := range groups {
+			if len(g) == 0 || len(g) > format.MaxGroupChunks {
+				t.Fatalf("%d x %d: a group of %d chunks", side, side, len(g))
+			}
+			for i, p := range g {
+				if seen[p] || i > 0 && format.Order(g[i-1][0], g[i-1][1], p[0], p[1]) >= 0 {
+					t.Fatalf("%d x %d: chunk %v is out of order", side, side, p)
+				}
+				seen[p] = true
+			}
+		}
+		if len(seen) != len(want) {
+			t.Fatalf("%d x %d: %d chunks planned", side, side, len(seen))
+		}
+		if most := (len(want)+format.MaxGroupChunks-1)/format.MaxGroupChunks + len(want)/40; len(groups) > most {
+			t.Errorf("%d x %d: %d groups, at most %d expected", side, side, len(groups), most)
+		}
+	}
+}
+
+// TestSplitGroup makes chunks that have too much in common palettes together.
+func TestSplitGroup(t *testing.T) {
+	t.Parallel()
+	reg := format.NewRegistry(nil)
+	var chunks []*format.Chunk
+	for i := range 6 {
+		e := format.NewEditor(int32(i), 0, 0, 5, reg)
+		for j := range 100 {
+			e.SetBiome(uint8(j>>4), 1, uint8(j&15), reg.Biome(fmt.Sprintf("test:biome_%d", i*50+j)))
+		}
+		for at := range 5 * 4096 {
+			e.SetBlock(uint8(at&15), at>>8, uint8(at>>4&15), 0, must(reg.State(fmt.Sprintf("test:%d", i*10000+at), nil, 0)))
+		}
+		chunks = append(chunks, must(e.Chunk()))
+	}
+	chunks = append(chunks, must(format.NewEditor(6, 0, 0, 5, reg).Chunk()), must(format.NewEditor(7, 0, 0, 4, reg).Chunk()))
+	total := 0
+	groups := format.SplitGroup(chunks)
+	for _, g := range groups {
+		total += len(g)
+		stored, compressed := must2(format.EncodeGroup("overworld", g, format.CompressionFast))
+		if back := must(format.DecodeGroup(stored, compressed, false, reg, format.Limits{})); !back.Chunks[0].Equal(g[0]) {
+			t.Error("a chunk changed")
+		}
+	}
+	if total != len(chunks) || len(groups) != 3 {
+		t.Errorf("%d chunks in %d groups, want %d in 3", total, len(groups), len(chunks))
+	}
+}
+
+func TestChunkList(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(40) {
+		r := random(seed)
+		structure := seed%4 == 0
+		var groups []format.ListGroup
+		at := int64(8)
+		for i, positions := range format.PlanGroups(square(1 + int32(r.IntN(50)))) {
+			g := format.ListGroup{Offset: at + int64(r.IntN(3)*r.IntN(5000)), Length: uint32(r.IntN(1 << 20)), Dimension: []string{"overworld", "a:b"}[i&1], Chunks: format.MaxGroupChunks}
+			if structure {
+				g.Dimension = ""
+			}
+			for _, p := range positions {
+				if r.IntN(10) == 0 && len(positions) > 1 {
+					continue // replaced by a later copy
+				}
+				g.Cells = nil
+				_ = p
+			}
+			g.Cells = format.CellsOf(positions)
+			if g.Live() != len(positions) {
+				t.Fatalf("%d chunks in the cells, want %d", g.Live(), len(positions))
+			}
+			var back [][2]int32
+			for _, c := range g.Cells {
+				c.Each(func(x, z int32) { back = append(back, [2]int32{x, z}) })
+			}
+			slices.SortFunc(back, func(a, b [2]int32) int { return format.Order(a[0], a[1], b[0], b[1]) })
+			if !slices.Equal(back, positions) {
+				t.Fatal("the cells name other chunks")
+			}
+			groups = append(groups, g)
+			at = g.Offset + format.FrameHeaderSize + int64(g.Length)
+		}
+		stored, compressed := must2(format.EncodeList(groups, structure))
+		got, err := format.DecodeList(stored, compressed, structure, at, format.Limits{})
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		if !reflect.DeepEqual(got, groups) {
+			t.Fatalf("seed %d: the list changed", seed)
+		}
+		if _, err := format.DecodeList(stored, compressed, structure, at-1, format.Limits{}); !errors.Is(err, format.ErrCorrupt) {
+			t.Errorf("seed %d: a group past the end: %v", seed, err)
+		}
+	}
+}
+
+func TestMapPlaces(t *testing.T) {
+	v := any(map[string]any{"a": []any{format.Pos{1, 2, 3}, int64(5)}, "b": format.Block{1, 2, 3}})
+	got := format.MapPlaces(v, func(p any) any {
+		if b, ok := p.(format.Block); ok {
+			b[0]++
+			return b
+		}
+		return p
+	})
+	want := map[string]any{"a": []any{format.Pos{1, 2, 3}, int64(5)}, "b": format.Block{2, 2, 3}}
+	if !reflect.DeepEqual(got, want) || v.(map[string]any)["b"] != (format.Block{1, 2, 3}) {
+		t.Errorf("got %v from %v", got, v)
+	}
+}
+
+// eachBody calls f with the decompressed frames of the example files.
+func eachBody(f func(group, world []byte, structure bool)) {
+	for _, pattern := range []string{"testdata/*.pile", "testdata/invalid/*.pile"} {
+		for _, path := range must(filepath.Glob(filepath.FromSlash(pattern))) {
+			file, err := store.OpenBytes(must(os.ReadFile(path)), format.Limits{})
+			if err != nil {
+				continue
+			}
+			structure := file.Kind == store.Structure
+			if b, err := format.Decompress(file.WorldData, file.Compressed, 1<<20, format.Limits{}); err == nil {
+				f(nil, b, structure)
+			}
+			for _, g := range file.Groups {
+				stored, compressed, err := g.Read()
+				if err != nil {
+					continue
+				}
+				if b, err := format.Decompress(stored, compressed, 1<<20, format.Limits{}); err == nil {
+					f(b, nil, structure)
 				}
 			}
 		}
 	}
-	// nil and empty are the same absence on the wire.
-	if !bothEmpty(want.Col.BlockEntities, got.Col.BlockEntities) &&
-		!reflect.DeepEqual(want.Col.BlockEntities, got.Col.BlockEntities) {
-		t.Fatalf("column (%d,%d): block entities:\ngot  %#v\nwant %#v",
-			want.X, want.Z, got.Col.BlockEntities, want.Col.BlockEntities)
-	}
-	wantEnts := make([]chunk.Entity, len(want.Col.Entities))
-	for i, e := range want.Col.Entities {
-		data := maps.Clone(e.Data)
-		data["UniqueID"] = e.ID
-		wantEnts[i] = chunk.Entity{ID: e.ID, Data: data}
-	}
-	if !bothEmpty(wantEnts, got.Col.Entities) && !reflect.DeepEqual(wantEnts, got.Col.Entities) {
-		t.Fatalf("column (%d,%d): entities:\ngot  %#v\nwant %#v",
-			want.X, want.Z, got.Col.Entities, wantEnts)
-	}
-	if want.Col.Tick != got.Col.Tick {
-		t.Fatalf("column (%d,%d): tick %d != %d", want.X, want.Z, got.Col.Tick, want.Col.Tick)
-	}
-	if !bothEmpty(want.Col.ScheduledBlocks, got.Col.ScheduledBlocks) &&
-		!reflect.DeepEqual(want.Col.ScheduledBlocks, got.Col.ScheduledBlocks) {
-		t.Fatalf("column (%d,%d): scheduled blocks:\ngot  %#v\nwant %#v",
-			want.X, want.Z, got.Col.ScheduledBlocks, want.Col.ScheduledBlocks)
-	}
-	if !bytes.Equal(want.UserData, got.UserData) {
-		t.Fatalf("column (%d,%d): user data mismatch", want.X, want.Z)
+}
+
+var fuzzLimits = format.Limits{MaxBytes: 32 << 20}
+
+// goodError fails for errors that do not tell what is wrong with the data.
+func goodError(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, format.ErrCorrupt) && !errors.Is(err, format.ErrUnsupported) && !errors.Is(err, format.ErrDecodeBudget) {
+		t.Fatalf("an error of no kind: %v", err)
 	}
 }
 
-// TestDeterminism checks both same-input determinism (two encodes of one
-// world) and canonical stability (encode → decode → encode).
-func TestDeterminism(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-	a := encode(t, d, reg, CompressionDefault)
-	b := encode(t, d, reg, CompressionDefault)
-	if !bytes.Equal(a, b) {
-		t.Fatal("two encodes of the same world differ")
-	}
-	decoded, err := ReadWorld(a, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := encode(t, decoded, reg, CompressionDefault)
-	if !bytes.Equal(a, c) {
-		t.Fatalf("encode→decode→encode changed bytes: %d vs %d", len(a), len(c))
-	}
-}
-
-// TestDedup checks that identical chunks collapse to shared section blobs.
-func TestDedup(t *testing.T) {
-	reg := testRegistry(t)
-	stone := rid(t, reg, block.Stone{})
-
-	d := &WorldData{}
-	for x := range int32(10) {
-		for z := range int32(10) {
-			ch := chunk.New(reg, overworldRange)
-			for bx := range uint8(16) {
-				for bz := range uint8(16) {
-					for y := int16(-64); y < 0; y++ {
-						ch.SetBlock(bx, y, bz, 0, stone)
-					}
+// FuzzGroup reads any bytes as a group. What is accepted must survive being
+// written.
+func FuzzGroup(f *testing.F) {
+	eachBody(func(group, _ []byte, structure bool) {
+		if group != nil {
+			f.Add(group, structure)
+		}
+	})
+	reg := blockRegistry()
+	f.Fuzz(func(t *testing.T, b []byte, structure bool) {
+		g, err := format.DecodeGroup(b, false, structure, reg, fuzzLimits)
+		if err != nil {
+			goodError(t, err)
+			return
+		}
+		for _, c := range g.Chunks {
+			for _, e := range c.Entities {
+				if _, err := format.UnmarshalNBT(e.NBT); err != nil {
+					goodError(t, err)
+					return
 				}
 			}
-			d.Columns = append(d.Columns, Column{X: x, Z: z, Col: &chunk.Column{Chunk: ch}})
+			for _, e := range c.BlockEntities {
+				if _, err := format.UnmarshalNBT(e.NBT); err != nil {
+					goodError(t, err)
+					return
+				}
+			}
+			if !structure {
+				if _, err := c.Column(reg, cube.Range{-64, 319}); err != nil {
+					goodError(t, err)
+				}
+			}
 		}
-	}
-	file := encode(t, d, reg, CompressionDefault)
-	// 100 identical chunks, 4 unique stone sections: everything dedupes.
-	// Uncompressed body would already be tiny; compressed must be well under 4 KiB.
-	if len(file) > 4<<10 {
-		t.Fatalf("dedup ineffective: file is %d bytes", len(file))
-	}
-	got, err := ReadWorld(file, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Columns) != 100 {
-		t.Fatalf("got %d columns, want 100", len(got.Columns))
-	}
-	for _, c := range got.Columns {
-		if g := c.Col.Chunk.Block(5, -10, 5, 0); g != stone {
-			t.Fatalf("column (%d,%d): expected stone, got rid %d", c.X, c.Z, g)
+		stored, compressed, err := format.EncodeGroup(g.Dimension, g.Chunks, format.CompressionNone)
+		if err != nil {
+			t.Fatalf("what was read cannot be written: %v", err)
 		}
-	}
-}
-
-func TestEmptyColumn(t *testing.T) {
-	reg := testRegistry(t)
-	d := &WorldData{Columns: []Column{
-		{X: 5, Z: -5, Col: &chunk.Column{Chunk: chunk.New(reg, overworldRange)}},
-	}}
-	file := encode(t, d, reg, CompressionDefault)
-	got, err := ReadWorld(file, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Columns) != 1 || got.Columns[0].X != 5 || got.Columns[0].Z != -5 {
-		t.Fatalf("empty column did not round trip: %+v", got.Columns)
-	}
-	air := reg.AirRuntimeID()
-	if g := got.Columns[0].Col.Chunk.Block(0, 0, 0, 0); g != air {
-		t.Fatalf("expected air, got rid %d", g)
-	}
-}
-
-func TestReadMeta(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-	file := encode(t, d, reg, CompressionBest)
-	m, err := ReadMeta(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Kind != KindWorld || m.Mode != ModeSolid {
-		t.Fatalf("unexpected kind/mode: %d/%d", m.Kind, m.Mode)
-	}
-	if !bytes.Equal(m.Settings, d.Settings) || !bytes.Equal(m.UserData, d.UserData) {
-		t.Fatal("meta blobs mismatch")
-	}
-}
-
-func TestCorruption(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-	file := encode(t, d, reg, CompressionDefault)
-
-	// Flip a byte in the body: checksum must catch it.
-	bad := bytes.Clone(file)
-	bad[headerSize+10] ^= 0xFF
-	if _, err := ReadWorld(bad, reg); err == nil {
-		t.Fatal("corrupted body accepted")
-	}
-	// Truncated file.
-	if _, err := ReadWorld(file[:headerSize+3], reg); err == nil {
-		t.Fatal("truncated file accepted")
-	}
-	// Bad magic.
-	bad = bytes.Clone(file)
-	bad[0] = 'X'
-	if _, err := ReadWorld(bad, reg); err == nil {
-		t.Fatal("bad magic accepted")
-	}
-}
-
-// FuzzReadWorld asserts the decoder never panics on arbitrary input.
-func FuzzReadWorld(f *testing.F) {
-	reg := testRegistry(f)
-	d := testWorld(f, reg)
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionDefault}); err != nil {
-		f.Fatal(err)
-	}
-	f.Add(buf.Bytes())
-	f.Add([]byte("PILE"))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = ReadWorld(data, reg)
-		_, _ = ReadMeta(data)
+		again, err := format.DecodeGroup(stored, compressed, structure, reg, format.Limits{})
+		if err != nil {
+			t.Fatalf("what was written cannot be read: %v", err)
+		}
+		for i, c := range again.Chunks {
+			if !c.Equal(g.Chunks[i]) || c.Hash() != g.Chunks[i].Hash() {
+				t.Fatalf("chunk %d changed", i)
+			}
+		}
 	})
 }
 
-// TestStoreLight round-trips baked light nibbles.
-func TestStoreLight(t *testing.T) {
-	reg := testRegistry(t)
-	col := buildTestColumn(t, reg, 0, 0)
-	// Bake recognisable light into the chunk.
-	chunk.LightArea([]*chunk.Chunk{col.Col.Chunk}, 0, 0).Fill()
-	d := &WorldData{Columns: []Column{col}}
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionDefault, StoreLight: true}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadWorld(buf.Bytes(), reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wc, gc := col.Col.Chunk, got.Columns[0].Col.Chunk
-	// Compare light on a filled section (y=-64..0 has blocks).
-	for x := range uint8(16) {
-		for z := range uint8(16) {
-			for y := int16(-64); y < 0; y++ {
-				if w, g := wc.SkyLight(x, y, z), gc.SkyLight(x, y, z); w != g {
-					t.Fatalf("sky light at (%d,%d,%d): got %d, want %d", x, y, z, g, w)
-				}
-			}
+func FuzzWorldData(f *testing.F) {
+	eachBody(func(_, world []byte, structure bool) {
+		if world != nil {
+			f.Add(world, structure)
 		}
-	}
-	// Determinism holds with light enabled.
-	var buf2 bytes.Buffer
-	if err := WriteWorld(&buf2, d, reg, Options{Compression: CompressionDefault, StoreLight: true}); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(buf.Bytes(), buf2.Bytes()) {
-		t.Fatal("StoreLight output not deterministic")
-	}
-}
-
-// TestStatsFlag verifies the embedded stats compound.
-func TestStatsFlag(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionDefault, Stats: true}); err != nil {
-		t.Fatal(err)
-	}
-	m, err := ReadMeta(buf.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Flags&FlagStats == 0 || len(m.Stats) == 0 {
-		t.Fatal("stats flag/blob missing")
-	}
-	stats, err := UnmarshalNBT(m.Stats)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats["chunks"] != int64(3) {
-		t.Fatalf("stats chunks = %v (%T), want int64(3)", stats["chunks"], stats["chunks"])
-	}
-	// The full world still decodes with the stats blob present.
-	if _, err := ReadWorld(buf.Bytes(), reg); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestUnknownStateIdentityCollision: two distinct states whose readable form
-// is identical must stay distinct in the palette.
-func TestUnknownStateIdentityCollision(t *testing.T) {
-	a := BlockState{Name: "test:x", Properties: map[string]any{"p": "a,q=b"}}
-	b := BlockState{Name: "test:x", Properties: map[string]any{"p": "a", "q": "b"}}
-	if stateIdentity(a.Name, a.Properties) == stateIdentity(b.Name, b.Properties) {
-		t.Fatal("distinct states share an identity")
-	}
-	bld := newBlockPaletteBuilder(testRegistry(t))
-	ia, ib := bld.addState(a), bld.addState(b)
-	if ia == ib {
-		t.Fatalf("distinct unknown states collapsed to palette index %d", ia)
-	}
-	if again := bld.addState(a); again != ia {
-		t.Fatalf("identical state got two indices: %d and %d", ia, again)
-	}
-}
-
-// TestHeaderAuthentication: the semantic header is covered by the footer
-// hash, so corrupting it is detected rather than silently changing how the
-// file decodes.
-func TestHeaderAuthentication(t *testing.T) {
-	reg := testRegistry(t)
-	file := encode(t, testWorld(t, reg), reg, CompressionNone)
-
-	for _, tc := range []struct {
-		name   string
-		offset int
-	}{
-		{"blockVersion", 12},
-		{"flags", 8},
-		{"kind", 6},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bad := bytes.Clone(file)
-			bad[tc.offset] ^= 0x01
-			if _, err := ReadWorld(bad, reg); err == nil {
-				t.Fatal("corrupted header accepted")
-			}
-		})
-	}
-
-	// The footer's own control words are covered too.
-	t.Run("footer control word", func(t *testing.T) {
-		bad := bytes.Clone(file)
-		bad[len(bad)-footerSize+24] ^= 0x01 // generation
-		if _, err := ReadWorld(bad, reg); err == nil {
-			t.Fatal("corrupted footer control word accepted")
+	})
+	f.Fuzz(func(t *testing.T, b []byte, structure bool) {
+		w, err := format.DecodeWorld(b, false, structure, fuzzLimits)
+		if err != nil {
+			goodError(t, err)
+			return
+		}
+		stored, compressed, err := format.EncodeWorld(w, format.CompressionNone)
+		if err != nil {
+			t.Fatalf("what was read cannot be written: %v", err)
+		}
+		again, err := format.DecodeWorld(stored, compressed, structure, format.Limits{})
+		if err != nil {
+			t.Fatalf("what was written cannot be read: %v", err)
+		}
+		if b, _ := must2(format.EncodeWorld(again, format.CompressionNone)); !bytes.Equal(b, stored) {
+			t.Fatal("the world data changed")
 		}
 	})
 }
 
-// TestSolidFooterMustBeZero: solid files have exactly one valid encoding of
-// their unused footer words.
-func TestSolidFooterMustBeZero(t *testing.T) {
-	reg := testRegistry(t)
-	file := encode(t, testWorld(t, reg), reg, CompressionNone)
-	bad := bytes.Clone(file)
-	// Set the generation word and repair the hash: still invalid, because the
-	// field is required to be zero.
-	binary.LittleEndian.PutUint64(bad[len(bad)-footerSize+24:], 7)
-	body := bad[headerSize : len(bad)-footerSize]
-	binary.LittleEndian.PutUint64(bad[len(bad)-footerSize:],
-		checkpointHash(bad[:headerSize], body, bad[len(bad)-footerSize+8:]))
-	if _, err := ReadWorld(bad, reg); err == nil {
-		t.Fatal("non-zero solid footer control word accepted")
+func FuzzList(f *testing.F) {
+	groups := []format.ListGroup{
+		{Offset: 8, Length: 90, Dimension: "overworld", Chunks: 3, Cells: []format.Cell{{X: -1, Z: 0, Mask: 6}}},
+		{Offset: 200, Length: 5, Dimension: "nether", Chunks: 64, Cells: []format.Cell{{Mask: math.MaxUint64}}},
 	}
-}
-
-// TestContentHashSemantics: derived and advisory content must not change a
-// world's identity, and header state that changes decoding must.
-func TestContentHashSemantics(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-
-	plain := encode(t, d, reg, CompressionNone)
-	base, err := ContentHash(plain, reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, opts := range []Options{
-		{Compression: CompressionBest},
-		{Compression: CompressionNone, Stats: true},
-		{Compression: CompressionNone, StoreLight: true},
-	} {
-		var buf bytes.Buffer
-		if err := WriteWorld(&buf, d, reg, opts); err != nil {
-			t.Fatal(err)
-		}
-		got, err := ContentHash(buf.Bytes(), reg)
+	b, compressed := must2(format.EncodeList(groups, false))
+	f.Add(must(format.Decompress(b, compressed, 1<<20, format.Limits{})), false)
+	f.Add([]byte{0, 0}, true)
+	f.Fuzz(func(t *testing.T, b []byte, structure bool) {
+		const end = 1 << 20
+		l, err := format.DecodeList(b, false, structure, end, fuzzLimits)
 		if err != nil {
-			t.Fatal(err)
+			goodError(t, err)
+			return
 		}
-		if got != base {
-			t.Fatalf("content hash changed for %+v: derived/advisory content must not affect identity", opts)
-		}
-	}
-}
-
-// TestLightOnAirSections: dragonfly's lighting pass fills block-absent
-// sections with sky light, so StoreLight must be able to carry it.
-func TestLightOnAirSections(t *testing.T) {
-	reg := testRegistry(t)
-	ch := chunk.New(reg, cube.Range{-64, 319})
-	stone, _ := reg.StateToRuntimeID("minecraft:stone", map[string]any{})
-	for x := range uint8(16) {
-		for z := range uint8(16) {
-			ch.SetBlock(x, -64, z, 0, stone)
-		}
-	}
-	chunk.LightArea([]*chunk.Chunk{ch}, 0, 0).Fill()
-
-	d := &WorldData{Columns: []Column{{X: 0, Z: 0, Col: &chunk.Column{Chunk: ch}}}}
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionNone, StoreLight: true}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadWorld(buf.Bytes(), reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gc := got.Columns[0].Col.Chunk
-	// A high, block-free section must keep its sky light.
-	for _, y := range []int16{100, 200, 300} {
-		if w, g := ch.SkyLight(0, y, 0), gc.SkyLight(0, y, 0); w != g {
-			t.Fatalf("sky light at y=%d: got %d, want %d (air-section light lost)", y, g, w)
-		}
-	}
-	if ch.SkyLight(0, 300, 0) == 0 {
-		t.Skip("no sky light produced; nothing to assert")
-	}
-}
-
-// TestEmptyNBTListCanonical: an empty list must encode identically whatever
-// typed slice it came from, and only TAG_End is a valid element type.
-func TestEmptyNBTListCanonical(t *testing.T) {
-	forms := []any{[]string{}, []int32{}, []int64{}, []float32{}, []any{}, []map[string]any{}}
-	var first []byte
-	for i, v := range forms {
-		enc, err := marshalNBT(map[string]any{"empty": v})
+		stored, compressed, err := format.EncodeList(l, structure)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("what was read cannot be written: %v", err)
 		}
-		if i == 0 {
-			first = enc
-		} else if !bytes.Equal(enc, first) {
-			t.Fatalf("empty %T encoded differently from the first form", v)
+		again, err := format.DecodeList(stored, compressed, structure, end, format.Limits{})
+		if err != nil || len(again) != len(l) || len(l) > 0 && !reflect.DeepEqual(again, l) {
+			t.Fatalf("the list changed: %v", err)
 		}
-		m, err := unmarshalNBT(enc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		again, err := marshalNBT(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(enc, again) {
-			t.Fatalf("empty %T is not stable across a round trip", v)
-		}
-	}
-	// An empty list declaring a concrete element type is not canonical.
-	bad := []byte{0x0a, 0, 0, 0x09, 0x05, 0, 'e', 'm', 'p', 't', 'y', 0x08, 0, 0, 0, 0, 0}
-	if err := validateNBT(bad); err == nil {
-		t.Fatal("empty list with a concrete element type accepted")
-	}
+	})
 }
 
-// TestRejectsUndefinedLightFlags: reserved light-flag bits and empty light
-// entries are second encodings and must be rejected.
-func TestRejectsUndefinedLightFlags(t *testing.T) {
-	reg := testRegistry(t)
-	d := testWorld(t, reg)
-	var buf bytes.Buffer
-	if err := WriteWorld(&buf, d, reg, Options{Compression: CompressionNone, StoreLight: true}); err != nil {
-		t.Fatal(err)
-	}
-	file := buf.Bytes()
-	if _, err := ReadWorld(file, reg); err != nil {
-		t.Fatal(err)
-	}
-	// Every light entry in this file carries both arrays (flags 0x03). Set a
-	// reserved bit on the first one and re-hash so only the rule under test
-	// can reject it.
-	body := file[headerSize : len(file)-footerSize]
-	i := bytes.IndexByte(body, 0x03)
-	for ; i >= 0 && i < len(body); i++ {
-		if body[i] != 0x03 {
-			continue
+func FuzzNBT(f *testing.F) {
+	f.Add(must(format.MarshalNBT(map[string]any{
+		"a": uint8(1), "b": int16(2), "c": int32(3), "d": int64(4), "e": float32(5), "f": 6.0, "g": "text",
+		"h": []any{int32(1)}, "i": map[string]any{"x": []any{}}, "j": [2]uint8{1, 2}, "k": [1]int32{7}, "l": [1]int64{8},
+	})))
+	f.Add([]byte{10, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		m, err := format.UnmarshalNBT(b)
+		if err != nil {
+			goodError(t, err)
+			return
 		}
-		body[i] = 0x07 // reserved bit 2 set
-		rehashSolid(file)
-		if _, err := ReadWorld(file, reg); err != nil {
-			return // rejected, as required
+		again, err := format.MarshalNBT(m)
+		if err != nil {
+			t.Fatalf("what was read cannot be written: %v", err)
 		}
-		body[i] = 0x03 // restore and keep looking
-		rehashSolid(file)
-	}
-	t.Skip("could not locate a light flags byte to corrupt")
-}
-
-// rehashSolid recomputes a solid file's checkpoint hash in place, so a
-// deliberate edit is rejected by the rule under test rather than by the
-// integrity check.
-func rehashSolid(file []byte) {
-	header := file[:headerSize]
-	payload := file[headerSize : len(file)-footerSize]
-	footer := file[len(file)-footerSize:]
-	binary.LittleEndian.PutUint64(footer[0:8], CheckpointHash(header, payload, footer[8:]))
+		if !bytes.Equal(again, b) {
+			t.Fatalf("NBT changed:\n%x\n%x", b, again)
+		}
+	})
 }

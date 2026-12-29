@@ -1,494 +1,102 @@
 package pile
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 
+	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 )
 
-// benchSizes are the world sizes the provider scaling benchmarks cover:
-// a single column (fixed overhead), a small arena, and a big world.
-var benchSizes = []int{1, 100, 10000}
-
-// benchStore fills a provider with n columns laid out as a 100-wide strip.
-func benchStore(b *testing.B, p *Provider, n int) {
-	b.Helper()
-	reg := testRegistry(b)
-	for i := range int32(n) {
-		if err := p.StoreColumn(world.ChunkPos{i % 100, i / 100}, world.Overworld, scaleColumn(reg, i)); err != nil {
-			b.Fatal(err)
-		}
+// benchWorld makes a map with hills, so that it is neither empty nor noise.
+// PILE_BENCH_WORLD names a real one to use instead.
+func benchWorld(b *testing.B) string {
+	if path := os.Getenv("PILE_BENCH_WORLD"); path != "" {
+		return path
 	}
+	path := filepath.Join(b.TempDir(), "world.pile")
+	bld := NewBuilder(nil, world.Overworld.Range())
+	r := rand.New(rand.NewPCG(1, 2))
+	bld.Fill(cube.Pos{0, 0, 0}, cube.Pos{191, 40, 191}, block.Stone{})
+	for range 3000 {
+		x, y, z := r.IntN(180), 41+r.IntN(40), r.IntN(180)
+		bl := []world.Block{block.Dirt{}, block.Grass{}, block.Sand{}, block.Planks{Wood: block.OakWood()}, block.Glass{}}[r.IntN(5)]
+		bld.Fill(cube.Pos{x, y, z}, cube.Pos{x + r.IntN(8), y + r.IntN(4), z + r.IntN(8)}, bl)
+	}
+	check(b, bld.Save(path))
+	return path
 }
 
-// benchWorldDir writes an n-column world into a fresh directory and returns
-// its path. opts configure the provider that writes it.
-func benchWorldDir(b *testing.B, n int, opts ...Option) string {
-	b.Helper()
-	dir := b.TempDir()
-	p, err := Open(dir, opts...)
-	if err != nil {
-		b.Fatal(err)
-	}
-	benchStore(b, p, n)
-	if err := p.Close(); err != nil {
-		b.Fatal(err)
-	}
-	return dir
-}
-
-// benchArena builds an in-memory 4x4-chunk world of stone, the source for the
-// structure benchmarks.
-func benchArena(b *testing.B) *Provider {
-	b.Helper()
-	reg := testRegistry(b)
-	p := NewMemory()
-	for x := range int32(4) {
-		for z := range int32(4) {
-			if err := p.StoreColumn(world.ChunkPos{x, z}, world.Overworld, scaleColumn(reg, x*4+z)); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-	return p
-}
-
-// benchRegion is the 64x64x64 block box the structure benchmarks work on.
-var benchRegionLo, benchRegionHi = cube.Pos{0, -64, 0}, cube.Pos{63, -1, 63}
-
-// benchExtract extracts benchRegion from a fresh arena.
-func benchExtract(b *testing.B) *Structure {
-	b.Helper()
-	p := benchArena(b)
-	defer p.Close()
-	s, err := ExtractStructure(p, world.Overworld, benchRegionLo, benchRegionHi)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return s
-}
-
-// sink keeps results of benchmarks whose work is otherwise dead.
-var sink *chunk.Column
-
-// BenchmarkProviderStoreColumn measures the dragonfly Provider write path for
-// a solid world: deep copy, safe compaction, filters, map insert. Every chunk
-// the server unloads pays this.
-func BenchmarkProviderStoreColumn(b *testing.B) {
-	b.ReportAllocs()
-	reg := testRegistry(b)
-	p := NewMemory()
-	defer p.Close()
-	col := testColumn(b, reg)
-	b.ResetTimer()
+// BenchmarkOpen opens a world without reading its chunks.
+func BenchmarkOpen(b *testing.B) {
+	path := benchWorld(b)
 	for b.Loop() {
-		if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
-			b.Fatal(err)
-		}
+		check(b, must(Open(path, ReadOnly())).Close())
 	}
 }
 
-// BenchmarkProviderLoadColumn measures the dragonfly Provider read path for a
-// solid world: the column is already in memory, so this is the deep copy the
-// isolation guarantee costs.
-func BenchmarkProviderLoadColumn(b *testing.B) {
-	b.ReportAllocs()
-	reg := testRegistry(b)
-	p := NewMemory()
-	defer p.Close()
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(b, reg, world.ChunkPos{0, 0})); err != nil {
-		b.Fatal(err)
-	}
-	b.ResetTimer()
+// BenchmarkLoadAll opens a world and loads every chunk.
+func BenchmarkLoadAll(b *testing.B) {
+	path := benchWorld(b)
 	for b.Loop() {
-		col, err := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-		if err != nil {
-			b.Fatal(err)
-		}
-		sink = col
-	}
-}
-
-// BenchmarkProviderStoreColumnAppend measures the same write path in append
-// mode, where the column is encoded and appended to the file immediately
-// instead of being parked in a map.
-func BenchmarkProviderStoreColumnAppend(b *testing.B) {
-	b.ReportAllocs()
-	reg := testRegistry(b)
-	p, err := Open(b.TempDir(), AppendMode())
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer p.Close()
-	col := testColumn(b, reg)
-	b.ResetTimer()
-	for b.Loop() {
-		if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkProviderLoadColumnCached measures an append-mode load that hits the
-// column LRU: no frame decode, only the copy handed to the caller.
-func BenchmarkProviderLoadColumnCached(b *testing.B) {
-	b.ReportAllocs()
-	dir := benchWorldDir(b, 16, AppendMode())
-	p, err := Open(dir, AppendMode(), CacheColumns(64))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer p.Close()
-	if _, err := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld); err != nil {
-		b.Fatal(err) // prime the cache
-	}
-	b.ResetTimer()
-	for b.Loop() {
-		col, err := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-		if err != nil {
-			b.Fatal(err)
-		}
-		sink = col
-	}
-}
-
-// BenchmarkProviderLoadColumnUncached measures the same load with caching off,
-// so every call decodes the record from the file. The gap against
-// BenchmarkProviderLoadColumnCached is what CacheColumns buys.
-func BenchmarkProviderLoadColumnUncached(b *testing.B) {
-	b.ReportAllocs()
-	dir := benchWorldDir(b, 16, AppendMode())
-	p, err := Open(dir, AppendMode(), CacheColumns(0))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer p.Close()
-	b.ResetTimer()
-	for b.Loop() {
-		col, err := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-		if err != nil {
-			b.Fatal(err)
-		}
-		sink = col
-	}
-}
-
-// BenchmarkProviderSave measures a full solid save across world sizes: encode
-// every column, write a temp file, fsync, rename, fsync the directory.
-func BenchmarkProviderSave(b *testing.B) {
-	reg := testRegistry(b)
-	for _, n := range benchSizes {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			p, err := Open(b.TempDir())
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer p.Close()
-			benchStore(b, p, n)
-			b.ResetTimer()
-			for b.Loop() {
-				// A save with nothing dirty is a no-op, so dirty one column.
-				b.StopTimer()
-				if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, scaleColumn(reg, 0)); err != nil {
-					b.Fatal(err)
-				}
-				b.StartTimer()
-				if err := p.Save(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkProviderOpen measures loading a solid world from disk across world
-// sizes: the whole file is read and every column decoded up front.
-func BenchmarkProviderOpen(b *testing.B) {
-	for _, n := range benchSizes {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			dir := benchWorldDir(b, n)
-			b.ResetTimer()
-			for b.Loop() {
-				p, err := Open(dir, ReadOnly())
-				if err != nil {
-					b.Fatal(err)
-				}
-				if err := p.Close(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkProviderOpenAppend measures the append-mode open: the directory and
-// palettes are read, chunk data is not. Compare against BenchmarkProviderOpen
-// at the same size to see what append mode saves at startup.
-func BenchmarkProviderOpenAppend(b *testing.B) {
-	for _, n := range benchSizes {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			dir := benchWorldDir(b, n, AppendMode())
-			b.ResetTimer()
-			for b.Loop() {
-				p, err := Open(dir, AppendMode(), ReadOnly())
-				if err != nil {
-					b.Fatal(err)
-				}
-				if err := p.Close(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkProviderSaveAppend measures an append-mode save: a checkpoint over
-// an already-appended world. The allocation count barely grows with the world,
-// but the bytes do, because a checkpoint rewrites the directory.
-func BenchmarkProviderSaveAppend(b *testing.B) {
-	reg := testRegistry(b)
-	for _, n := range []int{100, 10000} {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			b.ReportAllocs()
-			p, err := Open(b.TempDir(), AppendMode())
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer p.Close()
-			benchStore(b, p, n)
-			b.ResetTimer()
-			for b.Loop() {
-				b.StopTimer()
-				if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, scaleColumn(reg, 0)); err != nil {
-					b.Fatal(err)
-				}
-				b.StartTimer()
-				if err := p.Save(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-// BenchmarkProviderColumns measures iterating a dimension, the path offline
-// tooling (conversion, export, backup) takes. Every column is deep copied.
-func BenchmarkProviderColumns(b *testing.B) {
-	b.ReportAllocs()
-	p := NewMemory()
-	defer p.Close()
-	benchStore(b, p, 100)
-	b.ResetTimer()
-	for b.Loop() {
-		n := 0
-		for _, col := range p.Columns(world.Overworld) {
-			sink = col
-			n++
-		}
-		if n != 100 {
-			b.Fatalf("iterated %d columns, want 100", n)
-		}
-	}
-}
-
-// BenchmarkCloneColumn measures the deep copy alone. Both StoreColumn and
-// LoadColumn pay it once per call, so it bounds how cheap they can ever be.
-func BenchmarkCloneColumn(b *testing.B) {
-	b.ReportAllocs()
-	reg := testRegistry(b)
-	col := testColumn(b, reg)
-	b.ResetTimer()
-	for b.Loop() {
-		sink = cloneColumn(col)
-	}
-}
-
-// BenchmarkStructureExtract measures copying a 64x64x64 region out of a world
-// into a structure: the capture half of the template workflow.
-func BenchmarkStructureExtract(b *testing.B) {
-	b.ReportAllocs()
-	p := benchArena(b)
-	defer p.Close()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := ExtractStructure(p, world.Overworld, benchRegionLo, benchRegionHi); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkStructurePaste measures writing that structure back into a world,
-// the operation an arena reset performs between rounds.
-func BenchmarkStructurePaste(b *testing.B) {
-	b.ReportAllocs()
-	s := benchExtract(b)
-	dst := NewMemory()
-	defer dst.Close()
-	b.ResetTimer()
-	for b.Loop() {
-		if err := s.PasteInto(dst, world.Overworld, cube.Pos{0, 0, 0}); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkStructureRotate measures the block-state aware rotation, which
-// rewrites every cell and re-resolves rotatable states.
-func BenchmarkStructureRotate(b *testing.B) {
-	b.ReportAllocs()
-	s := benchExtract(b)
-	b.ResetTimer()
-	for b.Loop() {
-		if s.Rotate(1) == nil {
-			b.Fatal("rotate returned nil")
-		}
-	}
-}
-
-// BenchmarkStructureSave measures encoding a structure to disk.
-func BenchmarkStructureSave(b *testing.B) {
-	b.ReportAllocs()
-	s := benchExtract(b)
-	path := filepath.Join(b.TempDir(), "bench.pile")
-	b.ResetTimer()
-	for b.Loop() {
-		if err := s.Save(path); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkStructureLoad measures reading a structure back, the cost a
-// StructureLibrary pays per entry at startup.
-func BenchmarkStructureLoad(b *testing.B) {
-	b.ReportAllocs()
-	s := benchExtract(b)
-	path := filepath.Join(b.TempDir(), "bench.pile")
-	if err := s.Save(path); err != nil {
-		b.Fatal(err)
-	}
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := LoadStructure(path); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkMoveWorldFast measures the chunk-aligned move: columns are re-keyed
-// and the files rewritten, but no block is touched.
-func BenchmarkMoveWorldFast(b *testing.B) {
-	b.ReportAllocs()
-	dir := benchWorldDir(b, 100)
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := MoveWorld(dir, MoveOptions{Offset: cube.Pos{16, 0, 0}}); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkMoveWorldSlow measures the general move: the offset straddles chunk
-// metadata, so every block, biome and entry is read and rewritten into freshly
-// allocated destination columns.
-func BenchmarkMoveWorldSlow(b *testing.B) {
-	b.ReportAllocs()
-	dir := benchWorldDir(b, 100)
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := MoveWorld(dir, MoveOptions{Offset: cube.Pos{1, 0, 1}}); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// benchAppendWorld builds an append-mode world holding n columns and returns a
-// freshly opened provider over it.
-func benchAppendWorld(b *testing.B, n int, opts ...Option) *Provider {
-	b.Helper()
-	reg := testRegistry(b)
-	dir := b.TempDir()
-	p, err := Open(dir, append([]Option{AppendMode()}, opts...)...)
-	if err != nil {
-		b.Fatal(err)
-	}
-	col := testColumn(b, reg)
-	for i := range int32(n) {
-		if err := p.StoreColumn(world.ChunkPos{i, 0}, world.Overworld, col); err != nil {
-			b.Fatal(err)
-		}
-	}
-	if err := p.Save(); err != nil {
-		b.Fatal(err)
-	}
-	return p
-}
-
-// BenchmarkColumnsFirst measures what an append-mode Columns iteration costs to
-// produce its first result. Callers that stop early (a bounding box that has
-// seen enough, a search) must not pay for the whole dimension.
-func BenchmarkColumnsFirst(b *testing.B) {
-	b.ReportAllocs()
-	p := benchAppendWorld(b, 64)
-	defer p.Close()
-	b.ResetTimer()
-	for b.Loop() {
-		for range p.Columns(world.Overworld) {
-			break
-		}
-		if err := p.IterError(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkColumnsAll measures a full append-mode iteration, which must not
-// regress when the first result gets cheaper.
-func BenchmarkColumnsAll(b *testing.B) {
-	b.ReportAllocs()
-	p := benchAppendWorld(b, 64)
-	defer p.Close()
-	b.ResetTimer()
-	for b.Loop() {
+		p := must(Open(path, ReadOnly()))
 		n := 0
 		for range p.Columns(world.Overworld) {
 			n++
 		}
-		if err := p.IterError(); err != nil {
-			b.Fatal(err)
+		if n == 0 {
+			b.Fatal("no chunks")
 		}
-		if n != 64 {
-			b.Fatalf("iterated %d columns", n)
-		}
+		check(b, p.Close())
 	}
 }
 
-// BenchmarkStoreAppendSpread stores across a wide spread of positions. The
-// per-chunk metadata the provider keeps between stores is bounded, so the
-// resident cost must not grow with the number of positions ever touched.
-func BenchmarkStoreAppendSpread(b *testing.B) {
-	b.ReportAllocs()
-	reg := testRegistry(b)
-	dir := b.TempDir()
-	p, err := Open(dir, AppendMode())
-	if err != nil {
-		b.Fatal(err)
-	}
+// BenchmarkLoadColumn loads chunks that are in memory already.
+func BenchmarkLoadColumn(b *testing.B) {
+	p := must(Open(benchWorld(b), ReadOnly()))
 	defer p.Close()
-	col := testColumn(b, reg)
-	x := int32(0)
-	b.ResetTimer()
+	positions := p.In(world.Overworld).Positions()
+	i := 0
 	for b.Loop() {
-		if err := p.StoreColumn(world.ChunkPos{x, x}, world.Overworld, col); err != nil {
-			b.Fatal(err)
-		}
-		x++
+		must(p.LoadColumn(positions[i%len(positions)], world.Overworld))
+		i++
+	}
+}
+
+func BenchmarkStoreColumn(b *testing.B) {
+	p := NewMemory()
+	defer p.Close()
+	from := must(Open(benchWorld(b), ReadOnly()))
+	defer from.Close()
+	pos := from.In(world.Overworld).Positions()[0]
+	col := must(from.LoadColumn(pos, world.Overworld))
+	for b.Loop() {
+		check(b, p.StoreColumn(pos, world.Overworld, col))
+	}
+}
+
+// BenchmarkSave changes some chunks of a world and saves it.
+func BenchmarkSave(b *testing.B) {
+	for _, n := range []int{1, 32} {
+		b.Run(fmt.Sprintf("%d_chunks", n), func(b *testing.B) {
+			src := must(os.ReadFile(benchWorld(b)))
+			path := filepath.Join(b.TempDir(), "w.pile")
+			check(b, os.WriteFile(path, src, 0o644))
+			p := must(Open(path))
+			defer p.Close()
+			positions := p.In(world.Overworld).Positions()
+			i := 0
+			for b.Loop() {
+				i++
+				for _, pos := range positions[:n] {
+					check(b, p.SetChunkUserData(pos, world.Overworld, fmt.Append(nil, i)))
+				}
+				check(b, p.Save())
+			}
+		})
 	}
 }

@@ -1,88 +1,42 @@
 package pile
 
-import (
-	"github.com/df-mc/dragonfly/server/world"
-)
+import "slices"
 
-// NewMemory creates a provider with no backing files: a pure in-memory world.
-// Save and Close are no-ops; use SaveAs to write it to disk explicitly.
-func NewMemory(opts ...Option) *Provider {
-	conf := defaultConfig()
-	for _, o := range opts {
-		o(&conf)
-	}
-	conf.registry.Finalize()
-	return &Provider{
-		conf:     conf,
-		settings: defaultSettings(),
-		dims:     map[int]*dimState{},
-	}
-}
-
-// Template is a shared, read-only base world from which any number of
-// independent instances can be created. An instance only holds the columns it
-// modified.
+// Template is a map that any number of worlds can be started from without
+// loading it again. Every instance keeps only the chunks it changed.
 type Template struct {
 	p *Provider
 }
 
-// OpenTemplate opens a world directory as a read-only template.
-func OpenTemplate(dir string, opts ...Option) (*Template, error) {
-	opts = append(opts, ReadOnly())
-	p, err := Open(dir, opts...)
+// OpenTemplate opens a world as a template. The file is never written.
+func OpenTemplate(path string, opts ...Option) (*Template, error) {
+	p, err := Open(path, append(slices.Clone(opts), ReadOnly())...)
 	if err != nil {
 		return nil, err
 	}
 	return &Template{p: p}, nil
 }
 
-// Provider returns the template's own read-only provider, for serving the
-// template world directly.
+// Provider returns the read-only world of the template itself.
 func (t *Template) Provider() *Provider { return t.p }
 
-// Instance creates an in-memory provider backed by the template. Loads fall
-// through to the template until a column is stored; stores stay in the instance.
-// Close discards it; SaveAs persists it as a new world. Options configure the
-// instance.
+// Instance returns a new world with the content of the template. It is only in
+// memory: Close drops its changes, and SaveAs keeps them as a new world.
+//
+// The options are those of the instance. Its block registry is always that of
+// the template.
 func (t *Template) Instance(opts ...Option) *Provider {
-	p := NewMemory(opts...)
-	p.base = t.p
-
+	p := newProvider(append(slices.Clone(opts), Registry(t.p.conf.blocks)))
+	p.base, p.reg = t.p, t.p.reg
 	t.p.mu.Lock()
 	settings := t.p.settings
-	p.settingsExtra = deepCopyCompound(t.p.settingsExtra)
-	p.userData = cloneBytes(t.p.userData)
+	p.userData, p.markers, p.extra = t.p.userData, t.p.markers, t.p.extra
+	p.loaded = t.p.loaded
 	t.p.mu.Unlock()
-	// Without t.p.mu: cloning takes the settings' own mutex. See
-	// lockWithSettings.
-	p.settings = cloneSettings(settings)
+	p.settings = cloneSettings(settings) // takes a mutex, see contents
 	return p
 }
 
-// Close closes the underlying provider. Close it after its instances: once an
-// append-mode template is closed, loads that fall through to it return ErrClosed.
+// Close closes the template. Close all instances first: they can no longer read
+// chunks from it.
 func (t *Template) Close() error { return t.p.Close() }
-
-// cloneSettings copies a world.Settings field by field, since it embeds a mutex.
-// The source is locked against dragonfly's tick loop, so callers must not hold
-// p.mu.
-func cloneSettings(s *world.Settings) *world.Settings {
-	s.Lock()
-	defer s.Unlock()
-	return &world.Settings{
-		Name:               s.Name,
-		Spawn:              s.Spawn,
-		Time:               s.Time,
-		TimeCycle:          s.TimeCycle,
-		RainTime:           s.RainTime,
-		Raining:            s.Raining,
-		ThunderTime:        s.ThunderTime,
-		Thundering:         s.Thundering,
-		WeatherCycle:       s.WeatherCycle,
-		RequiredSleepTicks: s.RequiredSleepTicks,
-		CurrentTick:        s.CurrentTick,
-		DefaultGameMode:    s.DefaultGameMode,
-		Difficulty:         s.Difficulty,
-		TickRange:          s.TickRange,
-	}
-}

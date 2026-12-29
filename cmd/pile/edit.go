@@ -5,282 +5,538 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/oriumgames/pile"
+	"github.com/oriumgames/pile/format"
 )
 
-// editData is what pile edit puts in front of the editor: a world's metadata,
-// without chunks. Every field is always present, so the reader can see what can
-// be changed; null means the world has none. UserDataBase64 is the exception:
-// it appears only when the blob is not JSON, because two keys for one value
-// would invite setting both.
-type editData struct {
-	Settings exportSettings `json:"settings"`
-
-	// UserData is the world's metadata blob: inline when it is valid JSON,
-	// base64 otherwise.
+// worldData is everything in a world but its chunks, as text.
+type worldData struct {
+	Settings settings     `json:"settings"`
+	Markers  []markerJSON `json:"markers"`
+	// UserData is the user data if that is JSON itself. If not, it is in
+	// UserDataBase64.
 	UserData       json.RawMessage `json:"userData"`
 	UserDataBase64 string          `json:"userDataBase64,omitempty"`
 }
 
-func cmdEdit(args []string) error {
-	fs := flag.NewFlagSet("edit", flag.ContinueOnError)
-	print := fs.Bool("print", false, "write the JSON to stdout and make no changes")
-	apply := fs.String("apply", "", "read the JSON from this file instead of opening an editor")
-	noBackup := fs.Bool("no-backup", false, "skip the snapshot taken before writing")
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile edit [--print] [--apply file.json] [--no-backup] [--max-decoded n] <world>")
-	}
-	dir := fs.Arg(0)
-	// pile.Open also creates worlds, so it does not fail on a directory holding
-	// none. Without this check a mistyped path would show, and --apply would
-	// write, a default world.
-	if !pile.IsPile(dir) {
-		return fmt.Errorf("%s holds no pile world (no .pile files)", dir)
-	}
-
-	p, err := pile.Open(dir, append(limit.providerOpts(), pile.ReadOnly())...)
-	if err != nil {
-		return err
-	}
-	before := readEditData(p)
-	_ = p.Close()
-
-	original, err := json.MarshalIndent(before, "", "  ")
-	if err != nil {
-		return err
-	}
-	original = append(original, '\n')
-	if *print {
-		_, err := os.Stdout.Write(original)
-		return err
-	}
-
-	edited := original
-	if *apply != "" {
-		if edited, err = os.ReadFile(*apply); err != nil {
-			return err
-		}
-	} else if edited, err = editInEditor(original); err != nil {
-		return err
-	}
-
-	if bytes.Equal(bytes.TrimSpace(original), bytes.TrimSpace(edited)) {
-		fmt.Println("no changes")
-		return nil
-	}
-	var after editData
-	dec := json.NewDecoder(bytes.NewReader(edited))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&after); err != nil {
-		// Keep the edit, so that a typo costs only fixing the typo.
-		kept := filepath.Join(os.TempDir(), "pile-edit-failed.json")
-		if werr := os.WriteFile(kept, edited, 0o600); werr == nil {
-			return fmt.Errorf("%w\nyour edit was kept at %s; fix it and re-run with --apply %s", err, kept, kept)
-		}
-		return err
-	}
-
-	return applyEditData(dir, after, before, *noBackup, limit)
+type settings struct {
+	Name               string `json:"name"`
+	Spawn              [3]int `json:"spawn"`
+	Time               int64  `json:"time"`
+	TimeCycle          bool   `json:"timeCycle"`
+	WeatherCycle       bool   `json:"weatherCycle"`
+	RainTime           int64  `json:"rainTime"`
+	Raining            bool   `json:"raining"`
+	ThunderTime        int64  `json:"thunderTime"`
+	Thundering         bool   `json:"thundering"`
+	RequiredSleepTicks int64  `json:"requiredSleepTicks"`
+	CurrentTick        int64  `json:"currentTick"`
+	GameMode           int    `json:"defaultGameMode"`
+	Difficulty         int    `json:"difficulty"`
+	TickRange          int32  `json:"tickRange"`
 }
 
-// readEditData collects a world's metadata into the editable form.
-func readEditData(p *pile.Provider) editData {
-	d := editData{Settings: exportSettingsOf(p.Settings())}
-	if ud := p.UserData(); len(ud) > 0 {
-		if json.Valid(ud) {
-			d.UserData = ud
-		} else {
-			d.UserDataBase64 = base64.StdEncoding.EncodeToString(ud)
-		}
+func settingsOf(s *world.Settings) settings {
+	s.Lock()
+	defer s.Unlock()
+	mode, _ := world.GameModeID(s.DefaultGameMode)
+	difficulty, _ := world.DifficultyID(s.Difficulty)
+	return settings{
+		Name: s.Name, Spawn: s.Spawn, Time: s.Time, TimeCycle: s.TimeCycle, WeatherCycle: s.WeatherCycle,
+		RainTime: s.RainTime, Raining: s.Raining, ThunderTime: s.ThunderTime, Thundering: s.Thundering,
+		RequiredSleepTicks: s.RequiredSleepTicks, CurrentTick: s.CurrentTick,
+		GameMode: mode, Difficulty: difficulty, TickRange: s.TickRange,
 	}
-	if len(d.UserData) == 0 {
-		// Explicit null rather than {}: an empty object is a stored two-byte
-		// blob, not the absence of one.
-		d.UserData = json.RawMessage("null")
+}
+
+func (e settings) apply(s *world.Settings) error {
+	mode, ok := world.GameModeByID(e.GameMode)
+	if !ok {
+		return fmt.Errorf("there is no game mode %d", e.GameMode)
+	}
+	difficulty, ok := world.DifficultyByID(e.Difficulty)
+	if !ok {
+		return fmt.Errorf("there is no difficulty %d", e.Difficulty)
+	}
+	s.Lock()
+	defer s.Unlock()
+	s.Name, s.Spawn, s.Time, s.TimeCycle, s.WeatherCycle = e.Name, cube.Pos(e.Spawn), e.Time, e.TimeCycle, e.WeatherCycle
+	s.RainTime, s.Raining, s.ThunderTime, s.Thundering = e.RainTime, e.Raining, e.ThunderTime, e.Thundering
+	s.RequiredSleepTicks, s.CurrentTick, s.TickRange = e.RequiredSleepTicks, e.CurrentTick, e.TickRange
+	s.DefaultGameMode, s.Difficulty = mode, difficulty
+	return nil
+}
+
+func dataOf(p *pile.Provider) worldData {
+	d := worldData{Settings: settingsOf(p.Settings()), Markers: []markerJSON{}, UserData: json.RawMessage("null")}
+	for _, m := range p.AllMarkers() {
+		dim := m.Dimension
+		if dim == format.Overworld {
+			dim = ""
+		}
+		d.Markers = append(d.Markers, markerJSON{Name: m.Name, Dimension: dim, Value: valueJSON{m.Value}})
+	}
+	switch u := p.UserData(); {
+	case len(u) > 0 && json.Valid(u) && string(bytes.TrimSpace(u)) != "null":
+		d.UserData = u
+	case len(u) > 0:
+		d.UserDataBase64 = base64.StdEncoding.EncodeToString(u)
 	}
 	return d
 }
 
-// applyEditData writes the edited metadata back. It does not modify chunks.
-func applyEditData(dir string, d, before editData, noBackup bool, limit decodeLimit) error {
-	// Resolve everything that can be rejected before opening the world: Close
-	// saves, so a later rejection would still write the fields already applied.
-	userData, err := editUserData(d, before)
-	if err != nil {
-		return err
-	}
-
-	p, err := pile.Open(dir, limit.providerOpts()...)
-	if err != nil {
-		return err
-	}
-	if !noBackup {
-		// The snapshot is the only way back from an edit that turns out to be
-		// wrong.
-		if err := p.Snapshot("pre-edit"); err != nil {
-			_ = p.Close()
-			return fmt.Errorf("taking the pre-edit snapshot: %w", err)
-		}
-	}
-
+// apply changes a world to hold d. before is what d was made from.
+func (d worldData) apply(p *pile.Provider, before worldData) error {
 	s := p.Settings()
-	applyExportSettings(s, d.Settings)
-	p.SaveSettings(s)
-	p.SetUserData(userData)
-
-	// Close is where the write happens and where the settings schema (§7.1) is
-	// checked. A refusal here means nothing was written.
-	if err := p.Close(); err != nil {
-		return fmt.Errorf("the edit was refused and the world is unchanged: %w", err)
+	if err := d.Settings.apply(s); err != nil {
+		return err
 	}
-	fmt.Printf("%s updated\n", dir)
+	p.SaveSettings(s)
+	var markers []pile.Marker
+	for _, m := range d.Markers {
+		if m.Dimension == "" {
+			m.Dimension = format.Overworld
+		}
+		markers = append(markers, pile.Marker{Name: m.Name, Dimension: m.Dimension, Value: m.Value.v})
+	}
+	if err := p.SetAllMarkers(markers); err != nil {
+		return err
+	}
+	switch null := len(d.UserData) == 0 || string(bytes.TrimSpace(d.UserData)) == "null"; {
+	case d.UserDataBase64 != "" && !null:
+		return errors.New("both userData and userDataBase64 are set")
+	case d.UserDataBase64 != "":
+		b, err := base64.StdEncoding.DecodeString(d.UserDataBase64)
+		if err != nil {
+			return fmt.Errorf("userDataBase64: %w", err)
+		}
+		p.SetUserData(b)
+	case null:
+		p.SetUserData(nil)
+	case !sameJSON(d.UserData, before.UserData):
+		// Data that did not change keeps its exact bytes.
+		p.SetUserData(d.UserData)
+	}
 	return nil
 }
 
-// editUserData resolves the edited form's user data to the bytes to store. The
-// base64 field must be consulted first: a non-JSON blob is shown as "userData":
-// null plus a base64 string, so testing the JSON field first would erase it.
-func editUserData(d, before editData) ([]byte, error) {
-	if d.UserDataBase64 != "" {
-		b, err := base64.StdEncoding.DecodeString(d.UserDataBase64)
-		if err != nil {
-			return nil, fmt.Errorf("userDataBase64: %w", err)
-		}
-		return b, nil
-	}
-	if isJSONNull(d.UserData) || len(d.UserData) == 0 {
-		return nil, nil
-	}
-	// Keep the original bytes if the content did not change: MarshalIndent
-	// reflows the blob, and new bytes would change the world's ContentHash.
-	if sameJSON(before.UserData, d.UserData) {
-		return before.UserData, nil
-	}
-	return d.UserData, nil
+// sameJSON compares JSON without regard to spaces between values.
+func sameJSON(a, b []byte) bool {
+	var ca, cb bytes.Buffer
+	return json.Compact(&ca, a) == nil && json.Compact(&cb, b) == nil && bytes.Equal(ca.Bytes(), cb.Bytes())
 }
 
-// editInEditor opens the JSON in the user's editor and returns what came back.
-func editInEditor(content []byte) ([]byte, error) {
+// encodeJSON indents v, but keeps short lists such as positions on one line.
+func encodeJSON(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return shortLists(b.Bytes()), nil
+}
+
+// shortLists puts lists and objects that hold only numbers, or one place such as
+// {"$pos": [1, 2, 3]}, on one line. The text comes from encodeJSON, so it is valid.
+func shortLists(in []byte) []byte {
+	var out []byte
+	for i := 0; i < len(in); {
+		c := in[i]
+		if c == '"' {
+			end := textEnd(in, i)
+			out = append(out, in[i:end]...)
+			i = end
+			continue
+		}
+		if c == '[' || c == '{' {
+			end, nested, text := closing(in, i)
+			rest := bytes.TrimLeft(in[i+1:end], " \n")
+			place := c == '{' && bytes.HasPrefix(rest, []byte(`"$`)) && !bytes.HasPrefix(rest, []byte(`"$$`))
+			if !nested && !text || place && end-i < 1000 {
+				out = append(out, oneLine(in[i:end])...)
+				i = end
+				continue
+			}
+		}
+		out = append(out, c)
+		i++
+	}
+	return out
+}
+
+// textEnd returns the index after the text that starts at i.
+func textEnd(in []byte, i int) int {
+	for i++; in[i] != '"'; i++ {
+		if in[i] == '\\' {
+			i++
+		}
+	}
+	return i + 1
+}
+
+// closing returns the index after the list or object that starts at i, and whether it
+// holds others, or text.
+func closing(in []byte, i int) (end int, nested, text bool) {
+	for depth := 0; ; {
+		switch in[i] {
+		case '"':
+			i, text = textEnd(in, i), true
+			continue
+		case '[', '{':
+			depth++
+			nested = nested || depth > 1
+		case ']', '}':
+			if depth--; depth == 0 {
+				return i + 1, nested, text
+			}
+		}
+		i++
+	}
+}
+
+// oneLine removes line breaks and indentation, but nothing inside of text.
+func oneLine(in []byte) []byte {
+	var out []byte
+	for i := 0; i < len(in); {
+		switch c := in[i]; c {
+		case '"':
+			end := textEnd(in, i)
+			out = append(out, in[i:end]...)
+			i = end
+			continue
+		case ' ', '\n':
+		case ',', ':':
+			out = append(out, c, ' ')
+		default:
+			out = append(out, c)
+		}
+		i++
+	}
+	return out
+}
+
+func decodeJSON(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return fmt.Errorf("line %d: %w", 1+bytes.Count(b[:min(int(syntax.Offset), len(b))], []byte("\n")), err)
+		}
+		return err
+	}
+	return nil
+}
+
+// complete reports settings that are missing in a text. They would be set to 0.
+func complete(b []byte) error {
+	var top struct {
+		Settings map[string]json.RawMessage `json:"settings"`
+		Markers  json.RawMessage            `json:"markers"`
+		UserData json.RawMessage            `json:"userData"`
+		Base64   *string                    `json:"userDataBase64"`
+	}
+	if err := json.Unmarshal(b, &top); err != nil {
+		return err
+	}
+	var missing []string
+	for f := range reflect.TypeFor[settings]().Fields() {
+		if name := f.Tag.Get("json"); top.Settings[name] == nil {
+			missing = append(missing, name)
+		}
+	}
+	if top.Markers == nil {
+		missing = append(missing, "markers")
+	}
+	if top.UserData == nil && top.Base64 == nil {
+		missing = append(missing, "userData")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("the text has no %s; `pile edit --print` prints all that belongs in it", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func cmdEdit(c *call) error {
+	show := c.Bool("print", false, "only print the text")
+	apply := c.String("apply", "", "take the text from this file instead of opening an editor")
+	noBackup := c.Bool("no-backup", false, "do not keep the world as snapshot pre-edit")
+	if err := c.parse(1, 1); err != nil {
+		return err
+	}
+	p, err := c.read(c.path[0])
+	if err != nil {
+		return err
+	}
+	before := dataOf(p)
+	if err := p.Close(); err != nil {
+		return err
+	}
+	text, err := encodeJSON(before)
+	if err != nil {
+		return err
+	}
+	if *show {
+		_, err := stdout.Write(text)
+		return err
+	}
+	var edited []byte
+	if *apply != "" {
+		edited, err = os.ReadFile(*apply)
+	} else {
+		edited, err = editText(text)
+	}
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(text, edited) {
+		printf("nothing changed\n")
+		return nil
+	}
+	err = func() error {
+		var after worldData
+		if err := decodeJSON(edited, &after); err != nil {
+			return err
+		}
+		if err := complete(edited); err != nil {
+			return err
+		}
+		if p, err = c.open(c.path[0], pile.ManualSave()); err != nil {
+			return err
+		}
+		defer p.Discard() // if something fails
+		if now, err := encodeJSON(dataOf(p)); err != nil {
+			return err
+		} else if !bytes.Equal(now, text) {
+			return errors.New("another program changed the world in the meantime")
+		}
+		if err := after.apply(p, before); err != nil {
+			return err
+		}
+		if !*noBackup {
+			if err := c.snapshot("pre-edit"); err != nil {
+				return err
+			}
+		}
+		return p.Close()
+	}()
+	if err != nil {
+		if *apply == "" {
+			kept := filepath.Join(os.TempDir(), "pile-edit-failed.json")
+			if os.WriteFile(kept, edited, 0o600) == nil {
+				return fmt.Errorf("%w\nyour text is in %s; correct it and use --apply %s", err, kept, kept)
+			}
+		}
+		return err
+	}
+	printf("changed %s\n", c.path[0])
+	return nil
+}
+
+// editText lets the user change a text in their editor.
+func editText(text []byte) ([]byte, error) {
 	f, err := os.CreateTemp("", "pile-edit-*.json")
 	if err != nil {
 		return nil, err
 	}
-	path := f.Name()
-	defer func() { _ = os.Remove(path) }()
-	if _, err := f.Write(content); err != nil {
-		_ = f.Close()
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.Write(text)
+	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-
-	name, args := editorCommand()
-	cmd := exec.Command(name, append(args, path)...)
-	// The editor owns the terminal while it runs, so terminal editors such as
-	// vi work.
+	name, args := editor()
+	cmd := exec.Command(name, append(args, f.Name())...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s: %w (nothing was written)", name, err)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	return os.ReadFile(path)
+	return os.ReadFile(f.Name())
 }
 
-// editorCommand picks the editor: VISUAL, then EDITOR, then one that exists.
-// The value may carry arguments, as "code --wait" does; an editor that returns
-// before the file is saved silently discards the edit.
-func editorCommand() (string, []string) {
+func editor() (name string, args []string) {
 	for _, env := range []string{"VISUAL", "EDITOR"} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-			parts := strings.Fields(v)
-			return parts[0], parts[1:]
+		if parts := strings.Fields(os.Getenv(env)); len(parts) > 0 {
+			return parts[0], parts[1:] // such as code --wait
 		}
 	}
 	if runtime.GOOS == "windows" {
 		return "notepad", nil
 	}
-	for _, cand := range []string{"hx", "vim", "vi", "nano"} {
-		if _, err := exec.LookPath(cand); err == nil {
-			return cand, nil
+	for _, name := range []string{"hx", "vim", "nano"} {
+		if _, err := exec.LookPath(name); err == nil {
+			return name, nil
 		}
 	}
 	return "vi", nil
 }
 
-// exportSettingsOf converts world.Settings to the JSON form.
-func exportSettingsOf(s *world.Settings) exportSettings {
-	gm, _ := world.GameModeID(s.DefaultGameMode)
-	diff, _ := world.DifficultyID(s.Difficulty)
-	return exportSettings{
-		Name:               s.Name,
-		Spawn:              [3]int{s.Spawn.X(), s.Spawn.Y(), s.Spawn.Z()},
-		Time:               s.Time,
-		TimeCycle:          s.TimeCycle,
-		RainTime:           s.RainTime,
-		Raining:            s.Raining,
-		ThunderTime:        s.ThunderTime,
-		Thundering:         s.Thundering,
-		WeatherCycle:       s.WeatherCycle,
-		RequiredSleepTicks: s.RequiredSleepTicks,
-		CurrentTick:        s.CurrentTick,
-		DefaultGameMode:    gm,
-		Difficulty:         diff,
-		TickRange:          s.TickRange,
-	}
+// exported is the text file of an export.
+type exported struct {
+	// Dimension is where the structure comes from and Origin the position of its
+	// lowest corner.
+	Dimension string `json:"dimension"`
+	Origin    [3]int `json:"origin"`
+	// Height is the lowest and the highest Y of the dimension.
+	Height [2]int `json:"height"`
+	worldData
 }
 
-// applyExportSettings applies the JSON form to s. A game mode or difficulty the
-// runtime does not know is left unchanged rather than reset.
-func applyExportSettings(s *world.Settings, es exportSettings) {
-	s.Name = es.Name
-	s.Spawn = cube.Pos{es.Spawn[0], es.Spawn[1], es.Spawn[2]}
-	s.Time = es.Time
-	s.TimeCycle = es.TimeCycle
-	s.RainTime = es.RainTime
-	s.Raining = es.Raining
-	s.ThunderTime = es.ThunderTime
-	s.Thundering = es.Thundering
-	s.WeatherCycle = es.WeatherCycle
-	s.RequiredSleepTicks = es.RequiredSleepTicks
-	s.CurrentTick = es.CurrentTick
-	if gm, ok := world.GameModeByID(es.DefaultGameMode); ok {
-		s.DefaultGameMode = gm
+func cmdExport(c *call) error {
+	dim := c.String("dim", format.Overworld, "the dimension to export")
+	if err := c.parse(2, 2); err != nil {
+		return err
 	}
-	if d, ok := world.DifficultyByID(es.Difficulty); ok {
-		s.Difficulty = d
+	dir := c.path[1]
+	p, err := c.read(c.path[0])
+	if err != nil {
+		return err
 	}
-	s.TickRange = es.TickRange
+	defer p.Close()
+	d, err := dimension(p, *dim)
+	if err != nil {
+		return err
+	}
+	lo, hi, ok, err := bounds(d)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("the world has no blocks in %s", *dim)
+	}
+	s, err := d.Extract(lo, hi)
+	if err != nil {
+		return err
+	}
+	// The markers are in the text file.
+	if err := s.SetAllMarkers(nil); err != nil {
+		return err
+	}
+	var height [2]int
+	for c, err := range d.Chunks() {
+		if err != nil {
+			return err
+		}
+		height = [2]int{c.MinSection << 4, (c.MinSection+c.Sections)<<4 - 1}
+		break
+	}
+	text, err := encodeJSON(exported{Dimension: *dim, Origin: lo, Height: height, worldData: dataOf(p)})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := s.Save(filepath.Join(dir, "structure.pile")); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data.json"), text, 0o644); err != nil {
+		return err
+	}
+	lost := map[string]int{}
+	entities := 0
+	for c, err := range d.Chunks() {
+		if err != nil {
+			return err
+		}
+		entities += len(c.Entities)
+		if len(c.Biomes.Sections) > 0 {
+			lost["biomes"]++
+		}
+		if len(c.Updates) > 0 {
+			lost["scheduled updates"]++
+		}
+		if len(c.UserData) > 0 {
+			lost["user data"]++
+		}
+	}
+	for _, what := range slices.Sorted(maps.Keys(lost)) {
+		printf("not exported: %s of %s\n", what, plural(lost[what], "chunk"))
+	}
+	for _, c := range s.Chunks() {
+		entities -= len(c.Entities)
+	}
+	if entities > 0 {
+		printf("not exported: %d entities outside of the area with blocks\n", entities)
+	}
+	for _, name := range p.Dimensions() {
+		if n := p.Dimension(name).Count(); name != *dim && n > 0 {
+			printf("not exported: %s in %s\n", plural(n, "chunk"), name)
+		}
+	}
+	size := s.Dimensions()
+	printf("exported %d x %d x %d blocks to %s\n", size[0], size[1], size[2], dir)
+	return nil
 }
 
-// sameJSON reports whether two JSON documents have the same content, ignoring
-// whitespace.
-func sameJSON(a, b []byte) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return len(a) == len(b)
+func cmdImport(c *call) error {
+	if err := c.parse(2, 2); err != nil {
+		return err
 	}
-	var ca, cb bytes.Buffer
-	if json.Compact(&ca, a) != nil || json.Compact(&cb, b) != nil {
-		return false
+	dir, path := c.path[0], c.path[1]
+	if err := newFile(path); err != nil {
+		return err
 	}
-	return bytes.Equal(ca.Bytes(), cb.Bytes())
-}
-
-// isJSONNull reports whether a raw message is the literal null, meaning no user
-// data.
-func isJSONNull(b []byte) bool {
-	return string(bytes.TrimSpace(b)) == "null"
+	text, err := os.ReadFile(filepath.Join(dir, "data.json"))
+	if err != nil {
+		return err
+	}
+	var data exported
+	if err := errors.Join(decodeJSON(text, &data), complete(text)); err != nil {
+		return fmt.Errorf("data.json: %w", err)
+	}
+	s, err := pile.LoadStructure(filepath.Join(dir, "structure.pile"), c.structureOptions()...)
+	if err != nil {
+		return err
+	}
+	p := pile.NewMemory(c.options()...)
+	if err := s.SetOrigin(cube.Pos{}); err != nil {
+		return err
+	}
+	d := p.Dimension(data.Dimension)
+	if _, ok := pile.DimensionByName(data.Dimension); !ok {
+		// This program does not know how high the dimension is, but a chunk tells.
+		lowest, highest := data.Height[0]>>4, data.Height[1]>>4
+		c, err := format.NewEditor(int32(data.Origin[0]>>4), int32(data.Origin[2]>>4), lowest, highest-lowest+1, p.Registry()).Chunk()
+		if err != nil {
+			return fmt.Errorf("data.json: height: %w", err)
+		}
+		if err := d.StoreChunk(c); err != nil {
+			return err
+		}
+	}
+	if err := d.Paste(s, data.Origin); err != nil {
+		return err
+	}
+	// The structure covers a rectangle, also where the world had no chunks.
+	for _, pos := range d.Positions() {
+		ch, err := d.Chunk(pos[0], pos[1])
+		if err == nil && ch.Empty() {
+			err = d.DeleteChunk(pos[0], pos[1])
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := data.worldData.apply(p, worldData{}); err != nil {
+		return err
+	}
+	if err := p.SaveAs(path); err != nil {
+		return err
+	}
+	printf("made %s\n", path)
+	return nil
 }

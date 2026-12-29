@@ -4,668 +4,909 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
+	"slices"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
-	"github.com/df-mc/goleveldb/leveldb"
 	"github.com/oriumgames/pile/format"
-	"github.com/oriumgames/pile/internal/staging"
+	"github.com/oriumgames/pile/internal/store"
 )
 
-// Structure is a block region stored in the pile structure format. It implements
-// world.Structure for tx.BuildStructure; PasteInto also carries entities and
-// block entity NBT, which that interface cannot express.
+// Structure is an area of blocks that can be pasted into worlds, with what is in
+// chests, entities and markers. A position in it can also hold nothing, which
+// leaves what is already there when the structure is pasted, where air removes
+// it.
+//
+// It implements world.Structure, so tx.BuildStructure places it in a running
+// world, without entities. A Structure may be used by many goroutines, but not
+// while it is changed.
 type Structure struct {
-	data    *format.StructureData
-	reg     world.BlockRegistry
-	air     uint32
-	skipAir bool
-	bes     map[[3]int32]map[string]any
+	reg     *format.Registry
+	info    format.StructureInfo
+	chunks  map[chunkPos]*format.Chunk // those with content
+	user    []byte
+	markers []Marker
+	extra   []format.Part
 
-	// maxDecoded is LoadStructure's decode ceiling in bytes; 0 is the format's.
-	maxDecoded int64
+	skipAir     bool
+	ignore      []*format.State
+	limits      format.Limits
+	compression CompressionLevel
 }
 
 var _ world.Structure = (*Structure)(nil)
 
 // StructureOption configures a Structure.
-type StructureOption func(*Structure)
+type StructureOption func(*structureConfig)
 
-// SkipAir makes At return nil for air cells, so building or pasting the
-// structure leaves existing blocks at air positions untouched.
-func SkipAir() StructureOption { return func(s *Structure) { s.skipAir = true } }
+type structureConfig struct {
+	blocks  world.BlockRegistry
+	skipAir bool
+	ignore  []world.Block
+	limits  format.Limits
+	level   CompressionLevel
+}
 
-// StructureRegistry sets the block registry used to resolve blocks. Default:
-// world.DefaultBlockRegistry.
+// SkipAir treats all air in the structure as nothing when it is pasted.
+// ExtractStructure stores no air then, so it also holds for the saved file.
+func SkipAir() StructureOption { return func(c *structureConfig) { c.skipAir = true } }
+
+// Ignore makes ExtractStructure put nothing where the world has one of the
+// blocks, whatever their other layers hold. Mark positions to leave alone with a
+// block you do not use otherwise.
+func Ignore(blocks ...world.Block) StructureOption {
+	return func(c *structureConfig) { c.ignore = append(c.ignore, blocks...) }
+}
+
+// StructureRegistry sets the block registry. The default is
+// world.DefaultBlockRegistry. ExtractStructure uses that of the world.
 func StructureRegistry(reg world.BlockRegistry) StructureOption {
-	return func(s *Structure) {
+	return func(c *structureConfig) {
 		if reg != nil {
-			s.reg = reg
+			c.blocks = reg
 		}
 	}
 }
 
-// StructureMaxDecodedBytes bounds the live decoded state LoadStructure may
-// produce, in bytes. It is MaxDecodedBytes for structure files: 0 (the default)
-// is the format's own ceiling, higher values are clamped to it, and a refusal
-// reports ErrDecodeBudget. Entities and block entities are charged only when a
-// limit is set.
+// StructureMaxDecodedBytes refuses structures that would take more than n bytes
+// of memory. Set it to load files from people you do not trust. It is
+// MaxDecodedBytes for structures, but applies to the whole file, and counts at
+// least one byte for every block of the size, also where it is air.
 func StructureMaxDecodedBytes(n int64) StructureOption {
-	return func(s *Structure) { s.maxDecoded = n }
+	return func(c *structureConfig) { c.limits.MaxBytes = max(0, n) }
 }
 
-// structureReadOpts translates a structure's decode policy into format
-// ReadOptions, returning nil when there is nothing to state.
-func (s *Structure) structureReadOpts() []format.ReadOption {
-	if s.maxDecoded <= 0 {
-		return nil
-	}
-	return []format.ReadOption{format.MaxDecodedBytes(s.maxDecoded)}
+// StructureCompression sets how hard Save and Bytes compress.
+func StructureCompression(level CompressionLevel) StructureOption {
+	return func(c *structureConfig) { c.level = level }
 }
 
-// newStructure wraps decoded structure data.
-func newStructure(data *format.StructureData, opts ...StructureOption) *Structure {
-	s := &Structure{data: data, reg: world.DefaultBlockRegistry}
-	for _, o := range opts {
-		o(s)
-	}
-	s.reg.Finalize()
-	s.air = s.reg.AirRuntimeID()
-	s.bes = make(map[[3]int32]map[string]any, len(data.BlockEntities))
-	for _, be := range data.BlockEntities {
-		s.bes[be.Pos] = be.Data
-	}
-	return s
-}
-
-// LoadStructure reads a structure file.
-func LoadStructure(path string, opts ...StructureOption) (*Structure, error) {
-	file, err := os.ReadFile(path)
+// NewStructure returns a structure of the given size in blocks. It holds nothing
+// anywhere, so only what you set is pasted.
+func NewStructure(size [3]int, opts ...StructureOption) (*Structure, error) {
+	s, err := newStructure(size, nil, opts)
 	if err != nil {
 		return nil, err
 	}
-	s := &Structure{reg: world.DefaultBlockRegistry}
-	for _, o := range opts {
-		o(s)
-	}
-	s.reg.Finalize()
-	data, err := format.ReadStructure(file, s.reg, s.structureReadOpts()...)
-	if err != nil {
-		return nil, fmt.Errorf("pile: read structure %s: %w", path, err)
-	}
-	return newStructure(data, opts...), nil
+	return s, s.clear()
 }
 
-// Save writes the structure to a file atomically.
-func (s *Structure) Save(path string) error {
-	tmp := path + ".tmp"
-	f, err := staging.Create(tmp)
-	if err != nil {
-		return err
-	}
-	err = format.WriteStructure(f, s.data, s.reg, format.Options{Compression: format.CompressionBest})
-	if err2 := f.Sync(); err == nil {
-		err = err2
-	}
-	if err2 := f.Close(); err == nil {
-		err = err2
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := staging.PreserveMode(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return staging.SyncDir(filepath.Dir(path))
-}
-
-// Data exposes the underlying structure data, not a copy: mutating it mutates
-// the Structure. Cells must stay exactly CellDims(Size) long, or the structure
-// cannot be saved.
-func (s *Structure) Data() *format.StructureData { return s.data }
-
-// Dimensions returns the structure's size, implementing world.Structure.
-func (s *Structure) Dimensions() [3]int {
-	return [3]int{int(s.data.Size[0]), int(s.data.Size[1]), int(s.data.Size[2])}
-}
-
-// At returns the block at a structure-local position, implementing
-// world.Structure. Blocks carrying NBT (chests, signs, ...) are returned with
-// their block entity data decoded into the block.
-func (s *Structure) At(x, y, z int, _ func(x, y, z int) world.Block) (world.Block, world.Liquid) {
-	rid, liquidRid := s.ridAt(x, y, z)
-	var liq world.Liquid
-	if liquidRid != s.air {
-		if b, ok := s.reg.BlockByRuntimeID(liquidRid); ok {
-			liq, _ = b.(world.Liquid)
-		}
-	}
-	if rid == s.air {
-		if s.skipAir {
-			return nil, liq
-		}
-		return s.reg.Air(), liq
-	}
-	b, ok := s.reg.BlockByRuntimeID(rid)
-	if !ok {
-		return s.reg.Air(), liq
-	}
-	if data, hasBE := s.bes[[3]int32{int32(x), int32(y), int32(z)}]; hasBE {
-		if n, isNBT := b.(world.NBTer); isNBT {
-			if nb, isBlock := n.DecodeNBT(data).(world.Block); isBlock {
-				b = nb
+// clear makes the whole structure hold nothing.
+func (s *Structure) clear() error {
+	for x := int32(0); x<<4 < s.info.Size[0]; x++ {
+		for z := int32(0); z<<4 < s.info.Size[2]; z++ {
+			e := format.NewStructureEditor(x, z, s.info.Sections(), s.reg)
+			for sec := range s.info.Sections() {
+				if err := e.SetSection(format.Storage{Section: sec}, []*format.State{format.Nothing}, nil); err != nil {
+					return err
+				}
 			}
-		}
-	}
-	return b, liq
-}
-
-// layerCount returns how many storage layers the structure actually uses,
-// bounded by what the format accepts.
-func (s *Structure) layerCount() uint8 {
-	n := uint8(1)
-	for _, c := range s.data.Cells {
-		if c == nil {
-			continue
-		}
-		if l := len(c.Layers()); l > int(n) {
-			n = uint8(min(l, format.MaxLayers))
-		}
-	}
-	// A preserved state can name a layer no cell allocated.
-	for _, u := range s.data.Unknown {
-		if int(u.Layer)+1 > int(n) {
-			n = uint8(min(int(u.Layer)+1, format.MaxLayers))
-		}
-	}
-	return n
-}
-
-// ridAt returns the layer-0 and layer-1 runtime IDs at a local position, air
-// for anything outside the structure or in absent cells.
-func (s *Structure) ridAt(x, y, z int) (uint32, uint32) {
-	sz := s.data.Size
-	if x < 0 || y < 0 || z < 0 || x >= int(sz[0]) || y >= int(sz[1]) || z >= int(sz[2]) {
-		return s.air, s.air
-	}
-	cell := s.data.Cells[format.CellIndex(sz, int32(x>>4), int32(y>>4), int32(z>>4))]
-	if cell == nil {
-		return s.air, s.air
-	}
-	return cell.Block(uint8(x&15), uint8(y&15), uint8(z&15), 0),
-		cell.Block(uint8(x&15), uint8(y&15), uint8(z&15), 1)
-}
-
-// maxPasteCoord is the last block coordinate that maps onto a distinct int32
-// chunk key: chunk keys are int32 and a chunk spans 16 blocks.
-const maxPasteCoord = 1<<35 - 1
-
-// checkPasteCoords refuses a position no chunk key can name.
-func checkPasteCoords(what string, p cube.Pos) error {
-	for i, v := range p {
-		if v < -maxPasteCoord || v > maxPasteCoord {
-			return fmt.Errorf("pile: %s axis %d is %d, outside the addressable range ±%d", what, i, v, int64(maxPasteCoord))
+			if err := s.finish(chunkPos{x, z}, e); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-// regionSize turns an inclusive block box into a structure size. It computes the
-// span exactly and before anything is allocated: a truncated size would pass
-// NewStructureData while the chunk loop in ExtractStructure walks the real span.
-// With the true size, the cell ceiling of §8 bounds that loop too.
-func regionSize(lo, hi cube.Pos) ([3]int32, error) {
-	var size [3]int32
-	for i := range 3 {
-		if hi[i] < lo[i] {
-			return size, fmt.Errorf("pile: region axis %d is inverted: %d..%d", i, lo[i], hi[i])
-		}
-		// hi >= lo, so the unsigned difference is exact even where the signed one
-		// would overflow.
-		span := uint64(hi[i]) - uint64(lo[i]) + 1
-		if span > math.MaxInt32 {
-			return size, fmt.Errorf("pile: region axis %d spans %d blocks (%d..%d), which no structure can hold", i, span, lo[i], hi[i])
-		}
-		size[i] = int32(span)
+func newStructure(size [3]int, reg *format.Registry, opts []StructureOption) (*Structure, error) {
+	conf := structureConfig{blocks: world.DefaultBlockRegistry}
+	for _, o := range opts {
+		o(&conf)
 	}
-	// Chunk keys are int32, so columns outside that range cannot be named.
-	for _, i := range [2]int{0, 2} {
-		if lo[i]>>4 < math.MinInt32 || hi[i]>>4 > math.MaxInt32 {
-			return size, fmt.Errorf("pile: region axis %d (%d..%d) lies outside the addressable chunk range", i, lo[i], hi[i])
-		}
+	if reg == nil {
+		reg = format.SharedRegistry(conf.blocks)
 	}
-	return size, nil
+	s := &Structure{
+		reg: reg, chunks: map[chunkPos]*format.Chunk{},
+		skipAir: conf.skipAir, limits: conf.limits, compression: conf.level,
+	}
+	for _, b := range conf.ignore {
+		st, err := reg.ByRuntimeID(reg.Blocks().BlockRuntimeID(b))
+		if err != nil {
+			return nil, err
+		}
+		s.ignore = append(s.ignore, st)
+	}
+	for i, n := range size {
+		limit := format.MaxStructureSide
+		if i == 1 {
+			limit = format.MaxStructureHeight
+		}
+		if n < 1 || n > limit {
+			return nil, fmt.Errorf("pile: a structure of %d by %d by %d blocks; at most %d by %d by %d are possible",
+				size[0], size[1], size[2], format.MaxStructureSide, format.MaxStructureHeight, format.MaxStructureSide)
+		}
+		s.info.Size[i] = int32(n)
+	}
+	return s, nil
 }
 
-// ExtractStructure copies the block region [lo, hi] (inclusive) of a dimension
-// into a new Structure, including block entities and entities inside it. Options
-// apply to the resulting structure.
-func ExtractStructure(p *Provider, dim world.Dimension, lo, hi cube.Pos, opts ...StructureOption) (*Structure, error) {
-	size, err := regionSize(lo, hi)
+// LoadStructure reads a structure from a file.
+func LoadStructure(path string, opts ...StructureOption) (*Structure, error) {
+	s, err := newStructure([3]int{1, 1, 1}, nil, opts)
 	if err != nil {
 		return nil, err
 	}
-	data, err := format.NewStructureData(size)
+	f, err := openStore(path, store.Structure, s.limits)
 	if err != nil {
 		return nil, err
 	}
-	out := newStructure(data, opts...)
+	defer f.Close()
+	if err := s.load(f); err != nil {
+		return nil, fmt.Errorf("pile: load structure %s: %w", path, err)
+	}
+	return s, nil
+}
 
-	for cx := int32(lo.X() >> 4); cx <= int32(hi.X()>>4); cx++ {
-		for cz := int32(lo.Z() >> 4); cz <= int32(hi.Z()>>4); cz++ {
-			col, err := p.LoadColumn(world.ChunkPos{cx, cz}, dim)
-			if errors.Is(err, leveldb.ErrNotFound) {
+// LoadStructureBytes reads a structure from the content of a file. b must not be
+// changed afterwards.
+func LoadStructureBytes(b []byte, opts ...StructureOption) (*Structure, error) {
+	s, err := newStructure([3]int{1, 1, 1}, nil, opts)
+	if err != nil {
+		return nil, err
+	}
+	f, err := store.OpenBytes(b, s.limits)
+	if err == nil {
+		err = checkKind(f, store.Structure)
+	}
+	if errors.Is(err, store.ErrVersion2) {
+		return nil, ErrOldVersion
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.load(f); err != nil {
+		return nil, fmt.Errorf("pile: load structure: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Structure) load(f *store.File) error {
+	w, err := format.DecodeWorld(f.WorldData, f.Compressed, true, s.limits)
+	if err != nil {
+		return err
+	}
+	s.info, s.user, s.markers, s.extra = *w.Structure, w.UserData, w.Markers, w.Extra
+	left := s.limits.MaxBytes
+	// Chunks that are not in the file are air, and take their time when the
+	// structure is pasted. So a tiny file can be a very large structure.
+	columns := (int64(s.info.Size[0]+15) >> 4) * (int64(s.info.Size[2]+15) >> 4)
+	if left > 0 && columns*int64(s.info.Sections())*format.SectionSize > left {
+		return fmt.Errorf("%w: a structure of %d by %d by %d blocks", ErrDecodeBudget, s.info.Size[0], s.info.Size[1], s.info.Size[2])
+	}
+	return inOrder(f.Groups, func(g store.Group) (*format.Group, error) {
+		d, err := decodeGroup(&g, true, s.reg, s.limits)
+		if err != nil {
+			return nil, err
+		}
+		if g.Cells != nil {
+			listed := map[chunkPos]bool{}
+			for _, c := range g.Cells {
+				c.Each(func(x, z int32) { listed[chunkPos{x, z}] = true })
+			}
+			d.Chunks = slices.DeleteFunc(d.Chunks, func(c *format.Chunk) bool { return !listed[chunkPos{c.X, c.Z}] })
+			if len(d.Chunks) != len(listed) {
+				return nil, fmt.Errorf("%w: a group does not hold the chunks listed in it", ErrCorrupt)
+			}
+		}
+		return d, nil
+	}, func(d *format.Group) error {
+		if s.limits.MaxBytes > 0 {
+			if left -= int64(d.Size); left < 0 {
+				return ErrDecodeBudget
+			}
+		}
+		for _, c := range d.Chunks {
+			if c.MinSection != 0 || c.Sections != s.info.Sections() || c.X < 0 || c.Z < 0 || c.X<<4 >= s.info.Size[0] || c.Z<<4 >= s.info.Size[2] {
+				return fmt.Errorf("%w: a chunk lies outside of the structure", ErrCorrupt)
+			}
+			s.chunks[chunkPos{c.X, c.Z}] = c
+		}
+		return nil
+	})
+}
+
+// Save writes the structure to a file.
+//
+// It does not replace a world.
+func (s *Structure) Save(path string) error {
+	path = followLink(path)
+	if kind, ok := store.KindOf(path); ok && kind == store.World {
+		return fmt.Errorf("pile: save structure %s: %w: there is a world", path, ErrWrongKind)
+	}
+	f, err := s.write(path)
+	if err != nil {
+		return fmt.Errorf("pile: save structure %s: %w", path, err)
+	}
+	return f.Close()
+}
+
+// Bytes returns the content of a file with the structure.
+func (s *Structure) Bytes() ([]byte, error) {
+	f, err := s.write("")
+	if err != nil {
+		return nil, fmt.Errorf("pile: encode structure: %w", err)
+	}
+	return f.Bytes(), nil
+}
+
+func (s *Structure) write(path string) (*store.File, error) {
+	w, err := store.Create(path, store.Structure)
+	if err != nil {
+		if w != nil {
+			w.Abort()
+		}
+		return nil, err
+	}
+	f, err := func() (*store.File, error) {
+		positions := make([]chunkPos, 0, len(s.chunks))
+		for pos := range s.chunks {
+			positions = append(positions, pos)
+		}
+		err := inOrder(format.PlanGroups(positions), func(positions []chunkPos) ([]encoded, error) {
+			chunks := make([]*format.Chunk, len(positions))
+			for i, pos := range positions {
+				chunks[i] = s.chunks[pos]
+			}
+			var out []encoded
+			for _, g := range format.SplitGroup(chunks) {
+				e, bad := encodeGroups("", g, s.compression)
+				if len(bad) > 0 {
+					return nil, bad[0].err
+				}
+				out = append(out, e...)
+			}
+			return out, nil
+		}, func(groups []encoded) error {
+			for _, g := range groups {
+				if err := w.Add(g.stored, g.compressed, "", g.cells); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		info := s.info
+		stored, compressed, err := format.EncodeWorld(&format.World{
+			UserData: s.user, Markers: s.markers, Structure: &info, Extra: s.extra,
+		}, s.compression)
+		if err != nil {
+			return nil, err
+		}
+		if err := w.Prepare(stored, compressed); err != nil {
+			return nil, err
+		}
+		return w.Commit()
+	}()
+	if err != nil {
+		w.Abort()
+		return nil, err
+	}
+	return f, w.SyncDir()
+}
+
+// Dimensions returns the size of the structure in blocks.
+func (s *Structure) Dimensions() [3]int {
+	return [3]int{int(s.info.Size[0]), int(s.info.Size[1]), int(s.info.Size[2])}
+}
+
+// Origin returns the offset from the position the structure is pasted at to its
+// lowest corner.
+func (s *Structure) Origin() cube.Pos {
+	return cube.Pos{int(s.info.Origin[0]), int(s.info.Origin[1]), int(s.info.Origin[2])}
+}
+
+// SetOrigin sets the offset from the position the structure is pasted at to its
+// lowest corner. To paste a tree by its trunk, use minus the trunk's position in
+// the structure.
+func (s *Structure) SetOrigin(o cube.Pos) error {
+	for i, v := range o {
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return fmt.Errorf("pile: the origin %v is out of range", o)
+		}
+		s.info.Origin[i] = int32(v)
+	}
+	return nil
+}
+
+// UserData returns a copy of the data your program stored with the structure.
+func (s *Structure) UserData() []byte { return cloneBytes(s.user) }
+
+// SetUserData stores data of your program with the structure.
+func (s *Structure) SetUserData(b []byte) { s.user = cloneBytes(b) }
+
+// AllMarkers returns the markers as they are stored, in order. Their positions
+// count from the lowest corner of the structure. They are shared and must not be
+// changed.
+func (s *Structure) AllMarkers() []Marker { return slices.Clip(s.markers) }
+
+// SetAllMarkers replaces all markers. They must not be changed afterwards.
+func (s *Structure) SetAllMarkers(markers []Marker) error {
+	markers = slices.Clone(markers)
+	return s.editMarkers(func([]Marker) []Marker { return markers })
+}
+
+func (s *Structure) markerDimension() (string, error) { return "", nil }
+
+func (s *Structure) editMarkers(f func([]Marker) []Marker) error {
+	markers := f(s.markers)
+	if err := format.CheckMarkers(markers, true); err != nil {
+		return fmt.Errorf("pile: %w", err)
+	}
+	s.markers = markers
+	return nil
+}
+
+func (s *Structure) contains(x, y, z int) bool {
+	return x >= 0 && y >= 0 && z >= 0 && x < int(s.info.Size[0]) && y < int(s.info.Size[1]) && z < int(s.info.Size[2])
+}
+
+// Registry returns the registry that the states of the structure belong to.
+func (s *Structure) Registry() *format.Registry { return s.reg }
+
+// Chunks returns the chunks of the structure that hold anything, in order. They
+// are shared and must not be changed. Chunk 0,0 starts at the lowest corner.
+func (s *Structure) Chunks() []*format.Chunk {
+	out := make([]*format.Chunk, 0, len(s.chunks))
+	for _, c := range s.chunks {
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b *format.Chunk) int { return format.Order(a.X, a.Z, b.X, b.Z) })
+	return out
+}
+
+// State returns the state at a position on a layer: 0 for blocks and 1 for the
+// water in them. It is format.Nothing if the structure has nothing there.
+func (s *Structure) State(x, y, z int, layer uint8) *format.State {
+	if !s.contains(x, y, z) {
+		return format.Nothing
+	}
+	c := s.chunks[chunkPos{int32(x >> 4), int32(z >> 4)}]
+	if c == nil {
+		return s.reg.Air()
+	}
+	return c.Block(uint8(x&15), y, uint8(z&15), layer, s.reg)
+}
+
+// At returns the block and the liquid at a position, for tx.BuildStructure. It
+// returns a nil block where the structure has nothing. Dragonfly keeps the block
+// that is there then, but takes away its water.
+//
+// tx.BuildStructure puts the lowest corner at the position it is given. To place
+// a structure like PasteInto does, give it pos.Add(s.Origin()).
+func (s *Structure) At(x, y, z int, _ func(x, y, z int) world.Block) (world.Block, world.Liquid) {
+	state := s.State(x, y, z, 0)
+	if state == format.Nothing {
+		return nil, nil
+	}
+	reg := s.reg.Blocks()
+	var liquid world.Liquid
+	if l := s.State(x, y, z, 1); !l.IsAir() {
+		if rid, ok := l.RuntimeID(); ok {
+			b, _ := reg.BlockByRuntimeID(rid)
+			liquid, _ = b.(world.Liquid)
+		}
+	}
+	if state.IsAir() {
+		if s.skipAir {
+			return nil, liquid
+		}
+		return reg.Air(), liquid
+	}
+	rid, ok := state.RuntimeID()
+	if !ok {
+		// The server does not know this block. Air would dig a hole.
+		return nil, liquid
+	}
+	b, ok := reg.BlockByRuntimeID(rid)
+	if !ok {
+		return nil, liquid
+	}
+	if n, ok := b.(world.NBTer); ok {
+		if data := s.blockEntity(x, y, z); data != nil {
+			// The other half of a double chest is not where the structure had it.
+			delete(data, "pairx")
+			delete(data, "pairz")
+			if withData, ok := n.DecodeNBT(data).(world.Block); ok {
+				b = withData
+			}
+		}
+	}
+	return b, liquid
+}
+
+// blockEntity returns the data of the block at a position, or nil.
+func (s *Structure) blockEntity(x, y, z int) map[string]any {
+	c := s.chunks[chunkPos{int32(x >> 4), int32(z >> 4)}]
+	if c == nil {
+		return nil
+	}
+	for _, e := range c.BlockEntities {
+		if int(e.X) == x&15 && int(e.Y) == y && int(e.Z) == z&15 {
+			data, err := format.UnmarshalNBT(e.NBT)
+			if err != nil {
+				return nil
+			}
+			return data
+		}
+	}
+	return nil
+}
+
+// SetBlock changes the block at a position, and removes any water in it.
+// Positions outside of the structure are ignored.
+func (s *Structure) SetBlock(pos cube.Pos, b world.Block) error {
+	state, err := s.reg.ByRuntimeID(s.reg.Blocks().BlockRuntimeID(b))
+	if err != nil {
+		return err
+	}
+	var data map[string]any
+	if n, ok := b.(world.NBTer); ok {
+		data = n.EncodeNBT()
+	}
+	return s.set(pos, state, data)
+}
+
+// SetNothing makes a position hold nothing: pasting the structure then leaves
+// what is already there.
+func (s *Structure) SetNothing(pos cube.Pos) error { return s.set(pos, format.Nothing, nil) }
+
+func (s *Structure) set(pos cube.Pos, state *format.State, data map[string]any) error {
+	if !s.contains(pos[0], pos[1], pos[2]) {
+		return nil
+	}
+	k := chunkPos{int32(pos[0] >> 4), int32(pos[2] >> 4)}
+	e, err := s.edit(k)
+	if err != nil {
+		return err
+	}
+	x, z := uint8(pos[0]&15), uint8(pos[2]&15)
+	for l := range max(1, e.Layers()) {
+		e.SetBlock(x, pos[1], z, uint8(l), s.reg.Air())
+	}
+	e.SetBlock(x, pos[1], z, 0, state)
+	e.SetBlockEntity(x, pos[1], z, data)
+	return s.finish(k, e)
+}
+
+// edit returns an editor for a chunk of the structure.
+func (s *Structure) edit(pos chunkPos) (*format.Editor, error) {
+	if c := s.chunks[pos]; c != nil {
+		return format.Edit(c, true, s.reg)
+	}
+	return format.NewStructureEditor(pos[0], pos[1], s.info.Sections(), s.reg), nil
+}
+
+func (s *Structure) finish(pos chunkPos, e *format.Editor) error {
+	c, err := e.Chunk()
+	if err != nil {
+		return err
+	}
+	if delete(s.chunks, pos); !c.Empty() {
+		s.chunks[pos] = c
+	}
+	return nil
+}
+
+// editors holds the chunks that are being changed.
+type editors struct {
+	m     map[chunkPos]*format.Editor
+	order []chunkPos
+	open  func(chunkPos) (*format.Editor, error)
+
+	lastPos chunkPos
+	last    *format.Editor
+}
+
+func newEditors(open func(chunkPos) (*format.Editor, error)) *editors {
+	return &editors{m: map[chunkPos]*format.Editor{}, open: open}
+}
+
+// at returns the editor of the chunk that holds a block.
+func (e *editors) at(x, z int) (*format.Editor, error) {
+	pos := chunkPos{int32(x >> 4), int32(z >> 4)}
+	if e.last != nil && e.lastPos == pos {
+		return e.last, nil
+	}
+	ed := e.m[pos]
+	if ed == nil {
+		var err error
+		if ed, err = e.open(pos); err != nil {
+			return nil, err
+		}
+		e.m[pos] = ed
+		e.order = append(e.order, pos)
+	}
+	e.lastPos, e.last = pos, ed
+	return ed, nil
+}
+
+// maxCoord bounds block coordinates, so that every chunk has a position.
+const maxCoord = 1<<35 - 1
+
+func checkCoords(what string, p cube.Pos) error {
+	for _, v := range p {
+		if int64(v) < -maxCoord-1 || int64(v) > maxCoord {
+			return fmt.Errorf("pile: %s %v is out of range", what, p)
+		}
+	}
+	return nil
+}
+
+// ExtractStructure copies an area of a world, both corners included, with block
+// entities, entities, and the markers whose positions all lie in the area.
+// Chunks that are not stored count as air. Biomes and scheduled updates are not
+// copied.
+func ExtractStructure(p *Provider, dim world.Dimension, lo, hi cube.Pos, opts ...StructureOption) (*Structure, error) {
+	d := p.In(dim)
+	if d.err != nil {
+		return nil, d.err
+	}
+	return d.Extract(lo, hi, opts...)
+}
+
+// Extract is ExtractStructure for a dimension.
+func (d *Dimension) Extract(lo, hi cube.Pos, opts ...StructureOption) (*Structure, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	for _, p := range []cube.Pos{lo, hi} {
+		if err := checkCoords("corner", p); err != nil {
+			return nil, err
+		}
+	}
+	size := [3]int{hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1}
+	s, err := newStructure(size, d.p.reg, opts)
+	if err != nil {
+		return nil, err
+	}
+	if s.skipAir {
+		s.ignore = append(s.ignore, s.reg.Air())
+	}
+	if slices.ContainsFunc(s.ignore, (*format.State).IsAir) {
+		// Air is not stored, so all that is not something else is air.
+		if err := s.clear(); err != nil {
+			return nil, err
+		}
+	}
+	out := newEditors(s.edit)
+	for cx := lo[0] >> 4; cx <= hi[0]>>4; cx++ {
+		for cz := lo[2] >> 4; cz <= hi[2]>>4; cz++ {
+			c, err := d.Chunk(int32(cx), int32(cz))
+			if errors.Is(err, ErrNotFound) {
 				continue
 			} else if err != nil {
 				return nil, err
 			}
-			side := p.columnSidecar(world.ChunkPos{cx, cz}, dim)
-			extractChunkRegion(out, col, cx, cz, lo, hi, side.unknown, side.states)
+			if err := s.extractChunk(out, c, lo, hi); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return out, nil
+	for _, pos := range out.order {
+		if err := s.finish(pos, out.m[pos]); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range d.AllMarkers() {
+		if placesInside(m.Value, lo, hi) {
+			m.Dimension = ""
+			s.markers = append(s.markers, m)
+		}
+	}
+	s.markers = mapMarkers(s.markers, func(v any) any { return movePlace(v, cube.Pos{-lo[0], -lo[1], -lo[2]}) })
+	return s, nil
 }
 
-// extractChunkRegion copies the intersection of a column with the region,
-// turning preserved unknown states into structure-local sidecar entries.
-func extractChunkRegion(s *Structure, col *chunk.Column, cx, cz int32, lo, hi cube.Pos, unknown []format.UnknownBlock, states []format.BlockState) {
-	ch := col.Chunk
-	r := ch.Range()
-
-	type srcKey struct {
-		sec   int32
-		layer uint8
-		idx   uint16
+func (s *Structure) extractChunk(out *editors, c *format.Chunk, lo, hi cube.Pos) error {
+	src, err := format.Edit(c, false, s.reg)
+	if err != nil {
+		return err
 	}
-	srcUnknown := make(map[srcKey]uint32, len(unknown))
-	uniform := make(map[srcKey]uint32, len(unknown))
-	for _, u := range unknown {
-		if u.Index == format.WholeStorage {
-			uniform[srcKey{sec: u.Section, layer: u.Layer}] = u.State
-			continue
-		}
-		srcUnknown[srcKey{sec: u.Section, layer: u.Layer, idx: u.Index}] = u.State
-	}
-	stateBase, based := uint32(0), false
-	base := func() uint32 {
-		if !based {
-			stateBase = uint32(len(s.data.UnknownStates))
-			s.data.UnknownStates = append(s.data.UnknownStates, states...)
-			based = true
-		}
-		return stateBase
-	}
-	x0 := max(int(cx)*16, lo.X())
-	x1 := min(int(cx)*16+15, hi.X())
-	z0 := max(int(cz)*16, lo.Z())
-	z1 := min(int(cz)*16+15, hi.Z())
-	y0 := max(r[0], lo.Y())
-	y1 := min(r[1], hi.Y())
-
-	// A preserved state can name a layer with no storage of its own.
-	layerN := max(chunkLayers(ch), sidecarLayers(unknown))
-	for wx := x0; wx <= x1; wx++ {
-		for wz := z0; wz <= z1; wz++ {
-			for wy := y0; wy <= y1; wy++ {
-				for layer := range layerN {
-					rid := ch.Block(uint8(wx&15), int16(wy), uint8(wz&15), layer)
-					srcSec := int32(wy >> 4)
-					srcIdx := uint16(wx&15)<<8 | uint16(wz&15)<<4 | uint16(wy&15)
-					var state uint32
-					var ok bool
-					if len(unknown) > 0 {
-						state, ok = srcUnknown[srcKey{sec: srcSec, layer: layer, idx: srcIdx}]
-						if !ok {
-							state, ok = uniform[srcKey{sec: srcSec, layer: layer}]
-						}
-					}
-					// Consult the sidecar before the air test: where the placeholder
-					// resolves to air, an unresolved block reads as air.
-					if !ok && rid == s.air {
+	ox, oz := int(c.X)<<4, int(c.Z)<<4
+	x0, x1 := max(ox, lo[0]), min(ox+15, hi[0])
+	z0, z1 := max(oz, lo[2]), min(oz+15, hi[2])
+	y0, y1 := max(c.MinSection<<4, lo[1]), min((c.MinSection+c.Sections)<<4-1, hi[1])
+	for _, st := range c.Blocks.Storages {
+		for x := x0; x <= x1; x++ {
+			for z := z0; z <= z1; z++ {
+				var to *format.Editor
+				for y := max(y0, st.Section<<4); y <= min(y1, st.Section<<4+15); y++ {
+					state := src.Block(uint8(x&15), y, uint8(z&15), st.Layer)
+					if state == s.reg.Air() {
 						continue
 					}
-					lx, ly, lz := wx-lo.X(), wy-lo.Y(), wz-lo.Z()
-					if rid != s.air {
-						s.setLocal(lx, ly, lz, layer, rid)
+					if st.Layer == 0 && slices.ContainsFunc(s.ignore, state.Same) {
+						state = format.Nothing
 					}
-					if ok {
-						s.data.Unknown = append(s.data.Unknown, format.UnknownBlock{
-							Section: int32(format.CellIndex(s.data.Size, int32(lx>>4), int32(ly>>4), int32(lz>>4))),
-							Layer:   layer,
-							Index:   uint16(lx&15)<<8 | uint16(lz&15)<<4 | uint16(ly&15),
-							State:   base() + state,
-						})
+					if to == nil {
+						if to, err = out.at(x-lo[0], z-lo[2]); err != nil {
+							return err
+						}
 					}
+					to.SetBlock(uint8((x-lo[0])&15), y-lo[1], uint8((z-lo[2])&15), st.Layer, state)
 				}
 			}
 		}
 	}
-	for _, be := range col.BlockEntities {
-		pos := be.Pos
-		if pos.X() < lo.X() || pos.X() > hi.X() || pos.Y() < lo.Y() || pos.Y() > hi.Y() ||
-			pos.Z() < lo.Z() || pos.Z() > hi.Z() {
+	for _, e := range c.BlockEntities {
+		x, y, z := ox|int(e.X), int(e.Y), oz|int(e.Z)
+		if x < x0 || x > x1 || y < y0 || y > y1 || z < z0 || z > z1 {
 			continue
 		}
-		local := [3]int32{int32(pos.X() - lo.X()), int32(pos.Y() - lo.Y()), int32(pos.Z() - lo.Z())}
-		data := deepCopyCompound(be.Data)
-		delete(data, "x")
-		delete(data, "y")
-		delete(data, "z")
-		s.data.BlockEntities = append(s.data.BlockEntities, format.StructureBlockEntity{Pos: local, Data: data})
-		s.bes[local] = data
+		data, err := format.UnmarshalNBT(e.NBT)
+		if err != nil {
+			return fmt.Errorf("pile: chunk (%d,%d): %w", c.X, c.Z, err)
+		}
+		movePair(data, func(x, z int) (int, int) { return x - lo[0], z - lo[2] })
+		to, err := out.at(x-lo[0], z-lo[2])
+		if err != nil {
+			return err
+		}
+		if to.Block(uint8((x-lo[0])&15), y-lo[1], uint8((z-lo[2])&15), 0) != format.Nothing {
+			to.SetBlockEntity(uint8((x-lo[0])&15), y-lo[1], uint8((z-lo[2])&15), data)
+		}
 	}
-	for _, e := range col.Entities {
-		pos, ok := entityPos(e.Data)
+	for _, e := range c.Entities {
+		data, err := format.UnmarshalNBT(e.NBT)
+		if err != nil {
+			return fmt.Errorf("pile: chunk (%d,%d): %w", c.X, c.Z, err)
+		}
+		pos, ok := entityPos(data)
 		if !ok {
 			continue
 		}
-		if pos[0] < float64(lo.X()) || pos[0] >= float64(hi.X()+1) ||
-			pos[1] < float64(lo.Y()) || pos[1] >= float64(hi.Y()+1) ||
-			pos[2] < float64(lo.Z()) || pos[2] >= float64(hi.Z()+1) {
+		in := true
+		for i := range 3 {
+			in = in && pos[i] >= float64(lo[i]) && pos[i] < float64(hi[i]+1)
+			pos[i] -= float64(lo[i])
+		}
+		if !in {
 			continue
 		}
-		data := deepCopyCompound(e.Data)
-		data["Pos"] = []any{
-			float32(pos[0] - float64(lo.X())),
-			float32(pos[1] - float64(lo.Y())),
-			float32(pos[2] - float64(lo.Z())),
+		setEntityPos(data, pos)
+		to, err := out.at(int(pos[0]), int(pos[2]))
+		if err != nil {
+			return err
 		}
-		// In memory the ID lives beside the NBT and is written into it only on
-		// encode. Without this, an entity never saved would be pasted as ID 0.
-		if _, ok := data["UniqueID"].(int64); !ok {
-			data["UniqueID"] = e.ID
-		}
-		s.data.Entities = append(s.data.Entities, data)
+		addEntity(to, e.ID, data)
 	}
+	return nil
 }
 
-// chunkLayers returns the highest storage layer count in a chunk, bounded by
-// what the format accepts.
-func chunkLayers(ch *chunk.Chunk) uint8 {
-	n := 1
-	for _, sub := range ch.Sub() {
-		if l := len(sub.Layers()); l > n {
-			n = l
-		}
-	}
-	return uint8(min(n, format.MaxLayers))
-}
-
-// setLocal writes a runtime ID at a structure-local position, allocating the
-// cell when needed.
-func (s *Structure) setLocal(x, y, z int, layer uint8, rid uint32) {
-	idx := format.CellIndex(s.data.Size, int32(x>>4), int32(y>>4), int32(z>>4))
-	cell := s.data.Cells[idx]
-	if cell == nil {
-		cell = chunk.NewSubChunk(s.air)
-		s.data.Cells[idx] = cell
-	}
-	cell.SetBlock(uint8(x&15), uint8(y&15), uint8(z&15), layer, rid)
-}
-
-// PasteInto writes the structure into a provider's stored world at position
-// `at` (the structure's origin offset is applied). Blocks, block entities and
-// entities are carried; with SkipAir, air positions leave existing blocks
-// untouched. Positions outside the dimension's range are dropped.
+// PasteInto writes the structure into a stored world, at a position plus the
+// structure's origin. Its markers are added to those of the world. What lies
+// above or below the dimension is left out.
+//
+// Do not use it on the world of a running server: dragonfly keeps loaded chunks
+// in memory and writes them over the change. Use tx.BuildStructure there.
 func (s *Structure) PasteInto(p *Provider, dim world.Dimension, at cube.Pos) error {
-	// Chunk keys are int32. A position beyond that range would be narrowed
-	// silently, landing elsewhere or merging two columns. Checking `at` before
-	// adding the origin also keeps the addition from overflowing.
-	if err := checkPasteCoords("paste position", at); err != nil {
-		return err
+	d := p.In(dim)
+	if d.err != nil {
+		return d.err
 	}
-	base := cube.Pos{
-		at.X() + int(s.data.Origin[0]),
-		at.Y() + int(s.data.Origin[1]),
-		at.Z() + int(s.data.Origin[2]),
-	}
-	if err := checkPasteCoords("paste position plus the structure origin", base); err != nil {
-		return err
-	}
-	sz := s.data.Size
 	r := dim.Range()
+	return d.paste(s, at, r[0]>>4, (r[1]-r[0]+1)>>4)
+}
 
-	// Preserved unknown states, keyed by cell, layer and cell-local index.
-	type cellKey struct {
-		cell  int32
-		layer uint8
-		idx   uint16
+// Paste is PasteInto for a dimension. A chunk that does not exist yet gets the
+// height of the others, so there must be at least one.
+func (d *Dimension) Paste(s *Structure, at cube.Pos) error {
+	if d.err != nil {
+		return d.err
 	}
-	srcUnknown := make(map[cellKey]uint32, len(s.data.Unknown))
-	uniform := make(map[cellKey]uint32, len(s.data.Unknown))
-	for _, u := range s.data.Unknown {
-		if u.Index == format.WholeStorage {
-			uniform[cellKey{cell: u.Section, layer: u.Layer}] = u.State
-			continue
+	if dim, ok := DimensionByName(d.name); ok {
+		return s.PasteInto(d.p, dim, at)
+	}
+	for _, pos := range d.Positions() {
+		c, err := d.Chunk(pos[0], pos[1])
+		if err != nil {
+			return err
 		}
-		srcUnknown[cellKey{cell: u.Section, layer: u.Layer, idx: u.Index}] = u.State
+		return d.paste(s, at, c.MinSection, c.Sections)
 	}
+	return fmt.Errorf("pile: the height of dimension %s is not known", d.name)
+}
 
-	type colKey [2]int32
-	touched := map[colKey]*chunk.Column{}
-	// Destination sidecars start from what the column already had, so the paste
-	// does not drop states elsewhere in the chunk; its own are appended.
-	sides := map[colKey]*sidecar{}
-	stateBase := map[colKey]uint32{}
-	sideFor := func(k colKey) (*sidecar, uint32) {
-		sd, ok := sides[k]
-		if !ok {
-			cur := p.columnSidecar(world.ChunkPos{k[0], k[1]}, dim)
-			sd = &sidecar{
-				unknown:    append([]format.UnknownBlock(nil), cur.unknown...),
-				ticks:      append([]format.UnknownTick(nil), cur.ticks...),
-				states:     append(append([]format.BlockState(nil), cur.states...), s.data.UnknownStates...),
-				bioUnknown: cur.bioUnknown,
-				bioNames:   cur.bioNames,
-			}
-			sides[k] = sd
-			stateBase[k] = uint32(len(cur.states))
-		}
-		return sd, stateBase[k]
+func (d *Dimension) paste(s *Structure, at cube.Pos, minSection, sections int) error {
+	if d.p.conf.readOnly {
+		return ErrReadOnly
 	}
-	columnFor := func(wx, wz int) (*chunk.Column, error) {
-		k := colKey{int32(wx >> 4), int32(wz >> 4)}
-		if c, ok := touched[k]; ok {
-			return c, nil
-		}
-		c, err := p.LoadColumn(world.ChunkPos{k[0], k[1]}, dim)
-		if errors.Is(err, leveldb.ErrNotFound) {
-			c = &chunk.Column{Chunk: chunk.New(s.reg, r)}
-		} else if err != nil {
+	if err := checkCoords("position", at); err != nil {
+		return err
+	}
+	base := at.Add(s.Origin())
+	if err := errors.Join(checkCoords("position", base), checkCoords("position", base.Add(s.Dimensions()).Sub(cube.Pos{1, 1, 1}))); err != nil {
+		return err
+	}
+	world := newEditors(func(pos chunkPos) (*format.Editor, error) {
+		c, err := d.Chunk(pos[0], pos[1])
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
-		touched[k] = c
-		return c, nil
-	}
-
-	layerN := s.layerCount()
-
-	// preserved returns the preserved state at a local position, if any. Where the
-	// placeholder resolves to air, an air test would miss it.
-	preserved := func(lx, ly, lz int, layer uint8) (uint32, bool) {
-		if len(s.data.Unknown) == 0 {
-			return 0, false
+		return d.p.editor(c, pos, minSection, sections)
+	})
+	state := s.translator(d.p.reg)
+	size := s.info.Size
+	for cx := int32(0); cx<<4 < size[0]; cx++ {
+		for cz := int32(0); cz<<4 < size[2]; cz++ {
+			if err := s.pasteChunk(world, chunkPos{cx, cz}, base, state); err != nil {
+				return err
+			}
 		}
-		cell := int32(format.CellIndex(sz, int32(lx>>4), int32(ly>>4), int32(lz>>4)))
-		idx := uint16(lx&15)<<8 | uint16(lz&15)<<4 | uint16(ly&15)
-		if state, ok := srcUnknown[cellKey{cell: cell, layer: layer, idx: idx}]; ok {
-			return state, true
-		}
-		state, ok := uniform[cellKey{cell: cell, layer: layer}]
-		return state, ok
 	}
-	// wrote reports whether the paste owns a local position, and so must also
-	// clear stale content there.
-	wrote := func(lx, ly, lz int) bool {
-		if !s.skipAir {
+	for _, pos := range world.order {
+		c, err := world.m[pos].Chunk()
+		if err != nil {
+			return err
+		}
+		if err := d.StoreChunk(c); err != nil {
+			return err
+		}
+	}
+	if len(s.markers) == 0 {
+		return nil
+	}
+	markers := mapMarkers(s.markers, func(v any) any { return movePlace(v, base) })
+	for i := range markers {
+		markers[i].Dimension = d.name
+	}
+	return d.editMarkers(func(old []Marker) []Marker { return slices.Concat(old, markers) })
+}
+
+// translator returns a function that gives a state of the structure in another
+// registry.
+func (s *Structure) translator(to *format.Registry) func(*format.State) (*format.State, error) {
+	if to == s.reg {
+		return func(st *format.State) (*format.State, error) { return st, nil }
+	}
+	known := map[*format.State]*format.State{s.reg.Air(): to.Air()}
+	return func(st *format.State) (*format.State, error) {
+		n := known[st]
+		if n == nil {
+			var err error
+			if n, err = to.State(st.Name, st.Properties, st.Version); err != nil {
+				return nil, err
+			}
+			known[st] = n
+		}
+		return n, nil
+	}
+}
+
+func (s *Structure) pasteChunk(world *editors, pos chunkPos, base cube.Pos, translate func(*format.State) (*format.State, error)) error {
+	src, err := s.edit(pos)
+	if err != nil {
+		return err
+	}
+	layers := max(1, src.Layers())
+	air := s.reg.Air()
+	ox, oz := int(pos[0])<<4, int(pos[1])<<4
+	// owned reports whether the structure decides what is at a position.
+	owned := func(x, y, z int) bool {
+		b := src.Block(uint8(x&15), y, uint8(z&15), 0)
+		if b == format.Nothing {
+			return false
+		}
+		if !s.skipAir || b != air {
 			return true
 		}
-		for layer := range layerN {
-			if s.cellRid(int32(lx), int32(ly), int32(lz), layer) != s.air {
-				return true
-			}
-			if _, ok := preserved(lx, ly, lz, layer); ok {
+		for l := 1; l < layers; l++ {
+			if src.Block(uint8(x&15), y, uint8(z&15), uint8(l)) != air {
 				return true
 			}
 		}
 		return false
 	}
-
-	for x := 0; x < int(sz[0]); x++ {
-		for z := 0; z < int(sz[2]); z++ {
-			wx, wz := base.X()+x, base.Z()+z
-			var col *chunk.Column
-			for y := 0; y < int(sz[1]); y++ {
-				wy := base.Y() + y
-				if wy < r[0] || wy > r[1] {
+	for x := ox; x < min(ox+16, int(s.info.Size[0])); x++ {
+		for z := oz; z < min(oz+16, int(s.info.Size[2])); z++ {
+			// The chunk is only opened if the structure changes it.
+			var to *format.Editor
+			wx, wz := base[0]+x, base[2]+z
+			lx, lz := uint8(wx&15), uint8(wz&15)
+			n := 0
+			for y := range int(s.info.Size[1]) {
+				if !owned(x, y, z) {
 					continue
 				}
-				if s.skipAir && !wrote(x, y, z) {
+				if to == nil {
+					if to, err = world.at(wx, wz); err != nil {
+						return err
+					}
+					n = max(layers, to.Layers())
+				}
+				wy := base[1] + y
+				if !to.Contains(wy) {
 					continue
 				}
-				// Load the destination column only once the paste owns a position in
-				// it, so an all-air SkipAir paste does not create empty chunks.
-				if col == nil {
-					c, err := columnFor(wx, wz)
+				for l := range n {
+					st, err := translate(src.Block(uint8(x&15), y, uint8(z&15), uint8(l)))
 					if err != nil {
 						return err
 					}
-					col = c
-				}
-				for layer := range layerN {
-					rid := s.cellRid(int32(x), int32(y), int32(z), layer)
-					if layer == 0 && rid == s.air && s.skipAir {
-						if _, ok := preserved(x, y, z, layer); !ok {
-							continue
-						}
-					}
-					col.Chunk.SetBlock(uint8(wx&15), int16(wy), uint8(wz&15), layer, rid)
-				}
-
-				if len(s.data.Unknown) > 0 {
-					dstSec := int32(wy >> 4)
-					dstIdx := uint16(wx&15)<<8 | uint16(wz&15)<<4 | uint16(wy&15)
-					for layer := range layerN {
-						if state, ok := preserved(x, y, z, layer); ok {
-							k := colKey{int32(wx >> 4), int32(wz >> 4)}
-							sd, sbase := sideFor(k)
-							sd.unknown = append(sd.unknown, format.UnknownBlock{
-								Section: dstSec, Layer: layer, Index: dstIdx, State: sbase + state,
-							})
-						}
-					}
+					to.SetBlock(lx, wy, lz, uint8(l), st)
 				}
 			}
-		}
-	}
-
-	// Drop preserved states at positions the paste overwrote: the pasted
-	// content owns them now.
-	for k, sd := range sides {
-		kept := sd.unknown[:0]
-		for _, u := range sd.unknown {
-			lx := int(u.Index>>8&15) + int(k[0])*16 - base.X()
-			ly := int(u.Section)*16 + int(u.Index&15) - base.Y()
-			lz := int(u.Index>>4&15) + int(k[1])*16 - base.Z()
-			inside := lx >= 0 && ly >= 0 && lz >= 0 &&
-				lx < int(sz[0]) && ly < int(sz[1]) && lz < int(sz[2])
-			if inside && wrote(lx, ly, lz) && u.State < stateBase[k] {
-				continue // an inherited entry the paste replaced
-			}
-			kept = append(kept, u)
-		}
-		sd.unknown = kept
-	}
-
-	// Remove block entities the paste overwrote; the structure's own follow.
-	for _, col := range touched {
-		kept := col.BlockEntities[:0]
-		for _, be := range col.BlockEntities {
-			lx := be.Pos.X() - base.X()
-			ly := be.Pos.Y() - base.Y()
-			lz := be.Pos.Z() - base.Z()
-			inside := lx >= 0 && ly >= 0 && lz >= 0 &&
-				lx < int(sz[0]) && ly < int(sz[1]) && lz < int(sz[2])
-			if inside && wrote(lx, ly, lz) {
+			if to == nil {
 				continue
 			}
-			kept = append(kept, be)
+			c := to.Edited()
+			c.BlockEntities = slices.DeleteFunc(c.BlockEntities, func(e format.BlockEntity) bool {
+				y := int(e.Y) - base[1]
+				return e.X == lx && e.Z == lz && y >= 0 && y < int(s.info.Size[1]) && owned(x, y, z)
+			})
+			// Updates of blocks that are no longer there.
+			c.Updates = slices.DeleteFunc(c.Updates, func(u format.Update) bool {
+				y := int(u.Y) - base[1]
+				return u.X == lx && u.Z == lz && y >= 0 && y < int(s.info.Size[1]) && owned(x, y, z)
+			})
 		}
-		col.BlockEntities = kept
 	}
-	for _, be := range s.data.BlockEntities {
-		wx, wy, wz := base.X()+int(be.Pos[0]), base.Y()+int(be.Pos[1]), base.Z()+int(be.Pos[2])
-		if wy < r[0] || wy > r[1] {
-			continue
-		}
-		col, err := columnFor(wx, wz)
+	from := src.Edited()
+	for _, e := range from.BlockEntities {
+		wx, wy, wz := base[0]+ox+int(e.X), base[1]+int(e.Y), base[2]+oz+int(e.Z)
+		data, err := format.UnmarshalNBT(e.NBT)
 		if err != nil {
 			return err
 		}
-		data := deepCopyCompound(be.Data)
-		data["x"], data["y"], data["z"] = int32(wx), int32(wy), int32(wz)
-		col.BlockEntities = append(col.BlockEntities, chunk.BlockEntity{
-			Pos: cube.Pos{wx, wy, wz}, Data: data,
-		})
+		movePair(data, func(x, z int) (int, int) { return x + base[0], z + base[2] })
+		to, err := world.at(wx, wz)
+		if err != nil {
+			return err
+		}
+		if to.Contains(wy) {
+			to.SetBlockEntity(uint8(wx&15), wy, uint8(wz&15), data)
+		}
 	}
-	for _, e := range s.data.Entities {
-		pos, ok := entityPos(e)
+	for _, e := range from.Entities {
+		data, err := format.UnmarshalNBT(e.NBT)
+		if err != nil {
+			return err
+		}
+		p, ok := entityPos(data)
 		if !ok {
 			continue
 		}
-		wx, wy, wz := pos[0]+float64(base.X()), pos[1]+float64(base.Y()), pos[2]+float64(base.Z())
-		if wy < float64(r[0]) || wy > float64(r[1])+1 {
-			continue // outside the dimension, like out-of-range blocks
+		for i := range p {
+			p[i] += float64(base[i])
 		}
-		col, err := columnFor(int(math.Floor(wx)), int(math.Floor(wz)))
+		to, err := world.at(int(math.Floor(p[0])), int(math.Floor(p[2])))
 		if err != nil {
 			return err
 		}
-		data := deepCopyCompound(e)
-		data["Pos"] = []any{float32(wx), float32(wy), float32(wz)}
-		id, _ := data["UniqueID"].(int64)
-		col.Entities = append(col.Entities, chunk.Entity{ID: id, Data: data})
-	}
-
-	for k, col := range touched {
-		// A nil sidecar keeps the preserved states the provider already had.
-		if err := p.storeColumn(world.ChunkPos{k[0], k[1]}, dim, col, sides[k]); err != nil {
-			return err
+		if !to.Contains(int(math.Floor(p[1]))) {
+			continue
 		}
+		setEntityPos(data, p)
+		// Another ID at every place, because the structure can be pasted more than once.
+		id := e.ID
+		for _, v := range base {
+			id = otherID(id ^ int64(v))
+		}
+		addEntity(to, id, data)
 	}
 	return nil
-}
-
-// entityPos extracts an entity's position from its NBT data.
-func entityPos(data map[string]any) ([3]float64, bool) {
-	switch pos := data["Pos"].(type) {
-	case []any:
-		if len(pos) == 3 {
-			var out [3]float64
-			for i := range 3 {
-				switch v := pos[i].(type) {
-				case float32:
-					out[i] = float64(v)
-				case float64:
-					out[i] = v
-				default:
-					return out, false
-				}
-			}
-			return out, true
-		}
-	case []float32:
-		if len(pos) == 3 {
-			return [3]float64{float64(pos[0]), float64(pos[1]), float64(pos[2])}, true
-		}
-	}
-	return [3]float64{}, false
 }

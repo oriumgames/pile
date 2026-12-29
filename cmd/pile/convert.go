@@ -1,173 +1,156 @@
 package main
 
 import (
-	"cmp"
 	"errors"
-	"flag"
 	"fmt"
-	"github.com/df-mc/dragonfly/server/world"
-	"slices"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/oriumgames/pile"
 )
 
-func cmdConvert(args []string) error {
-	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
-	permissive := fs.Bool("permissive", false,
-		"register block states the registry does not know, so a world using a behaviour pack converts")
-	limit := addDecodeLimit(fs)
-	if err := fs.Parse(args); err != nil {
+func cmdConvert(c *call) error {
+	if err := c.parse(2, 2); err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return errors.New("usage: pile convert [--permissive] [--max-decoded n] <src> <dst>")
-	}
-	src, dst := fs.Arg(0), fs.Arg(1)
-	switch {
-	case isMcdb(src):
-		return convertMcdbToPile(src, dst, *permissive)
-	case isPile(src):
-		return convertPileToMcdb(src, dst, limit)
-	default:
-		return fmt.Errorf("%s is neither an mcdb world (level.dat) nor a pile world (*.pile)", src)
-	}
-}
-
-func isMcdb(dir string) bool { return pile.IsMCDB(dir) }
-
-func isPile(dir string) bool { return pile.IsPile(dir) }
-
-// convertMcdbToPile is pile.ImportMCDB plus the line the CLI prints. With
-// permissive set, every source state the registry does not know is first
-// registered as a placeholder; without it, dragonfly's decoder stops at the
-// first chunk holding such a state.
-func convertMcdbToPile(src, dst string, permissive bool) error {
-	// The process-wide registry, because in dragonfly v0.11.1 a clone panics on
-	// Finalize. The placeholders leak into it, but this CLI then exits.
-	reg := world.DefaultBlockRegistry
-	if permissive {
-		added, err := pile.RegisterMCDBStates(src, reg)
+	from, to := c.path[0], c.path[1]
+	if !pile.IsMCDB(from) {
+		if st, err := os.Stat(from); err == nil && st.IsDir() {
+			if _, err := c.read(from); err != nil {
+				return fmt.Errorf("%s is not a leveldb world, because it has no level.dat; as a pile world: %w", from, err)
+			}
+		}
+		n, err := pile.ExportMCDB(from, to, c.options()...)
 		if err != nil {
 			return err
 		}
-		if added > 0 {
-			fmt.Printf("registered %d block states this build does not know\n", added)
+		printf("converted %s: %s\n", plural(n, "chunk"), to)
+		p, err := c.read(from)
+		if err != nil {
+			return err
 		}
+		defer p.Close()
+		if len(p.UserData()) > 0 || len(p.AllMarkers()) > 0 {
+			printf("leveldb worlds have no place for user data and markers; they are only in %s\n", from)
+		}
+		return nil
 	}
-	reg.Finalize()
-	n, err := pile.ImportMCDB(src, dst, pile.Registry(reg))
-	if err != nil {
-		if !permissive && strings.Contains(err.Error(), "cannot get runtime ID of block state") {
-			return unresolvedConvertError(err, src)
-		}
+	n, err := pile.ImportMCDB(from, to, c.options()...)
+	left := errors.Is(err, pile.ErrLeftOut)
+	if left {
+		printf("%s\n", strings.ReplaceAll(err.Error(), "pile: ", ""))
+	} else if err != nil {
 		return err
 	}
-	fmt.Printf("converted %d chunks: %s -> %s\n", n, src, dst)
+	printf("converted %s: %s\n", plural(n, "chunk"), to)
+	p, err := c.read(to)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	unknown, err := unknownStates(p, nil, nil)
+	if err != nil {
+		return err
+	}
+	if n := len(unknown); n > 0 {
+		printf("%s not known to this version of pile; they are kept, and `pile check %s` lists them\n", plural(n, "block state"), to)
+	}
+	if left {
+		return fmt.Errorf("%s was made, but something is missing, see above", to)
+	}
 	return nil
 }
 
-// convertPileToMcdb is pile.ExportMCDB plus the line the CLI prints.
-func convertPileToMcdb(src, dst string, limit decodeLimit) error {
-	n, err := pile.ExportMCDB(src, dst, limit.providerOpts()...)
-	if err != nil {
-		return err
+// dimensionNames is the --dim flag of upgrade: 1000=my:dimension.
+type dimensionNames map[int]string
+
+func (d dimensionNames) String() string { return "" }
+
+func (d dimensionNames) Set(s string) error {
+	n, name, ok := strings.Cut(s, "=")
+	id, err := strconv.Atoi(n)
+	if !ok || err != nil || name == "" {
+		return fmt.Errorf("%q is not of the form 1000=my:dimension", s)
 	}
-	fmt.Printf("converted %d chunks: %s -> %s\n", n, src, dst)
+	d[id] = name
 	return nil
 }
 
-// unresolvedConvertError explains a conversion that stopped on a block state
-// the registry could not resolve. A custom block needs --permissive. A
-// minecraft: block means the world and this build's Minecraft version differ,
-// and --permissive would leave vanilla blocks as placeholders. The world's
-// palette is scanned to tell the two apart.
-func unresolvedConvertError(cause error, src string) error {
-	states, scanErr := pile.MCDBBlockStates(src)
-	if scanErr != nil {
-		// The scan only adds an explanation. If it fails, the original error
-		// still stands.
-		return fmt.Errorf("%w\n\nthis world uses blocks this build does not know; "+
-			"re-run with --permissive to convert it anyway", cause)
+func cmdUpgrade(c *call) error {
+	dims := dimensionNames{}
+	rec := c.Bool("recover", false, "accept a file whose newest state is damaged, using the one before it")
+	c.Var(dims, "dim", "name of a custom dimension: 1000=my:dimension for dim1000.pile")
+	if err := c.parse(1, 2); err != nil {
+		return err
 	}
-	reg := world.DefaultBlockRegistry
-	reg.Finalize()
-
-	vanilla, custom := map[string]int{}, map[string]int{}
-	worldVersion := int32(0)
-	for _, st := range states {
-		// A world is as new as its newest entry, so take the maximum over every
-		// state; the unresolved ones are typically the oldest.
-		worldVersion = max(worldVersion, st.Version)
-		if _, ok := reg.StateToRuntimeID(st.Name, st.Properties); ok {
-			continue
-		}
-		if strings.HasPrefix(st.Name, "minecraft:") {
-			vanilla[st.Name]++
-		} else {
-			custom[st.Name]++
-		}
+	to := ""
+	if len(c.path) == 2 {
+		to = c.path[1]
 	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "%v\n\n", cause)
-	fmt.Fprintf(&b, "%d block states in this world do not resolve against this build:\n",
-		countStates(vanilla)+countStates(custom))
-	if n := len(custom); n > 0 {
-		fmt.Fprintf(&b, "  %d from behaviour packs (%d identifiers)\n", countStates(custom), n)
-		for _, name := range topNames(custom, 6) {
-			fmt.Fprintf(&b, "      %-42s %d states\n", name, custom[name])
-		}
+	r, err := pile.Upgrade(c.path[0], to, pile.UpgradeOptions{Dimensions: dims, Recover: *rec}, c.options()...)
+	if err != nil {
+		return err
 	}
-	if n := len(vanilla); n > 0 {
-		fmt.Fprintf(&b, "  %d vanilla minecraft: blocks (%d identifiers)\n", countStates(vanilla), n)
-		for _, name := range topNames(vanilla, 6) {
-			fmt.Fprintf(&b, "      %-42s %d states\n", name, vanilla[name])
-		}
-		fmt.Fprintf(&b, "\nVanilla identifiers this build's block list does not contain mean the world and\n"+
-			"the block list are different ages, not that a pack is involved. This world's\n"+
-			"palette is written at block version %s. Minecraft has since split blocks like\n"+
-			"minecraft:carpet into minecraft:blue_carpet and friends, so the old spellings no\n"+
-			"longer resolve.\n", blockVersionString(worldVersion))
-		fmt.Fprintf(&b, "Opening the world once in a current Minecraft, or running it through chunker,\n"+
-			"upgrades the states, and is the fix worth doing.\n")
+	printf("upgraded %s: %s (%d bytes, before %d)\n", plural(r.Chunks, "chunk"), r.Path, r.NewSize, r.OldSize)
+	if len(r.Snapshots) > 0 {
+		printf("upgraded snapshots: %s\n", strings.Join(r.Snapshots, ", "))
 	}
-	fmt.Fprintf(&b, "\n--permissive converts it as it stands, keeping every identifier exactly as the\n"+
-		"world spells it. `pile blocks %s` lists them without converting.", src)
-	if len(vanilla) > 0 {
-		fmt.Fprintf(&b, "\nBut a vanilla block kept as a placeholder still will not render or behave on the\n"+
-			"server, which for a lobby is most of the point of the lobby.")
+	for _, s := range r.Skipped {
+		printf("not upgraded: %s\n", s)
 	}
-	return errors.New(b.String())
+	for _, f := range r.Unfinished {
+		printf("%s ends with a save that was not finished; the one before it was used\n", f)
+	}
+	for _, f := range r.Recovered {
+		printf("%s was damaged; an earlier state of it was used\n", f)
+	}
+	switch {
+	case r.Structure && r.Backup != "":
+		printf("the old file is now %s\n", r.Backup)
+	default:
+		printf("%s was not changed; delete it when you no longer need it\n", c.path[0])
+	}
+	return nil
 }
 
-func countStates(m map[string]int) int {
-	n := 0
-	for _, v := range m {
-		n += v
+func cmdRepair(c *call) error {
+	if err := c.parse(2, 2); err != nil {
+		return err
 	}
-	return n
-}
-
-// topNames returns the identifiers with the most states, most first.
-func topNames(m map[string]int, k int) []string {
-	names := make([]string, 0, len(m))
-	for n := range m {
-		names = append(names, n)
+	r, err := pile.Repair(c.path[0], c.path[1], c.options()...)
+	if err != nil {
+		return err
 	}
-	slices.SortFunc(names, func(a, b string) int {
-		if m[a] != m[b] {
-			return cmp.Compare(m[b], m[a])
+	printf("saved %s: %s\n", plural(r.Chunks, "chunk"), c.path[1])
+	printChunks := func(chunks []pile.DamagedChunk) {
+		for i, d := range chunks {
+			if i == 20 {
+				printf("  and %d more\n", len(chunks)-i)
+				break
+			}
+			printf("  (%d,%d) %s\n", d.X, d.Z, d.Dimension)
 		}
-		return cmp.Compare(a, b)
-	})
-	return names[:min(k, len(names))]
-}
-
-// blockVersionString renders a Bedrock block version, which packs four bytes.
-func blockVersionString(v int32) string {
-	if v == 0 {
-		return "an unrecorded version"
 	}
-	return fmt.Sprintf("%d.%d.%d.%d", (v>>24)&0xFF, (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF)
+	if len(r.Older) > 0 {
+		printf("%s from an earlier save, because the newest copy is damaged:\n", plural(len(r.Older), "chunk"))
+		printChunks(r.Older)
+	}
+	if len(r.Lost) > 0 {
+		printf("%s lost:\n", plural(len(r.Lost), "chunk"))
+		printChunks(r.Lost)
+	}
+	switch {
+	case r.WorldDataLost:
+		printf("lost: the name, spawn and all other settings, the markers and the user data\n")
+	case r.WorldDataOlder:
+		printf("the settings, markers and user data may be from an earlier save\n")
+	}
+	if r.Entities > 0 {
+		printf("%d entities and block entities were left out, because their data is damaged\n", r.Entities)
+	}
+	if r.ListDamaged {
+		printf("the list of chunks was damaged, so chunks that were deleted may be back, and lost ones are not known\n")
+	}
+	return nil
 }

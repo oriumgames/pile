@@ -1,148 +1,155 @@
 package pile
 
 import (
+	"strings"
+
+	"fmt"
+	"slices"
+
 	"github.com/oriumgames/pile/format"
 )
 
-// Rotate returns the structure rotated clockwise (viewed from above) by
-// quarters*90 degrees around the Y axis, with the paste anchor reset to zero. A
-// multiple of four quarters returns s itself, not a copy.
+// Rotate returns the structure turned clockwise, seen from above, by a number of
+// quarter turns, with its blocks, entities and markers. The origin turns along,
+// so a structure still turns around the position it is pasted at.
 //
-// Block state rotation is best effort: the common Bedrock direction properties
-// rotate, which covers stairs, logs, signs, doors, furnaces and chests. Others,
-// such as rail curves, keep their state and may need manual fixing.
-func (s *Structure) Rotate(quarters int) *Structure {
-	quarters = ((quarters % 4) + 4) % 4
-	out := s
-	for range quarters {
-		out = out.rotateOnce()
+// The direction properties of blocks that are common in Bedrock are turned:
+// those of stairs, logs, signs, doors, furnaces, chests, rails, walls and many more.
+// Blocks with others keep their state.
+func (s *Structure) Rotate(quarters int) (*Structure, error) {
+	for range (quarters%4 + 4) % 4 {
+		var err error
+		if s, err = s.rotateOnce(); err != nil {
+			return nil, fmt.Errorf("pile: rotate structure: %w", err)
+		}
 	}
-	return out
+	return s, nil
 }
 
-// rotateOnce rotates a structure a single quarter turn clockwise.
-func (s *Structure) rotateOnce() *Structure {
-	sz := s.data.Size
-	nsz := [3]int32{sz[2], sz[1], sz[0]}
-	data, err := format.NewStructureData(nsz)
-	if err != nil {
-		panic("pile: rotate: " + err.Error()) // same volume; cannot fail
-	}
-	out := newStructure(data)
-	out.reg, out.air, out.skipAir = s.reg, s.air, s.skipAir
-	out.data.UserData = append([]byte(nil), s.data.UserData...)
-	out.data.UnknownStates = append([]format.BlockState(nil), s.data.UnknownStates...)
+func (s *Structure) rotateOnce() (*Structure, error) {
+	sizeX, sizeZ := int(s.info.Size[0]), int(s.info.Size[2])
+	out := *s
+	out.info.Size = [3]int32{s.info.Size[2], s.info.Size[1], s.info.Size[0]}
+	// The block at the lowest corner afterwards is the one that had X 0 and the
+	// highest Z.
+	out.info.Origin = [3]int32{-(s.info.Origin[2] + s.info.Size[2] - 1), s.info.Origin[1], s.info.Origin[0]}
+	out.chunks = make(map[chunkPos]*format.Chunk, len(s.chunks))
+	out.markers = mapMarkers(s.markers, func(v any) any { return turnPlace(v, sizeZ) })
+	out.user = slices.Clone(s.user)
 
-	// Preserved unknown states, keyed by their source cell, layer and index.
-	type cellKey struct {
-		cell  int32
-		layer uint8
-		idx   uint16
-	}
-	srcUnknown := make(map[cellKey]uint32, len(s.data.Unknown))
-	uniform := make(map[cellKey]uint32, len(s.data.Unknown))
-	for _, u := range s.data.Unknown {
-		if u.Index == format.WholeStorage {
-			uniform[cellKey{cell: u.Section, layer: u.Layer}] = u.State
-			continue
+	turned := map[*format.State]*format.State{s.reg.Air(): s.reg.Air(), format.Nothing: format.Nothing}
+	turn := func(st *format.State) *format.State {
+		n := turned[st]
+		if n == nil {
+			n = s.rotateState(st)
+			turned[st] = n
 		}
-		srcUnknown[cellKey{cell: u.Section, layer: u.Layer, idx: u.Index}] = u.State
+		return n
 	}
-	layerN := s.layerCount()
-
-	// Clockwise from above: (x, z) -> (sizeZ-1-z, x).
-	rotPos := func(x, z int32) (int32, int32) { return sz[2] - 1 - z, x }
-
-	stateCache := map[uint32]uint32{}
-	for x := int32(0); x < sz[0]; x++ {
-		for y := int32(0); y < sz[1]; y++ {
-			for z := int32(0); z < sz[2]; z++ {
-				for layer := range layerN {
-					nx, nz := rotPos(x, z)
-					if rid := s.cellRid(x, y, z, layer); rid != s.air {
-						out.setLocal(int(nx), int(y), int(nz), layer, s.rotateRid(rid, stateCache))
+	to := newEditors(out.edit)
+	for _, c := range s.Chunks() {
+		src, err := format.Edit(c, true, s.reg)
+		if err != nil {
+			return nil, err
+		}
+		ox, oz := int(c.X)<<4, int(c.Z)<<4
+		for _, st := range c.Blocks.Storages {
+			for x := ox; x < min(ox+16, sizeX); x++ {
+				for z := oz; z < min(oz+16, sizeZ); z++ {
+					nx, nz := sizeZ-1-z, x
+					e, err := to.at(nx, nz)
+					if err != nil {
+						return nil, err
 					}
-
-					// Not behind the air test: where the placeholder resolves to
-					// air, an unresolved block reads as air.
-					if len(s.data.Unknown) == 0 {
-						continue
-					}
-					srcCell := int32(format.CellIndex(sz, x>>4, y>>4, z>>4))
-					srcIdx := uint16(x&15)<<8 | uint16(z&15)<<4 | uint16(y&15)
-					state, ok := srcUnknown[cellKey{cell: srcCell, layer: layer, idx: srcIdx}]
-					if !ok {
-						state, ok = uniform[cellKey{cell: srcCell, layer: layer}]
-					}
-					if ok {
-						out.data.Unknown = append(out.data.Unknown, format.UnknownBlock{
-							Section: int32(format.CellIndex(nsz, nx>>4, y>>4, nz>>4)),
-							Layer:   layer,
-							Index:   uint16(nx&15)<<8 | uint16(nz&15)<<4 | uint16(y&15),
-							State:   state,
-						})
+					for y := st.Section << 4; y < min(st.Section<<4+16, int(s.info.Size[1])); y++ {
+						e.SetBlock(uint8(nx&15), y, uint8(nz&15), st.Layer, turn(src.Block(uint8(x&15), y, uint8(z&15), st.Layer)))
 					}
 				}
 			}
 		}
-	}
-	for _, be := range s.data.BlockEntities {
-		nx, nz := rotPos(be.Pos[0], be.Pos[2])
-		data := deepCopyCompound(be.Data)
-		npos := [3]int32{nx, be.Pos[1], nz}
-		out.data.BlockEntities = append(out.data.BlockEntities, format.StructureBlockEntity{Pos: npos, Data: data})
-		out.bes[npos] = data
-	}
-	for _, e := range s.data.Entities {
-		data := deepCopyCompound(e)
-		if pos, ok := entityPos(e); ok {
-			// Continuous coordinates rotate as (x, z) -> (sizeZ - z, x).
-			data["Pos"] = []any{
-				float32(float64(sz[2]) - pos[2]),
-				float32(pos[1]),
-				float32(pos[0]),
+		for _, be := range c.BlockEntities {
+			data, err := format.UnmarshalNBT(be.NBT)
+			if err != nil {
+				return nil, err
 			}
+			movePair(data, func(x, z int) (int, int) { return sizeZ - 1 - z, x })
+			if yaw, ok := data["Rotation"].(float32); ok { // a skull on the ground
+				if yaw += 90; yaw >= 360 { // dragonfly expects 0 to 360 here
+					yaw -= 360
+				}
+				data["Rotation"] = yaw
+			}
+			nx, nz := sizeZ-1-(oz|int(be.Z)), ox|int(be.X)
+			if nx < 0 || nz >= sizeX {
+				continue
+			}
+			e, err := to.at(nx, nz)
+			if err != nil {
+				return nil, err
+			}
+			e.SetBlockEntity(uint8(nx&15), int(be.Y), uint8(nz&15), data)
 		}
-		if yaw, ok := data["Yaw"].(float32); ok {
-			data["Yaw"] = yaw + 90
+		for _, en := range c.Entities {
+			data, err := format.UnmarshalNBT(en.NBT)
+			if err != nil {
+				return nil, err
+			}
+			nx, nz := sizeZ-1-oz, ox
+			if p, ok := entityPos(data); ok {
+				p[0], p[2] = float64(sizeZ)-p[2], p[0]
+				setEntityPos(data, p)
+				// Exactly on the edge counts as inside.
+				nx, nz = max(0, min(int(p[0]), sizeZ-1)), max(0, min(int(p[2]), sizeX-1))
+			}
+			turnEntity(data)
+			e, err := to.at(max(0, nx), nz)
+			if err != nil {
+				return nil, err
+			}
+			addEntity(e, en.ID, data)
 		}
-		out.data.Entities = append(out.data.Entities, data)
 	}
-	return out
+	for _, pos := range to.order {
+		if err := out.finish(pos, to.m[pos]); err != nil {
+			return nil, err
+		}
+	}
+	return &out, nil
 }
 
-// cellRid reads a runtime ID at a local position on any storage layer.
-func (s *Structure) cellRid(x, y, z int32, layer uint8) uint32 {
-	sz := s.data.Size
-	if x < 0 || y < 0 || z < 0 || x >= sz[0] || y >= sz[1] || z >= sz[2] {
-		return s.air
+// turnEntity turns the direction an entity looks and moves in.
+func turnEntity(data map[string]any) {
+	if yaw, ok := data["Yaw"].(float32); ok {
+		data["Yaw"] = float32(turnYaw(float64(yaw)))
 	}
-	cell := s.data.Cells[format.CellIndex(sz, x>>4, y>>4, z>>4)]
-	if cell == nil {
-		return s.air
+	if r, ok := data["Rotation"].([]any); ok && len(r) == 2 {
+		if yaw, ok := r[0].(float32); ok {
+			data["Rotation"] = []any{float32(turnYaw(float64(yaw))), r[1]}
+		}
 	}
-	return cell.Block(uint8(x&15), uint8(y&15), uint8(z&15), layer)
-}
-
-// rotateRid rotates a block state's direction properties one quarter turn
-// clockwise. States that do not rotate or resolve pass through unchanged. cache
-// memoises per source runtime ID.
-func (s *Structure) rotateRid(rid uint32, cache map[uint32]uint32) uint32 {
-	if out, ok := cache[rid]; ok {
-		return out
-	}
-	out := rid
-	name, props, found := s.reg.RuntimeIDToState(rid)
-	if found && len(props) > 0 {
-		rotated := rotateStateProps(props)
-		if rotated != nil {
-			if nrid, ok := s.reg.StateToRuntimeID(name, rotated); ok {
-				out = nrid
+	for _, key := range []string{"Motion", "Velocity"} {
+		if m, ok := data[key].([]any); ok && len(m) == 3 {
+			if x, ok := m[0].(float32); ok {
+				if z, ok := m[2].(float32); ok {
+					data[key] = []any{0 - z, m[1], x}
+				}
 			}
 		}
 	}
-	cache[rid] = out
-	return out
+}
+
+// rotateState returns a state turned a quarter clockwise, or the state itself if
+// it has no direction or the result is not a block.
+func (s *Structure) rotateState(st *format.State) *format.State {
+	props := rotateStateProps(st.Name, st.Properties)
+	if props == nil {
+		return st
+	}
+	n, err := s.reg.State(st.Name, props, st.Version)
+	if err != nil || st.Known() && !n.Known() {
+		return st
+	}
+	return n
 }
 
 // cardinalCW maps cardinal direction names one quarter turn clockwise.
@@ -152,10 +159,22 @@ var cardinalCW = map[string]string{
 
 // rotateStateProps returns a rotated copy of props, or nil when nothing in
 // the state rotates.
-func rotateStateProps(props map[string]any) map[string]any {
+func rotateStateProps(name string, props map[string]any) map[string]any {
 	changed := false
 	out := make(map[string]any, len(props))
 	for k, v := range props {
+		// What a block has at each of its four sides, such as the connections of fences
+		// and redstone.
+		if at := strings.LastIndexAny(k, "_"); at > 0 {
+			switch k[:at] {
+			case "minecraft:connection", "redstone", "wall_connection_type", "pale_moss_carpet_side":
+				if to, ok := cardinalCW[k[at+1:]]; ok {
+					out[k[:at+1]+to] = v
+					changed = true
+					continue
+				}
+			}
+		}
 		out[k] = v
 		switch k {
 		case "minecraft:cardinal_direction", "minecraft:block_face", "facing":
@@ -181,7 +200,61 @@ func rotateStateProps(props map[string]any) map[string]any {
 					changed = true
 				}
 			}
+		case "torch_facing_direction", "lever_direction", "orientation":
+			// Words such as west, up_north_south and down_east.
+			if sv, ok := v.(string); ok {
+				words := strings.Split(sv, "_")
+				for i, w := range words {
+					if n, ok := cardinalCW[w]; ok {
+						words[i] = n
+					}
+				}
+				if len(words) == 3 && words[1] == "south" { // it is written up_north_south
+					words[1], words[2] = words[2], words[1]
+				}
+				out[k] = strings.Join(words, "_")
+				changed = changed || out[k] != sv
+			}
+		case "coral_direction":
+			// 0 west, 1 east, 2 north, 3 south.
+			if iv, ok := toInt32(v); ok && iv >= 0 && iv < 4 {
+				out[k] = [...]int32{2, 3, 1, 0}[iv]
+				changed = true
+			}
+		case "coral_fan_direction":
+			// 0 east to west, 1 north to south.
+			if iv, ok := toInt32(v); ok && iv >= 0 && iv < 2 {
+				out[k] = 1 - iv
+				changed = true
+			}
+		case "huge_mushroom_bits":
+			// 1 to 9 are the caps from the northwest to the southeast, row by row.
+			if iv, ok := toInt32(v); ok && iv >= 1 && iv <= 9 {
+				out[k] = [...]int32{3, 6, 9, 2, 5, 8, 1, 4, 7}[iv-1]
+				changed = true
+			}
+		case "vine_direction_bits":
+			// Bits for south, west, north and east.
+			if iv, ok := toInt32(v); ok && iv >= 0 && iv < 16 {
+				out[k] = (iv<<1 | iv>>3) & 15
+				changed = true
+			}
+		case "rail_direction":
+			// 0 north to south, 1 east to west, 2 to 5 up to the east, west, north
+			// and south, 6 to 9 curves.
+			if iv, ok := toInt32(v); ok && iv >= 0 && iv < 10 {
+				out[k] = [...]int32{1, 0, 5, 4, 2, 3, 7, 8, 9, 6}[iv]
+				changed = true
+			}
 		case "direction":
+			if strings.HasSuffix(name, "trapdoor") {
+				// Numbered like stairs, see weirdo_direction.
+				if iv, ok := toInt32(v); ok && iv >= 0 && iv < 4 {
+					out[k] = [...]int32{2, 3, 1, 0}[iv]
+					changed = true
+				}
+				continue
+			}
 			// 0 south, 1 west, 2 north, 3 east (clockwise ring).
 			if iv, ok := toInt32(v); ok && iv >= 0 && iv < 4 {
 				out[k] = (iv + 1) % 4
@@ -202,7 +275,7 @@ func rotateStateProps(props map[string]any) map[string]any {
 				out[k] = (iv + 4) % 16
 				changed = true
 			}
-		case "pillar_axis":
+		case "pillar_axis", "portal_axis":
 			if sv, ok := v.(string); ok {
 				switch sv {
 				case "x":

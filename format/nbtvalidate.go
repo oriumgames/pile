@@ -7,9 +7,6 @@ package format
 // lengths must fit the remaining bytes, and nesting and the number of
 // containers are capped.
 
-// maxNBTDepth bounds compound/list nesting.
-const maxNBTDepth = 64
-
 // nbtWalker is a bounds-checked cursor over an NBT blob.
 type nbtWalker struct {
 	b   []byte
@@ -255,7 +252,7 @@ func (w *nbtWalker) payload(t byte, depth int) error {
 				return corruptf("nbt: unknown tag type %d", ct)
 			}
 			// A compound or list field is a container of its own, as a list
-			// element is, and costs only a few bytes to write (§8). The root is
+			// element is, and costs only a few bytes to write (§7). The root is
 			// not charged.
 			if ct == tagCompound || ct == tagList {
 				if err := w.count(1); err != nil {

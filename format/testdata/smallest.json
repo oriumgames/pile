@@ -1,0 +1,10 @@
+{
+"chunks": [
+{"biomes":[[["minecraft:plains",4096]]],"blockEntities":[],"blockVersion":18168865,"blocks":[{"layer":0,"section":0,"states":[["minecraft:stone",4095],["minecraft:air",1]]}],"clock":0,"dimension":"","entities":[],"legacyStates":false,"lowestSection":0,"sections":1,"updates":[],"userData":"","x":0,"z":0}
+],
+"clock": {"rainTicks":0,"raining":false,"thunderTicks":0,"thundering":false,"tick":0,"time":0},
+"markers": [],
+"settings": {"difficulty":0,"gameMode":0,"name":"","sleepTicks":0,"spawn":[0,0,0],"tickRange":0,"timePasses":false,"weatherChanges":false},
+"unknownParts": [],
+"userData": ""
+}

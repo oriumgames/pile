@@ -1,121 +1,137 @@
 package pile
 
 import (
-	"math"
+	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/oriumgames/pile/format"
 )
 
-// Builder creates worlds programmatically without a running server: void or
-// flat arenas, generated lobbies, island templates. Build the content, then
-// hand it over with Provider (in-memory world) or Save (write to disk).
+// Builder makes a world from code, without a server: arenas, lobbies, islands.
+// Provider or Save return the result, after which the Builder is empty again.
 //
-// A Builder is single-goroutine; after Provider or Save it hands ownership of
-// its chunks over and resets to empty.
+// It builds the overworld, and is not safe for concurrent use.
 type Builder struct {
-	reg world.BlockRegistry
+	reg *format.Registry
 	rng cube.Range
 
-	cols     map[[2]int32]*builderCol
+	chunks   *editors
 	settings *world.Settings
 	userData []byte
+	markers  []Marker
 	nextID   int64
-	// usedIDs holds every assigned or supplied entity ID, so an automatic ID
-	// never collides with one the caller chose.
-	usedIDs map[int64]bool
+	err      error
 }
 
-type builderCol struct {
-	ch       *chunk.Chunk
-	entities []chunk.Entity
-	bes      []chunk.BlockEntity
-}
-
-// NewBuilder creates a Builder for worlds with the given vertical range. A
-// nil registry uses world.DefaultBlockRegistry.
+// NewBuilder returns a Builder for worlds with a vertical range, usually
+// world.Overworld.Range(). It must consist of whole sections of 16 blocks. A nil
+// registry stands for world.DefaultBlockRegistry.
 func NewBuilder(reg world.BlockRegistry, rng cube.Range) *Builder {
 	if reg == nil {
 		reg = world.DefaultBlockRegistry
 	}
-	reg.Finalize()
-	return &Builder{
-		reg:      reg,
-		rng:      rng,
-		cols:     map[[2]int32]*builderCol{},
-		settings: defaultSettings(),
-		nextID:   1,
-		usedIDs:  map[int64]bool{},
+	b := &Builder{reg: format.SharedRegistry(reg), rng: rng}
+	b.reset()
+	return b
+}
+
+func (b *Builder) reset() {
+	b.chunks = newEditors(func(pos chunkPos) (*format.Editor, error) {
+		return format.NewEditor(pos[0], pos[1], b.rng[0]>>4, (b.rng[1]-b.rng[0]+1)>>4, b.reg), nil
+	})
+	b.settings, b.userData, b.markers, b.nextID = defaultSettings(), nil, nil, 1
+	b.err = format.CheckRange(b.rng)
+}
+
+func (b *Builder) fail(err error) {
+	if b.err == nil {
+		b.err = err
 	}
 }
 
-// col returns the column for chunk coordinates, creating it when needed.
-func (b *Builder) col(cx, cz int32) *builderCol {
-	k := [2]int32{cx, cz}
-	c, ok := b.cols[k]
-	if !ok {
-		c = &builderCol{ch: chunk.New(b.reg, b.rng)}
-		b.cols[k] = c
+// chunk returns the editor for the chunk of a block. Opening one never fails.
+func (b *Builder) chunk(x, z int) *format.Editor {
+	e, _ := b.chunks.at(x, z)
+	return e
+}
+
+func (b *Builder) state(bl world.Block) *format.State {
+	s, err := b.reg.ByRuntimeID(b.reg.Blocks().BlockRuntimeID(bl))
+	if err != nil {
+		b.fail(err)
+		return b.reg.Air()
 	}
-	return c
+	return s
 }
 
 // SetBlock places a block. Positions outside the vertical range are ignored.
 func (b *Builder) SetBlock(pos cube.Pos, bl world.Block) {
-	if pos.Y() < b.rng[0] || pos.Y() > b.rng[1] {
+	if pos[1] < b.rng[0] || pos[1] > b.rng[1] || !b.reachable(pos) {
 		return
 	}
-	rid := b.reg.BlockRuntimeID(bl)
-	c := b.col(int32(pos.X()>>4), int32(pos.Z()>>4))
-	c.ch.SetBlock(uint8(pos.X()&15), int16(pos.Y()), uint8(pos.Z()&15), 0, rid)
+	e := b.chunk(pos[0], pos[2])
+	x, z := uint8(pos[0]&15), uint8(pos[2]&15)
+	e.SetBlock(x, pos[1], z, 0, b.state(bl))
+	var data map[string]any
 	if n, ok := bl.(world.NBTer); ok {
-		data := n.EncodeNBT()
-		data["x"], data["y"], data["z"] = int32(pos.X()), int32(pos.Y()), int32(pos.Z())
-		c.bes = append(c.bes, chunk.BlockEntity{Pos: pos, Data: data})
+		data = n.EncodeNBT()
+	}
+	if data != nil || len(e.Edited().BlockEntities) > 0 {
+		e.SetBlockEntity(x, pos[1], z, data)
 	}
 }
 
-// Fill places a block in every position of the box [lo, hi] (inclusive).
+func (b *Builder) reachable(pos cube.Pos) bool {
+	if err := checkCoords("position", pos); err != nil {
+		b.fail(err)
+		return false
+	}
+	return true
+}
+
+// Fill places a block everywhere in an area, both corners included.
 func (b *Builder) Fill(lo, hi cube.Pos, bl world.Block) {
-	rid := b.reg.BlockRuntimeID(bl)
-	y0, y1 := max(lo.Y(), b.rng[0]), min(hi.Y(), b.rng[1])
-	if y0 > y1 {
+	s := b.state(bl)
+	b.area(lo, hi, func(e *format.Editor, x uint8, y int, z uint8) { e.SetBlock(x, y, z, 0, s) })
+	if n, ok := bl.(world.NBTer); ok {
+		b.area(lo, hi, func(e *format.Editor, x uint8, y int, z uint8) { e.SetBlockEntity(x, y, z, n.EncodeNBT()) })
 		return
 	}
-	for cx := int32(lo.X() >> 4); cx <= int32(hi.X()>>4); cx++ {
-		for cz := int32(lo.Z() >> 4); cz <= int32(hi.Z()>>4); cz++ {
-			c := b.col(cx, cz)
-			x0, x1 := max(int(cx)*16, lo.X()), min(int(cx)*16+15, hi.X())
-			z0, z1 := max(int(cz)*16, lo.Z()), min(int(cz)*16+15, hi.Z())
-			for x := x0; x <= x1; x++ {
-				for z := z0; z <= z1; z++ {
-					for y := y0; y <= y1; y++ {
-						c.ch.SetBlock(uint8(x&15), int16(y), uint8(z&15), 0, rid)
-					}
-				}
-			}
-		}
+	for _, e := range b.chunks.m {
+		c := e.Edited()
+		c.BlockEntities = slices.DeleteFunc(c.BlockEntities, func(be format.BlockEntity) bool {
+			x, y, z := int(c.X)<<4|int(be.X), int(be.Y), int(c.Z)<<4|int(be.Z)
+			return x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]
+		})
 	}
 }
 
-// FillBiome sets the biome in every position of the box [lo, hi].
+// FillBiome sets the biome everywhere in an area, both corners included.
+// Everything else is plains.
 func (b *Builder) FillBiome(lo, hi cube.Pos, bio world.Biome) {
-	id := uint32(bio.EncodeBiome())
-	y0, y1 := max(lo.Y(), b.rng[0]), min(hi.Y(), b.rng[1])
-	if y0 > y1 {
+	biome := b.reg.Biome(bio.String())
+	if !biome.Known() {
+		b.fail(fmt.Errorf("pile: biome %q is not registered", bio.String()))
 		return
 	}
-	for cx := int32(lo.X() >> 4); cx <= int32(hi.X()>>4); cx++ {
-		for cz := int32(lo.Z() >> 4); cz <= int32(hi.Z()>>4); cz++ {
-			c := b.col(cx, cz)
-			x0, x1 := max(int(cx)*16, lo.X()), min(int(cx)*16+15, hi.X())
-			z0, z1 := max(int(cz)*16, lo.Z()), min(int(cz)*16+15, hi.Z())
-			for x := x0; x <= x1; x++ {
-				for z := z0; z <= z1; z++ {
+	b.area(lo, hi, func(e *format.Editor, x uint8, y int, z uint8) { e.SetBiome(x, y, z, biome) })
+}
+
+func (b *Builder) area(lo, hi cube.Pos, f func(e *format.Editor, x uint8, y int, z uint8)) {
+	y0, y1 := max(lo[1], b.rng[0]), min(hi[1], b.rng[1])
+	if y0 > y1 || lo[0] > hi[0] || lo[2] > hi[2] || !b.reachable(lo) || !b.reachable(hi) {
+		return
+	}
+	for cx := lo[0] >> 4; cx <= hi[0]>>4; cx++ {
+		for cz := lo[2] >> 4; cz <= hi[2]>>4; cz++ {
+			e := b.chunk(cx<<4, cz<<4)
+			for x := max(cx<<4, lo[0]); x <= min(cx<<4+15, hi[0]); x++ {
+				for z := max(cz<<4, lo[2]); z <= min(cz<<4+15, hi[2]); z++ {
 					for y := y0; y <= y1; y++ {
-						c.ch.SetBiome(uint8(x&15), int16(y), uint8(z&15), id)
+						f(e, uint8(x&15), y, uint8(z&15))
 					}
 				}
 			}
@@ -123,68 +139,75 @@ func (b *Builder) FillBiome(lo, hi cube.Pos, bio world.Biome) {
 	}
 }
 
-// AddEntity adds an entity from NBT data. The data must contain a "Pos" list;
-// a "UniqueID" is assigned sequentially when absent.
+// AddEntity adds an entity from its data, which must have a position under Pos;
+// other data is ignored. If it has no UniqueID, the entity gets one.
 func (b *Builder) AddEntity(data map[string]any) {
 	pos, ok := entityPos(data)
 	if !ok {
 		return
 	}
-	data = deepCopyCompound(data)
 	id, ok := data["UniqueID"].(int64)
 	if !ok {
-		for b.usedIDs[b.nextID] {
-			b.nextID++
-		}
 		id = b.nextID
 		b.nextID++
-		data["UniqueID"] = id
 	}
-	if b.usedIDs == nil {
-		b.usedIDs = map[int64]bool{}
-	}
-	b.usedIDs[id] = true
-	c := b.col(int32(int(math.Floor(pos[0]))>>4), int32(int(math.Floor(pos[2]))>>4))
-	c.entities = append(c.entities, chunk.Entity{ID: id, Data: data})
+	c := chunkOf(pos)
+	addEntity(b.chunk(int(c[0])<<4, int(c[1])<<4), id, data)
 }
 
-// AddBlockEntity attaches block entity NBT to a position.
+// AddBlockEntity stores data with the block at a position, replacing any there.
 func (b *Builder) AddBlockEntity(pos cube.Pos, data map[string]any) {
-	data = deepCopyCompound(data)
-	data["x"], data["y"], data["z"] = int32(pos.X()), int32(pos.Y()), int32(pos.Z())
-	c := b.col(int32(pos.X()>>4), int32(pos.Z()>>4))
-	c.bes = append(c.bes, chunk.BlockEntity{Pos: pos, Data: data})
+	if b.reachable(pos) {
+		b.chunk(pos[0], pos[2]).SetBlockEntity(uint8(pos[0]&15), pos[1], uint8(pos[2]&15), maps.Clone(data))
+	}
 }
 
-// Settings sets the world settings.
+// Settings sets the settings of the world.
 func (b *Builder) Settings(s *world.Settings) { b.settings = s }
 
-// SetUserData sets the world's application metadata blob.
+// SetUserData stores data of your program with the world.
 func (b *Builder) SetUserData(data []byte) { b.userData = cloneBytes(data) }
 
-// Provider hands the built world over as an in-memory provider. The Builder
-// resets to empty; the chunks are transferred without copying.
-func (b *Builder) Provider(opts ...Option) *Provider {
-	p := NewMemory(opts...)
-	p.settings = b.settings
-	p.userData = b.userData
-	for k, c := range b.cols {
-		p.insertColumn(world.Overworld, format.Column{
-			X: k[0], Z: k[1],
-			Col: &chunk.Column{Chunk: c.ch, Entities: c.entities, BlockEntities: c.bes},
-		})
+// AllMarkers returns the markers as they are stored, in order.
+func (b *Builder) AllMarkers() []Marker { return slices.Clip(b.markers) }
+
+func (b *Builder) markerDimension() (string, error) { return format.Overworld, nil }
+
+func (b *Builder) editMarkers(f func([]Marker) []Marker) error {
+	markers := f(b.markers)
+	if err := format.CheckMarkers(markers, false); err != nil {
+		return fmt.Errorf("pile: %w", err)
 	}
-	b.cols = map[[2]int32]*builderCol{}
-	b.userData = nil
-	b.settings = defaultSettings()
-	b.usedIDs = map[int64]bool{}
-	b.nextID = 1
-	return p
+	b.markers = markers
+	return nil
 }
 
-// Save builds and writes the world to a directory in one step.
-func (b *Builder) Save(dir string, opts ...Option) error {
-	p := b.Provider(opts...)
-	defer p.Close()
-	return p.SaveAs(dir)
+// Provider returns the world, which is only in memory. The Registry option is
+// ignored in favour of the Builder's. An error means that something was built
+// that cannot be stored; the Builder is empty afterwards too.
+func (b *Builder) Provider(opts ...Option) (*Provider, error) {
+	defer b.reset()
+	p := newProvider(append(slices.Clone(opts), Registry(b.reg.Blocks())))
+	p.reg = b.reg
+	if b.err != nil {
+		return nil, b.err
+	}
+	p.settings, p.userData, p.markers = b.settings, b.userData, b.markers
+	for _, pos := range b.chunks.order {
+		c, err := b.chunks.m[pos].Chunk()
+		if err != nil {
+			return nil, err
+		}
+		p.put(format.Overworld, pos, c)
+	}
+	return p, nil
+}
+
+// Save writes the world to a file.
+func (b *Builder) Save(path string, opts ...Option) error {
+	p, err := b.Provider(opts...)
+	if err != nil {
+		return err
+	}
+	return p.SaveAs(path)
 }

@@ -4,574 +4,491 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/world"
-	_ "github.com/df-mc/dragonfly/server/world/biome" // populate the biome registry
 	"github.com/df-mc/dragonfly/server/world/chunk"
-	"github.com/df-mc/goleveldb/leveldb"
 	"github.com/google/uuid"
 	"github.com/oriumgames/pile/format"
 )
 
-var regOnce sync.Once
+func TestSaveAndOpen(t *testing.T) {
+	path := worldPath(t)
+	p := open(t, path)
+	put(t, p, world.Overworld, 1, area(5)...)
+	put(t, p, world.Nether, 2, area(2)...)
+	put(t, p, world.End, 3, world.ChunkPos{1 << 26, -1 << 26})
+	p.SetUserData([]byte("mine"))
+	check(t, p.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("chunk")))
+	check(t, SetMarkers(p.In(world.Nether), "portal", []Pos{{1, 2, 3}}))
+	s := p.Settings()
+	s.Name, s.Spawn, s.Time, s.Raining = "Lobby", cube.Pos{1, 2, 3}, 77, true
+	p.SaveSettings(s)
 
-func testRegistry(t testing.TB) world.BlockRegistry {
-	t.Helper()
-	regOnce.Do(world.DefaultBlockRegistry.Finalize)
-	return world.DefaultBlockRegistry
-}
-
-// testColumn builds a filled column for the chunk position it will be stored
-// at, by default the origin. The position matters because block entity
-// positions are absolute, and the writer refuses one outside its column.
-func testColumn(t testing.TB, reg world.BlockRegistry, at ...world.ChunkPos) *chunk.Column {
-	t.Helper()
-	pos := world.ChunkPos{0, 0}
-	if len(at) > 0 {
-		pos = at[0]
+	keep := NewMemory()
+	for _, name := range p.Dimensions() {
+		for c, err := range p.Dimension(name).Chunks() {
+			check(t, err)
+			check(t, keep.Dimension(name).StoreChunk(c))
+		}
 	}
-	ch := chunk.New(reg, cube.Range{-64, 319})
-	stone := reg.BlockRuntimeID(block.Stone{})
+	keep.settings, keep.userData, keep.markers = cloneSettings(s), p.UserData(), p.AllMarkers()
+
+	check(t, p.Save())
+	same(t, p, keep) // now from the file
+	check(t, p.Close())
+	q := open(t, path, ReadOnly())
+	same(t, q, keep)
+	if got := string(q.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld)); got != "chunk" {
+		t.Fatalf("user data of the chunk is %q", got)
+	}
+
+	b, err := q.Bytes()
+	check(t, err)
+	m, err := OpenBytes(b)
+	check(t, err)
+	same(t, m, keep)
+	file, err := os.ReadFile(path)
+	check(t, err)
+	if !bytes.Equal(b, file) {
+		t.Fatal("Bytes differs from the file")
+	}
+
+	// What dragonfly gets is what it stored.
+	pos := world.ChunkPos{0, 0}
+	got, err := q.LoadColumn(pos, world.Nether)
+	check(t, err)
+	want := column(pos, world.Nether.Range(), 2)
 	for x := range uint8(16) {
 		for z := range uint8(16) {
-			for y := int16(-64); y < 0; y++ {
-				ch.SetBlock(x, y, z, 0, stone)
+			for y := range int16(128) {
+				for l := range uint8(3) {
+					if g, w := got.Chunk.Block(x, y, z, l), want.Chunk.Block(x, y, z, l); g != w {
+						t.Fatalf("block at %d %d %d on %d is %d, want %d", x, y, z, l, g, w)
+					}
+				}
 			}
 		}
 	}
-	bx, by, bz := int(pos[0])*16+3, 1, int(pos[1])*16+5
-	return &chunk.Column{
-		Chunk: ch,
-		Entities: []chunk.Entity{{ID: 7, Data: map[string]any{
-			"identifier": "minecraft:cow", "UniqueID": int64(7),
-		}}},
-		BlockEntities: []chunk.BlockEntity{{
-			Pos:  cube.Pos{bx, by, bz},
-			Data: map[string]any{"id": "minecraft:chest", "x": int32(bx), "y": int32(by), "z": int32(bz)},
-		}},
-		Tick: 100,
+	if len(got.Entities) != 1 || len(got.BlockEntities) != 1 || len(got.ScheduledBlocks) != 1 || got.ScheduledBlocks[0] != want.ScheduledBlocks[0] {
+		t.Fatalf("got %v", got)
 	}
 }
 
-func TestProviderRoundTrip(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-
-	p, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	col := testColumn(t, reg)
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.StoreColumn(world.ChunkPos{1, 2}, world.Nether, testColumn(t, reg, world.ChunkPos{1, 2})); err != nil {
-		t.Fatal(err)
-	}
-	s := &world.Settings{Name: "lobby", Time: 6000, TickRange: 4,
-		DefaultGameMode: world.GameModeAdventure, Difficulty: world.DifficultyPeaceful}
-	p.SaveSettings(s)
-	p.SetUserData([]byte("cfg"))
-	_ = p.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("chunky"))
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	q, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer q.Close()
-	if got := q.Settings(); got.Name != "lobby" || got.Time != 6000 || got.TickRange != 4 {
-		t.Fatalf("settings did not round trip: %+v", got)
-	}
-	if !bytes.Equal(q.UserData(), []byte("cfg")) {
-		t.Fatal("user data did not round trip")
-	}
-	if !bytes.Equal(q.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld), []byte("chunky")) {
-		t.Fatal("chunk user data did not round trip")
-	}
-	got, err := q.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stone := reg.BlockRuntimeID(block.Stone{})
-	if rid := got.Chunk.Block(4, -10, 4, 0); rid != stone {
-		t.Fatalf("expected stone, got rid %d", rid)
-	}
-	if len(got.Entities) != 1 || got.Entities[0].ID != 7 {
-		t.Fatalf("entities did not round trip: %+v", got.Entities)
-	}
-	if len(got.BlockEntities) != 1 || got.BlockEntities[0].Pos != (cube.Pos{3, 1, 5}) {
-		t.Fatalf("block entities did not round trip: %+v", got.BlockEntities)
-	}
-	if got.Tick != 100 {
-		t.Fatalf("tick did not round trip: %d", got.Tick)
-	}
-	if q.ChunkCount(world.Nether) != 1 {
-		t.Fatal("nether column missing")
-	}
-	if _, err := q.LoadColumn(world.ChunkPos{9, 9}, world.Overworld); !errors.Is(err, leveldb.ErrNotFound) {
-		t.Fatalf("missing column error = %v, want leveldb.ErrNotFound", err)
+func TestLoadGivesCopies(t *testing.T) {
+	p := NewMemory()
+	pos := world.ChunkPos{0, 0}
+	put(t, p, world.Overworld, 1, pos)
+	a, err := p.LoadColumn(pos, world.Overworld)
+	check(t, err)
+	a.Chunk.SetBlock(0, 0, 0, 0, dirt())
+	a.BlockEntities[0].Data["id"] = "changed"
+	b, err := p.LoadColumn(pos, world.Overworld)
+	check(t, err)
+	if b.Chunk.Block(0, 0, 0, 0) == dirt() || b.BlockEntities[0].Data["id"] != "Chest" {
+		t.Fatal("a change to a loaded column reached the world")
 	}
 }
 
-func TestLoadColumnIsolation(t *testing.T) {
-	reg := testRegistry(t)
-	p, err := Open(t.TempDir())
-	if err != nil {
+func TestNotFound(t *testing.T) {
+	p := open(t, worldPath(t))
+	if _, err := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	defer p.Close()
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
+	check(t, p.Close())
+	if _, err := os.Stat(p.Path()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("an unused world made a file")
+	}
+	if _, err := Open(p.Path(), ReadOnly()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
-	a, _ := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	air := reg.AirRuntimeID()
-	a.Chunk.SetBlock(4, -10, 4, 0, air)
-	a.Entities[0].Data["identifier"] = "minecraft:pig"
+}
 
-	b, _ := p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	stone := reg.BlockRuntimeID(block.Stone{})
-	if rid := b.Chunk.Block(4, -10, 4, 0); rid != stone {
-		t.Fatal("stored column was mutated through a loaded copy")
-	}
-	if b.Entities[0].Data["identifier"] != "minecraft:cow" {
-		t.Fatal("stored entity NBT was mutated through a loaded copy")
+func TestWorldWithoutChunks(t *testing.T) {
+	path := worldPath(t)
+	p := open(t, path)
+	p.SetUserData([]byte("x"))
+	check(t, p.Close())
+	if got := open(t, path).UserData(); string(got) != "x" {
+		t.Fatalf("got %q", got)
 	}
 }
 
 func TestReadOnly(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-	p, _ := Open(dir)
-	_ = p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0}))
-	_ = p.Close()
-	before, err := os.ReadFile(filepath.Join(dir, "overworld.pile"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	path := worldPath(t)
+	p := open(t, path)
+	put(t, p, world.Overworld, 1, area(2)...)
+	check(t, p.Snapshot("s"))
+	check(t, p.Close())
+	before, err := os.ReadFile(path)
+	check(t, err)
 
-	r, err := Open(dir, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = r.StoreColumn(world.ChunkPos{5, 5}, world.Overworld, testColumn(t, reg, world.ChunkPos{5, 5}))
-	r.SaveSettings(&world.Settings{Name: "changed"})
-	if err := r.Save(); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("Save on read-only = %v, want ErrReadOnly", err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	after, _ := os.ReadFile(filepath.Join(dir, "overworld.pile"))
-	if !bytes.Equal(before, after) {
-		t.Fatal("read-only provider modified the file")
-	}
-	if r.ChunkCount(world.Overworld) != 1 {
-		t.Fatal("read-only store was not ignored")
-	}
-}
-
-// TestReadOnlyRefusesEveryMutator: every method that changes state has its own
-// read-only guard, so each one is tested.
-func TestReadOnlyRefusesEveryMutator(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-	p, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
-		t.Fatal(err)
-	}
-	p.SaveSettings(&world.Settings{Name: "original", TickRange: 6})
-	p.SetUserData([]byte("original"))
-	if err := p.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("original")); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Snapshot("base"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	before := worldFingerprint(t, dir)
-
-	r, err := Open(dir, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	spawns := &memSpawnStore{m: map[uuid.UUID]cube.Pos{}}
-	s, err := Open(dir, ReadOnly(), WithSpawnStore(spawns))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	r.SaveSettings(&world.Settings{Name: "changed"})
-	if got := r.Settings().Name; got != "original" {
-		t.Fatalf("SaveSettings changed a read-only provider: name %q", got)
-	}
-	r.SetUserData([]byte("changed"))
-	if got := r.UserData(); !bytes.Equal(got, []byte("original")) {
-		t.Fatalf("SetUserData changed a read-only provider: %q", got)
-	}
-	if err := r.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("changed")); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("SetChunkUserData on read-only = %v, want ErrReadOnly", err)
-	}
-	if got := r.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld); !bytes.Equal(got, []byte("original")) {
-		t.Fatalf("SetChunkUserData changed a read-only provider: %q", got)
-	}
-	if err := r.Snapshot("forbidden"); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("Snapshot on read-only = %v, want ErrReadOnly", err)
-	}
-	if err := r.DeleteSnapshot("base"); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("DeleteSnapshot on read-only = %v, want ErrReadOnly", err)
-	}
-	if err := r.Rollback("base"); !errors.Is(err, ErrReadOnly) {
-		t.Fatalf("Rollback on read-only = %v, want ErrReadOnly", err)
-	}
-	if err := s.SavePlayerSpawnPosition(uuid.Nil, cube.Pos{1, 2, 3}); err != nil {
-		t.Fatalf("SavePlayerSpawnPosition on read-only = %v, want nil", err)
-	}
-	if len(spawns.m) != 0 {
-		t.Fatalf("SavePlayerSpawnPosition wrote through a read-only provider: %+v", spawns.m)
-	}
-	// A background save and a Close must both leave the files alone too.
-	r.SaveAsync()
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if after := worldFingerprint(t, dir); !maps.Equal(before, after) {
-		t.Fatalf("a read-only provider changed the world directory:\nbefore %v\nafter  %v", before, after)
-	}
-}
-
-// worldFingerprint hashes every regular file under dir, so a test can assert
-// that nothing at all was written.
-func worldFingerprint(t *testing.T, dir string) map[string]uint64 {
-	t.Helper()
-	out := map[string]uint64{}
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	q := open(t, path, ReadOnly())
+	pos := world.ChunkPos{0, 0}
+	put(t, q, world.Overworld, 9, pos)
+	q.SetUserData([]byte("x"))
+	q.SaveSettings(defaultSettings())
+	c, err := q.In(world.Overworld).Chunk(0, 0)
+	check(t, err)
+	for name, err := range map[string]error{
+		"Save":             q.Save(),
+		"SetChunkUserData": q.SetChunkUserData(pos, world.Overworld, nil),
+		"StoreChunk":       q.In(world.Overworld).StoreChunk(c),
+		"DeleteChunk":      q.In(world.Overworld).DeleteChunk(0, 0),
+		"SetMarkers":       SetMarkers(q, "x", []int{1}),
+		"Snapshot":         q.Snapshot("t"),
+		"DeleteSnapshot":   q.DeleteSnapshot("s"),
+		"Rollback":         q.Rollback("s"),
+	} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("%s: %v", name, err)
 		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
+	}
+	check(t, q.Close())
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("a read-only world changed its file")
+	}
+}
+
+func TestOptions(t *testing.T) {
+	pos, away := world.ChunkPos{0, 0}, world.ChunkPos{5, 5}
+	src := NewMemory()
+	put(t, src, world.Overworld, 1, pos)
+	b, err := src.Bytes()
+	check(t, err)
+	count := func(c *chunk.Column) [3]int {
+		return [3]int{len(c.Entities), len(c.BlockEntities), len(c.ScheduledBlocks)}
+	}
+	load := func(p *Provider) *chunk.Column {
+		c, err := p.LoadColumn(pos, world.Overworld)
+		check(t, err)
+		return c
+	}
+	for mask, want := range map[SkipMask][3]int{
+		0: {1, 1, 1}, SkipEntities: {0, 1, 1}, SkipBlockEntities: {1, 0, 1}, SkipScheduledTicks: {1, 1, 0},
+		SkipEntities | SkipScheduledTicks: {0, 1, 0},
+	} {
+		p := NewMemory(Skip(mask))
+		put(t, p, world.Overworld, 1, pos)
+		if got := count(load(p)); got != want {
+			t.Errorf("Skip(%d) stores %v, want %v", mask, got, want)
 		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
+		if got := count(load(must(OpenBytes(b, LoadSkip(mask))))); got != want {
+			t.Errorf("LoadSkip(%d) loads %v, want %v", mask, got, want)
 		}
-		out[rel] = xxhash.Sum64(b)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	return out
+	p := NewMemory(Skip(SkipBiomes|SkipChunkUserData),
+		FilterEntity(func(e chunk.Entity) bool { return e.ID == 0 }),
+		FilterBlockEntity(func(e chunk.BlockEntity) bool { return e.Data["id"] == "Sign" }),
+		FilterColumn(func(p world.ChunkPos, _ world.Dimension) bool { return p != away }))
+	put(t, p, world.Overworld, 1, pos, away)
+	if got := count(load(p)); got != [3]int{0, 0, 1} {
+		t.Errorf("the filters kept %v", got)
+	}
+	if p.ChunkCount(world.Overworld) != 1 {
+		t.Error("FilterColumn kept the chunk")
+	}
+	if c, _ := p.In(world.Overworld).Chunk(0, 0); len(c.Biomes.Sections) != 0 {
+		t.Error("SkipBiomes kept biomes")
+	}
+	if _, err := OpenBytes(b, MaxDecodedBytes(1000)); !errors.Is(err, ErrDecodeBudget) || errors.Is(err, ErrCorrupt) {
+		t.Errorf("MaxDecodedBytes: %v", err)
+	}
 }
 
-// TestSaveSkipsCleanDimensions: an unchanged dimension is not rewritten. The
-// encoding is deterministic, so only the file being replaced, not its bytes,
-// can show a rewrite.
-func TestSaveSkipsCleanDimensions(t *testing.T) {
-	reg := testRegistry(t)
+type spawns map[uuid.UUID]cube.Pos
+
+func (s spawns) LoadPlayerSpawn(id uuid.UUID) (cube.Pos, bool, error) {
+	p, ok := s[id]
+	return p, ok, nil
+}
+
+func (s spawns) SavePlayerSpawn(id uuid.UUID, pos cube.Pos) error { s[id] = pos; return nil }
+
+func TestSpawnStore(t *testing.T) {
+	id := uuid.New()
+	p := NewMemory()
+	check(t, p.SavePlayerSpawnPosition(id, cube.Pos{1, 2, 3}))
+	if _, ok, _ := p.LoadPlayerSpawnPosition(id); ok {
+		t.Fatal("a spawn without a store")
+	}
+	p = NewMemory(WithSpawnStore(spawns{}))
+	check(t, p.SavePlayerSpawnPosition(id, cube.Pos{1, 2, 3}))
+	if pos, ok, _ := p.LoadPlayerSpawnPosition(id); !ok || pos != (cube.Pos{1, 2, 3}) {
+		t.Fatal(pos, ok)
+	}
+}
+
+func TestDeleteChunk(t *testing.T) {
+	path := worldPath(t)
+	p := open(t, path)
+	put(t, p, world.Overworld, 1, area(3)...)
+	check(t, p.Save())
+	d := p.In(world.Overworld)
+	check(t, d.DeleteChunk(0, 0))
+	check(t, d.DeleteChunk(50, 50))
+	for range 2 {
+		if _, err := d.Chunk(0, 0); !errors.Is(err, ErrNotFound) || d.Count() != 8 || len(d.Positions()) != 8 {
+			t.Fatal(err, d.Count())
+		}
+		check(t, p.Save())
+	}
+	check(t, p.Close())
+	if n := open(t, path).ChunkCount(world.Overworld); n != 8 {
+		t.Fatal(n)
+	}
+}
+
+// TestUnknownContentIsKept stores a chunk again that has blocks, biomes and
+// updates this server does not know, as dragonfly does after loading it.
+func TestUnknownContentIsKept(t *testing.T) {
+	p := NewMemory()
+	reg := p.Registry()
+	odd := func(n int32) *format.State {
+		return must(reg.State("cube:machine", map[string]any{"mode": n}, 0))
+	}
+	pos := world.ChunkPos{0, 0}
+	e := format.NewEditor(0, 0, -4, 24, reg)
+	for i := range 40 {
+		e.SetBlock(uint8(i%16), i, 3, 0, odd(int32(i%3)))
+		e.SetBiome(uint8(i%16), i, 3, reg.Biome("cube:swamp"))
+	}
+	e.SetBlock(1, 1, 1, 2, odd(7)) // on a layer of its own
+	e.Edited().Updates = []format.Update{{X: 1, Y: 1, Z: 1, Tick: 5, State: odd(7)}}
+	c, err := e.Chunk()
+	check(t, err)
+	d := p.In(world.Overworld)
+	check(t, d.StoreChunk(c))
+
+	col, err := p.LoadColumn(pos, world.Overworld)
+	check(t, err)
+	check(t, p.StoreColumn(pos, world.Overworld, col))
+	got, err := d.Chunk(0, 0)
+	check(t, err)
+	if !got.Equal(c) {
+		t.Fatal("storing a loaded chunk changed it")
+	}
+	// Where a player changes something, the change counts.
+	col.Chunk.SetBlock(0, 0, 3, 0, stone())
+	col.Chunk.SetBlock(9, 90, 9, 0, stone())
+	check(t, p.StoreColumn(pos, world.Overworld, col))
+	got, err = d.Chunk(0, 0)
+	check(t, err)
+	if s := got.Block(0, 0, 3, 0, reg); s.Name != "minecraft:stone" {
+		t.Fatalf("the change was undone: %v", s)
+	}
+	if s := got.Block(1, 1, 3, 0, reg); !s.Same(odd(1)) {
+		t.Fatalf("an unknown block became %v", s)
+	}
+	if s := got.Block(1, 1, 1, 2, reg); !s.Same(odd(7)) {
+		t.Fatalf("an unknown block on layer 2 became %v", s)
+	}
+	if !got.Updates[0].State.Same(odd(7)) {
+		t.Fatalf("the update became %v", got.Updates[0].State)
+	}
+}
+
+func TestOldWorldsAreRefused(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "lobby")
+	check(t, os.MkdirAll(dir, 0o755))
+	old, err := os.ReadFile("internal/v2/testdata/" + firstFixture(t))
+	check(t, err)
+	check(t, os.WriteFile(filepath.Join(dir, "overworld.pile"), old, 0o644))
+	for _, path := range []string{dir, dir + ".pile", filepath.Join(dir, "overworld.pile")} {
+		_, err := Open(path)
+		if !errors.Is(err, ErrOldVersion) || !strings.Contains(err.Error(), "`pile upgrade "+dir+"`") {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+	if _, err := OpenBytes(old); !errors.Is(err, ErrOldVersion) {
+		t.Error(err)
+	}
+	if _, err := Open(t.TempDir()); err == nil || errors.Is(err, ErrOldVersion) {
+		t.Error(err)
+	}
+}
+
+func firstFixture(t testing.TB) string {
+	entries, err := os.ReadDir("internal/v2/testdata")
+	check(t, err)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".pile") {
+			return e.Name()
+		}
+	}
+	t.Skip("no old files")
+	return ""
+}
+
+func TestWrongKind(t *testing.T) {
 	dir := t.TempDir()
-	p, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
+	s := must(NewStructure([3]int{2, 2, 2}))
+	check(t, s.Save(filepath.Join(dir, "s.pile")))
+	p := open(t, filepath.Join(dir, "w.pile"))
+	put(t, p, world.Overworld, 1, area(1)...)
+	check(t, p.Save())
+	if _, err := Open(filepath.Join(dir, "s.pile")); !errors.Is(err, ErrWrongKind) {
+		t.Error(err)
 	}
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0})); err != nil {
-		t.Fatal(err)
+	if _, err := LoadStructure(filepath.Join(dir, "w.pile")); !errors.Is(err, ErrWrongKind) {
+		t.Error(err)
 	}
-	if err := p.Save(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "overworld.pile")
-	old := time.Now().Add(-time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatal(err)
-	}
+}
 
-	if err := p.Save(); err != nil {
-		t.Fatal(err)
+// TestServer runs a real dragonfly world on a file and on a template of it.
+func TestServer(t *testing.T) {
+	path := worldPath(t)
+	pos := cube.Pos{12, 40, -7}
+	run := func(p *Provider, f func(tx *world.Tx)) {
+		t.Helper()
+		w := world.Config{Provider: p, Synchronous: true, SaveInterval: -1}.New()
+		w.Do(f)
+		check(t, w.Close())
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
+	is := func(tx *world.Tx, want world.Block) {
+		t.Helper()
+		if got := tx.Block(pos); got != want {
+			t.Errorf("the block is %T, want %T", got, want)
+		}
 	}
-	if !st.ModTime().Equal(old) {
-		t.Fatalf("a clean dimension was rewritten: mtime moved to %v", st.ModTime())
-	}
+	run(open(t, path), func(tx *world.Tx) { tx.SetBlock(pos, block.Dirt{}, nil) })
+	run(open(t, path), func(tx *world.Tx) { is(tx, block.Dirt{}) })
 
-	// A dirty one is rewritten.
-	if err := p.StoreColumn(world.ChunkPos{1, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{1, 0})); err != nil {
+	tmpl, err := OpenTemplate(path)
+	check(t, err)
+	defer tmpl.Close()
+	a, b := tmpl.Instance(), tmpl.Instance()
+	run(a, func(tx *world.Tx) { is(tx, block.Dirt{}); tx.SetBlock(pos, block.Stone{}, nil) })
+	run(a, func(tx *world.Tx) { is(tx, block.Stone{}) })
+	run(b, func(tx *world.Tx) { is(tx, block.Dirt{}) })
+}
+
+func TestTemplate(t *testing.T) {
+	path := worldPath(t)
+	p := open(t, path)
+	put(t, p, world.Overworld, 1, area(4)...)
+	p.SetUserData([]byte("map"))
+	check(t, SetMarkers(p, "spawn", []Pos{{1, 2, 3}}))
+	check(t, p.Close())
+	tmpl, err := OpenTemplate(path)
+	check(t, err)
+	inst := tmpl.Instance()
+	same(t, inst, tmpl.Provider())
+
+	pos := world.ChunkPos{0, 0}
+	col, err := inst.LoadColumn(pos, world.Overworld)
+	check(t, err)
+	check(t, inst.StoreColumn(pos, world.Overworld, col))
+	if len(inst.dims) > 0 && len(inst.dims[format.Overworld].changed) > 0 {
+		t.Fatal("storing a chunk that did not change made a copy")
+	}
+	put(t, inst, world.Overworld, 2, pos, world.ChunkPos{40, 40})
+	put(t, inst, world.Nether, 2, pos)
+	check(t, inst.In(world.Overworld).DeleteChunk(1, 1))
+	check(t, SetMarkers(inst, "spawn", []Pos{{4, 5, 6}}))
+	if n := inst.ChunkCount(world.Overworld); n != 16 {
+		t.Fatal(n)
+	}
+	if _, err := inst.LoadColumn(world.ChunkPos{1, 1}, world.Overworld); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	if err := p.Save(); err != nil {
+	same(t, tmpl.Provider(), open(t, path, ReadOnly()))
+	other := worldPath(t)
+	check(t, inst.SaveAs(other))
+	same(t, open(t, other), inst)
+
+	check(t, tmpl.Close())
+	if _, err := inst.LoadColumn(world.ChunkPos{-1, -1}, world.Overworld); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
-	if st, err = os.Stat(path); err != nil {
-		t.Fatal(err)
-	}
-	if st.ModTime().Equal(old) {
-		t.Fatal("a dirty dimension was not rewritten")
-	}
-	if err := p.Close(); err != nil {
+	if _, err := inst.LoadColumn(pos, world.Overworld); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestSkipAndFilters(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-	p, err := Open(dir,
-		Skip(SkipEntities|SkipScheduledTicks),
-		FilterBlockEntity(func(be chunk.BlockEntity) bool { return be.Data["id"] != "minecraft:chest" }),
-		FilterColumn(func(pos world.ChunkPos, _ world.Dimension) bool { return pos[0] < 10 }),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0}))
-	_ = p.StoreColumn(world.ChunkPos{99, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{99, 0})) // filtered out
-	_ = p.Close()
-
-	q, _ := Open(dir)
-	defer q.Close()
-	if q.ChunkCount(world.Overworld) != 1 {
-		t.Fatalf("filtered column persisted; count %d", q.ChunkCount(world.Overworld))
-	}
-	col, _ := q.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if len(col.Entities) != 0 {
-		t.Fatal("skipped entities persisted")
-	}
-	if len(col.BlockEntities) != 0 {
-		t.Fatal("filtered block entity persisted")
-	}
-}
-
-// tickColumn is testColumn plus a scheduled update and a distinctive biome.
-func tickColumn(t testing.TB, reg world.BlockRegistry) *chunk.Column {
-	t.Helper()
-	col := testColumn(t, reg)
-	col.ScheduledBlocks = []chunk.ScheduledBlockUpdate{
-		{Pos: cube.Pos{1, -60, 1}, Block: reg.BlockRuntimeID(block.Stone{}), Tick: 9},
-	}
-	return col
-}
-
-// TestStoreSkipMaskCoversEveryCategory: the store path acts on each SkipMask
-// category in its own branch, so the fixture carries all of them.
-func TestStoreSkipMaskCoversEveryCategory(t *testing.T) {
-	reg := testRegistry(t)
-
-	// Without skipping, the fixture must carry all four categories.
-	plain := t.TempDir()
-	p, err := Open(plain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, tickColumn(t, reg)); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("ud")); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	q, err := Open(plain, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	full, err := q.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(full.Entities) != 1 || len(full.BlockEntities) != 1 || len(full.ScheduledBlocks) != 1 ||
-		len(q.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld)) == 0 {
-		t.Fatalf("fixture is missing a category: %d entities, %d block entities, %d ticks, %d user data bytes",
-			len(full.Entities), len(full.BlockEntities), len(full.ScheduledBlocks),
-			len(q.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld)))
-	}
-	_ = q.Close()
-
-	dir := t.TempDir()
-	r, err := Open(dir, Skip(SkipEntities|SkipBlockEntities|SkipScheduledTicks|SkipChunkUserData))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// User data attaches to a stored column and is dropped by a store, so the
-	// second store is the one under test.
-	if err := r.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, tickColumn(t, reg)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.SetChunkUserData(world.ChunkPos{0, 0}, world.Overworld, []byte("ud")); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, tickColumn(t, reg)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	s, err := Open(dir, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	got, err := s.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Entities) != 0 {
-		t.Fatalf("SkipEntities ignored: %d entities", len(got.Entities))
-	}
-	if len(got.BlockEntities) != 0 {
-		t.Fatalf("SkipBlockEntities ignored: %d block entities", len(got.BlockEntities))
-	}
-	if len(got.ScheduledBlocks) != 0 {
-		t.Fatalf("SkipScheduledTicks ignored: %d scheduled updates", len(got.ScheduledBlocks))
-	}
-	if ud := s.ChunkUserData(world.ChunkPos{0, 0}, world.Overworld); len(ud) != 0 {
-		t.Fatalf("SkipChunkUserData ignored: %q", ud)
+// TestSettingsLock loads a chunk while another goroutine that needs the settings
+// waits for them. Dragonfly does that on every tick.
+func TestSettingsLock(t *testing.T) {
+	path := worldPath(t)
+	p := open(t, path)
+	put(t, p, world.Overworld, 1, area(1)...)
+	check(t, p.Save())
+	tmpl, err := OpenTemplate(path)
+	check(t, err)
+	defer tmpl.Close()
+	for name, c := range map[string]struct {
+		p   *Provider
+		run func() error
+	}{
+		"Save":     {p, func() error { p.SetUserData([]byte("x")); return p.Save() }},
+		"SaveAs":   {p, func() error { return p.SaveAs(worldPath(t)) }},
+		"Instance": {tmpl.Provider(), func() error { tmpl.Instance(); return nil }},
+	} {
+		set := c.p.Settings()
+		set.Lock()
+		done, loaded := make(chan error, 1), make(chan error, 1)
+		go func() { done <- c.run() }()
+		time.Sleep(30 * time.Millisecond) // until it waits for the settings
+		go func() {
+			_, err := c.p.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
+			loaded <- err
+		}()
+		select {
+		case err := <-loaded:
+			check(t, err)
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s blocks loading", name)
+		}
+		set.Unlock()
+		check(t, <-done)
 	}
 }
 
-// TestFilterEntityDropsOnStore: FilterEntity runs only when SkipEntities is not
-// set, so it needs a fixture of its own.
-func TestFilterEntityDropsOnStore(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-	p, err := Open(dir, FilterEntity(func(e chunk.Entity) bool {
-		return e.Data["identifier"] != "minecraft:cow"
-	}))
-	if err != nil {
-		t.Fatal(err)
+func TestColumnsStopsEarly(t *testing.T) {
+	p := NewMemory()
+	put(t, p, world.Overworld, 1, area(6)...)
+	n := 0
+	for range p.Columns(world.Overworld) {
+		if n++; n == 5 {
+			break
+		}
 	}
-	col := testColumn(t, reg)
-	col.Entities = append(col.Entities, chunk.Entity{ID: 8, Data: map[string]any{
-		"identifier": "minecraft:pig", "UniqueID": int64(8),
-	}})
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	q, err := Open(dir, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer q.Close()
-	got, err := q.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Entities) != 1 || got.Entities[0].Data["identifier"] != "minecraft:pig" {
-		t.Fatalf("FilterEntity ignored on store: %+v", got.Entities)
+	if n != 5 || p.IterError() != nil {
+		t.Fatal(n)
 	}
 }
 
-// TestStoreLightAndSkipBiomesReachTheWriter: both options reach the encoder, as
-// the resulting file shows.
-func TestStoreLightAndSkipBiomesReachTheWriter(t *testing.T) {
-	reg := testRegistry(t)
-	desert, ok := world.BiomeByName("desert")
-	if !ok {
-		t.Skip("registry has no desert biome")
+func TestBuilder(t *testing.T) {
+	b := NewBuilder(nil, world.Overworld.Range())
+	b.Fill(cube.Pos{-20, 60, -20}, cube.Pos{20, 63, 20}, block.Stone{})
+	b.SetBlock(cube.Pos{0, 64, 0}, block.Dirt{})
+	b.SetBlock(cube.Pos{0, 5000, 0}, block.Dirt{})
+	b.AddEntity(map[string]any{"identifier": "a:b", "Pos": []any{float32(-0.5), float32(64), float32(3)}})
+	b.AddEntity(map[string]any{"identifier": "a:b", "Pos": []any{float32(-0.5), float32(64), float32(3)}, "UniqueID": int64(1)})
+	b.AddBlockEntity(cube.Pos{1, 64, 1}, map[string]any{"id": "Sign"})
+	b.SetUserData([]byte("x"))
+	check(t, SetMarkers(b, "spawn", []Pos{{0, 65, 0}}))
+	path := worldPath(t)
+	check(t, b.Save(path))
+	p := open(t, path)
+	c, err := p.LoadColumn(world.ChunkPos{-1, 0}, world.Overworld)
+	check(t, err)
+	if len(c.Entities) != 2 || c.Entities[0].ID == c.Entities[1].ID || c.Chunk.Block(15, 62, 3, 0) != stone() {
+		t.Fatalf("got %+v", c.Entities)
 	}
-	lit := t.TempDir()
-	p, err := Open(lit, StoreLight())
-	if err != nil {
-		t.Fatal(err)
+	if m, err := Markers[Pos](p, "spawn"); err != nil || len(m) != 1 || string(p.UserData()) != "x" || p.ChunkCount(world.Overworld) != 16 {
+		t.Fatal(m, err, p.ChunkCount(world.Overworld))
 	}
-	col := testColumn(t, reg)
-	col.Chunk.SetBiome(0, -60, 0, uint32(desert.EncodeBiome()))
-	// StoreLight is only recorded if a column holds light.
-	chunk.LightArea([]*chunk.Chunk{col.Chunk}, 0, 0).Fill()
-	if err := p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col); err != nil {
-		t.Fatal(err)
+	if q := must(b.Provider()); len(q.Dimensions()) != 0 {
+		t.Fatal("the builder kept its content")
 	}
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_, flags, err := fileHeader(filepath.Join(lit, "overworld.pile"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if flags&format.FlagStoreLight == 0 {
-		t.Fatalf("StoreLight did not reach the writer: flags %#x", flags)
-	}
-
-	// In its own world, so the two assertions cannot share a file.
-	nobio := t.TempDir()
-	q, err := Open(nobio, Skip(SkipBiomes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	col2 := testColumn(t, reg)
-	col2.Chunk.SetBiome(0, -60, 0, uint32(desert.EncodeBiome()))
-	if err := q.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, col2); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, flags, err = fileHeader(filepath.Join(nobio, "overworld.pile")); err != nil {
-		t.Fatal(err)
-	}
-	if flags&format.FlagStoreLight != 0 {
-		t.Fatalf("StoreLight set without the option: flags %#x", flags)
-	}
-	r, err := Open(nobio, ReadOnly())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	got, err := r.LoadColumn(world.ChunkPos{0, 0}, world.Overworld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Chunk.Biome(0, -60, 0) == uint32(desert.EncodeBiome()) {
-		t.Fatal("SkipBiomes did not reach the writer: the biome survived")
-	}
-}
-
-func TestDeterministicResave(t *testing.T) {
-	reg := testRegistry(t)
-	dir := t.TempDir()
-	p, _ := Open(dir)
-	_ = p.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0}))
-	_ = p.Close()
-	path := filepath.Join(dir, "overworld.pile")
-	first, _ := os.ReadFile(path)
-
-	q, _ := Open(dir)
-	// Store identical content again and force a rewrite.
-	_ = q.StoreColumn(world.ChunkPos{0, 0}, world.Overworld, testColumn(t, reg, world.ChunkPos{0, 0}))
-	if err := q.Save(); err != nil {
-		t.Fatal(err)
-	}
-	_ = q.Close()
-	second, _ := os.ReadFile(path)
-	if !bytes.Equal(first, second) {
-		t.Fatalf("resave of identical content changed bytes: %d vs %d", len(first), len(second))
+	if _, err := NewBuilder(nil, cube.Range{0, 20}).Provider(); err == nil {
+		t.Fatal("a range that is not whole sections")
 	}
 }

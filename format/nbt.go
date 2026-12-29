@@ -56,7 +56,7 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 }
 
 // nbtBudget counts the containers a value encodes into, so the writer refuses
-// what the reader refuses (§8). The accounting must match nbtvalidate.go: every
+// what the reader refuses (§7). The accounting must match nbtvalidate.go: every
 // nested container is charged one, the root is not.
 type nbtBudget struct{ n int }
 
@@ -463,7 +463,7 @@ func nbtCompound(w *writer, m map[string]any, depth int, n *nbtBudget) error {
 		if err != nil {
 			return fmt.Errorf("%w (key %q)", err, k)
 		}
-		// A compound or list field is a nested container (§8). The root is not
+		// A compound or list field is a nested container (§7). The root is not
 		// charged.
 		if t == tagCompound || t == tagList {
 			if err := n.charge(1); err != nil {

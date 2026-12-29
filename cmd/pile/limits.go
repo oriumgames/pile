@@ -1,32 +1,10 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"strconv"
 	"strings"
-
-	"github.com/oriumgames/pile"
-	"github.com/oriumgames/pile/format"
 )
-
-// decodeLimit is the --max-decoded flag: a ceiling in bytes on the live decoded
-// state one file may produce. Every command that decodes chunks takes it,
-// because its argument may be an untrusted file. A refused file fails with
-// format.ErrDecodeBudget, which does not wrap format.ErrCorrupt.
-//
-// Zero, the default, leaves the library's own default of 5 GiB in place. A larger
-// value raises the limit, up to the most the format allows.
-type decodeLimit struct{ max *int64 }
-
-// addDecodeLimit registers --max-decoded on a flag set. The value takes a size
-// suffix, such as 256MiB, to keep it readable.
-func addDecodeLimit(fs *flag.FlagSet) decodeLimit {
-	d := decodeLimit{max: new(int64)}
-	fs.Var(sizeValue{d.max}, "max-decoded",
-		"refuse a file whose decode would exceed this much live state, e.g. 256MiB (0: the default, 5 GiB)")
-	return d
-}
 
 // sizeValue parses a byte count with an optional binary or decimal suffix.
 type sizeValue struct{ n *int64 }
@@ -84,36 +62,4 @@ func cutSuffixFold(s, suffix string) (string, bool) {
 		return s, false
 	}
 	return s[:len(s)-len(suffix)], true
-}
-
-// providerOpts returns the provider options the limit implies.
-func (d decodeLimit) providerOpts() []pile.Option {
-	if d.max == nil || *d.max <= 0 {
-		return nil
-	}
-	return []pile.Option{pile.MaxDecodedBytes(*d.max)}
-}
-
-// structureOpts returns the structure options the limit implies.
-func (d decodeLimit) structureOpts() []pile.StructureOption {
-	if d.max == nil || *d.max <= 0 {
-		return nil
-	}
-	return []pile.StructureOption{pile.StructureMaxDecodedBytes(*d.max)}
-}
-
-// readOpts returns the codec read options the limit implies.
-func (d decodeLimit) readOpts() []format.ReadOption {
-	if d.max == nil || *d.max <= 0 {
-		return nil
-	}
-	return []format.ReadOption{format.MaxDecodedBytes(*d.max)}
-}
-
-// value returns the raw ceiling, for callers that carry it in a struct field.
-func (d decodeLimit) value() int64 {
-	if d.max == nil {
-		return 0
-	}
-	return *d.max
 }

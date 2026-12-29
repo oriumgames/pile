@@ -2,140 +2,112 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"slices"
 
 	"github.com/oriumgames/pile"
 )
 
-// cmdSnapshot saves the world's current state as a named snapshot. move, prune,
-// replace, edit and apply also take snapshots, named pre-<command>.
-func cmdSnapshot(args []string) error {
-	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
+func cmdSnapshot(c *call) error {
+	if err := c.parse(2, 2); err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return errors.New("usage: pile snapshot <world> <name>")
-	}
-	dir, name := fs.Arg(0), fs.Arg(1)
-	p, err := pile.Open(dir)
+	p, err := c.open(c.path[0])
 	if err != nil {
 		return err
 	}
-	if err := p.Snapshot(name); err != nil {
-		_ = p.Close()
+	defer p.Close()
+	if err := p.Snapshot(c.path[1]); err != nil {
 		return err
 	}
-	if err := p.Close(); err != nil {
-		return err
-	}
-	fmt.Printf("snapshot %q taken of %s\n", name, dir)
+	printf("kept %s as snapshot %s\n", c.path[0], c.path[1])
 	return nil
 }
 
-func cmdSnapshots(args []string) error {
-	fs := flag.NewFlagSet("snapshots", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
+func cmdSnapshots(c *call) error {
+	if err := c.parse(1, 1); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return errors.New("usage: pile snapshots <world>")
+	p, broken := c.read(c.path[0])
+	if broken == nil {
+		_ = p.Close()
+	} else if !damaged(broken) {
+		return broken
 	}
-	dir := fs.Arg(0)
-	// Read-only, so that listing cannot create or save anything.
-	p, err := pile.Open(dir, pile.ReadOnly())
-	if err != nil {
+	names, err := pile.Snapshots(c.path[0])
+	if len(names) == 0 && broken != nil {
+		return broken
+	}
+	for _, name := range names {
+		printf("%s\n", name)
+	}
+	return err
+}
+
+func cmdRollback(c *call) error {
+	backup := c.String("backup", "pre-rollback", "keep the world as it is now as a snapshot with this name; empty for none")
+	if err := c.parse(2, 2); err != nil {
 		return err
 	}
-	defer func() { _ = p.Close() }()
-	names, err := p.Snapshots()
-	if err != nil {
-		return err
-	}
-	if len(names) == 0 {
-		fmt.Printf("%s has no snapshots\n", dir)
+	name, keep := c.path[1], *backup
+	p, err := c.open(c.path[0])
+	if damaged(err) {
+		if err := pile.RestoreSnapshot(c.path[0], name); err != nil {
+			return err
+		}
+		printf("%s was damaged and is now snapshot %s; the damaged file is next to it, with .damaged at the end\n", c.path[0], name)
 		return nil
 	}
-	for _, n := range names {
-		fmt.Println(n)
-	}
-	return nil
-}
-
-func cmdRollback(args []string) error {
-	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
-	keep := fs.String("backup", "pre-rollback", "snapshot the current state under this name first; empty to skip")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 2 {
-		return errors.New("usage: pile rollback [--backup name] <world> <name>")
-	}
-	dir, name := fs.Arg(0), fs.Arg(1)
-	p, err := pile.Open(dir)
 	if err != nil {
 		return err
 	}
-	// Back up the current state, so that rolling back to the wrong snapshot can
-	// be undone. Look the requested name up first, because the backup replaces
-	// pre-rollback: a mistyped name must not cost the previous backup, and
-	// restoring pre-rollback itself must not overwrite the state asked for.
+	defer p.Close()
 	names, err := p.Snapshots()
 	if err != nil {
-		_ = p.Close()
 		return err
 	}
+	// Taking the backup replaces an earlier one, so do it only when the rollback
+	// can happen, and never replace the snapshot that is asked for.
 	if !slices.Contains(names, name) {
-		_ = p.Close()
-		return fmt.Errorf("%s has no snapshot %q", dir, name)
+		return fmt.Errorf("%s has no snapshot %s", c.path[0], name)
 	}
-	if *keep == name {
-		for i := 2; slices.Contains(names, *keep); i++ {
-			*keep = fmt.Sprintf("%s-%d", name, i)
+	if keep == name {
+		for i := 2; slices.Contains(names, keep); i++ {
+			keep = fmt.Sprintf("%s-%d", name, i)
 		}
 	}
-	if *keep != "" {
-		if err := p.Snapshot(*keep); errors.Is(err, pile.ErrNoWorldFiles) {
-			*keep = "" // an empty world has no state to lose
-		} else if err != nil {
-			_ = p.Close()
-			return fmt.Errorf("taking the %q backup first: %w", *keep, err)
+	if keep != "" {
+		if err := p.Snapshot(keep); err != nil {
+			return err
 		}
 	}
 	if err := p.Rollback(name); err != nil {
-		_ = p.Close()
 		return err
 	}
-	if err := p.Close(); err != nil {
-		return err
+	printf("%s is as in snapshot %s again\n", c.path[0], name)
+	if keep != "" {
+		printf("the state before is snapshot %s\n", keep)
 	}
-	fmt.Printf("rolled %s back to %q", dir, name)
-	if *keep != "" {
-		fmt.Printf(" (previous state kept as %q)", *keep)
-	}
-	fmt.Println()
 	return nil
 }
 
-func cmdDeleteSnapshot(args []string) error {
-	fs := flag.NewFlagSet("unsnapshot", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
+// damaged reports whether a world cannot be opened because its file is broken.
+func damaged(err error) bool {
+	return errors.Is(err, pile.ErrDamaged) || errors.Is(err, pile.ErrCorrupt)
+}
+
+func cmdUnsnapshot(c *call) error {
+	if err := c.parse(2, 2); err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return errors.New("usage: pile unsnapshot <world> <name>")
-	}
-	dir, name := fs.Arg(0), fs.Arg(1)
-	p, err := pile.Open(dir)
+	p, err := c.open(c.path[0])
 	if err != nil {
 		return err
 	}
-	defer func() { _ = p.Close() }()
-	if err := p.DeleteSnapshot(name); err != nil {
+	defer p.Close()
+	if err := p.DeleteSnapshot(c.path[1]); err != nil {
 		return err
 	}
-	fmt.Printf("deleted snapshot %q of %s\n", name, dir)
+	printf("deleted snapshot %s\n", c.path[1])
 	return nil
 }

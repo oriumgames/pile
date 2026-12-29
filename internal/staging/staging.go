@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 )
 
 // Create creates a file for writing that must not already exist, after removing
@@ -13,18 +15,24 @@ import (
 //
 // Staging names are predictable, so another user of the directory can plant a
 // symlink at one. os.Create would write through it; O_EXCL refuses to.
-func Create(path string) (*os.File, error) {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+func Create(path string) (*File, error) {
+	if err := Remove(path); err != nil {
 		return nil, fmt.Errorf("pile: clear stale temporary file: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("pile: create %s: %w", path, err)
 	}
-	return f, nil
+	ownerOfParent(path)
+	n := &File{f, path}
+	if err := trace(Op{Kind: OpCreate, File: n, Path: path}); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return n, nil
 }
 
-// PreserveMode copies the permission bits of dst onto tmp, the file staged to
+// PreserveMode copies the owner, if possible, and the permission bits of dst onto tmp, the file staged to
 // replace it, so a world closed to 0600 is not reopened by its next save. It
 // does nothing when dst does not exist or is not a regular file.
 func PreserveMode(tmp, dst string) error {
@@ -38,6 +46,7 @@ func PreserveMode(tmp, dst string) error {
 	if !fi.Mode().IsRegular() {
 		return nil
 	}
+	preserveOwner(tmp, fi) // before the mode, which it can change
 	if err := os.Chmod(tmp, fi.Mode().Perm()); err != nil {
 		return fmt.Errorf("pile: preserve mode of %s: %w", dst, err)
 	}
@@ -65,7 +74,7 @@ func Copy(src, dst string) error {
 		_ = out.Close()
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := copyTo(out, in); err != nil {
 		_ = out.Close()
 		return err
 	}
@@ -76,36 +85,51 @@ func Copy(src, dst string) error {
 	return out.Close()
 }
 
-// KeepDamaged copies a damaged file to <path>.damaged before it is rewritten,
-// and returns that path. An existing copy is left alone: the first one is the
-// closest to the original.
-func KeepDamaged(path string) (string, error) {
-	keep := path + ".damaged"
-	if _, err := os.Lstat(keep); err == nil {
-		return keep, nil
+func copyTo(out *File, in io.Reader) error {
+	if Trace == nil {
+		// This lets the system share the data between the files if it can.
+		_, err := io.Copy(out.f, in)
+		return err
 	}
-	if err := Copy(path, keep); err != nil {
-		_ = os.Remove(keep)
-		return "", err
+	b, err := io.ReadAll(in)
+	if err == nil {
+		_, err = out.WriteAt(b, 0)
 	}
-	return keep, nil
+	return err
 }
 
 // SyncDir syncs a directory. A rename into it is not durable until then: a
 // crash could bring the previous file back.
 func SyncDir(dir string) error {
+	n := unsynced.get(dir)
+	err := syncDir(dir)
+	if err == nil {
+		unsynced.done(dir, n)
+	}
+	return err
+}
+
+func syncDir(dir string) error {
+	if Trace != nil {
+		return trace(Op{Kind: OpSyncDir, Path: filepath.Clean(dir)})
+	}
+	if runtime.GOOS == "windows" {
+		return nil // Windows cannot, and writes renames down by itself
+	}
 	if dir == "" {
 		dir = "."
 	}
 	d, err := os.Open(dir)
-	if err != nil {
+	if noDirSync(err) {
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("pile: open directory for sync: %w", err)
 	}
 	err = d.Sync()
 	if cerr := d.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
+	if err != nil && !noDirSync(err) {
 		return fmt.Errorf("pile: sync directory %s: %w", dir, err)
 	}
 	return nil

@@ -2,35 +2,39 @@ package pile
 
 import (
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
-// StructureLibrary is a set of structures loaded from a directory, looked up
-// by file basename (without the .pile extension).
+// StructureLibrary holds the structures of a directory by the names of their
+// files, without .pile.
 type StructureLibrary struct {
 	m map[string]*Structure
 }
 
-// LoadStructureLibrary loads every *.pile structure in a directory. Options
-// apply to each structure. Non-structure pile files fail the load: a library
-// directory holds structures only.
+// LoadStructureLibrary loads all .pile files in a directory. It fails if one of
+// them is not a structure. The options apply to each.
 func LoadStructureLibrary(dir string, opts ...StructureOption) (*StructureLibrary, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, "*.pile"))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pile: load library: %w", err)
 	}
-	lib := &StructureLibrary{m: map[string]*Structure{}}
-	for _, path := range matches {
-		s, err := LoadStructure(path, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("pile: library %s: %w", path, err)
+	l := &StructureLibrary{m: map[string]*Structure{}}
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), fileExt)
+		if !ok || e.IsDir() {
+			continue
 		}
-		name := strings.TrimSuffix(filepath.Base(path), ".pile")
-		lib.m[name] = s
+		s, err := LoadStructure(filepath.Join(dir, e.Name()), opts...)
+		if err != nil {
+			return nil, fmt.Errorf("pile: load library: %w", err)
+		}
+		l.m[name] = s
 	}
-	return lib, nil
+	return l, nil
 }
 
 // Get returns a structure by name.
@@ -39,15 +43,8 @@ func (l *StructureLibrary) Get(name string) (*Structure, bool) {
 	return s, ok
 }
 
-// Names returns all structure names, sorted.
-func (l *StructureLibrary) Names() []string {
-	names := make([]string, 0, len(l.m))
-	for n := range l.m {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
+// Names returns the names of all structures, sorted.
+func (l *StructureLibrary) Names() []string { return slices.Sorted(maps.Keys(l.m)) }
 
 // Len returns the number of structures.
 func (l *StructureLibrary) Len() int { return len(l.m) }

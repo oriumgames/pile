@@ -3,6 +3,9 @@ package staging
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -24,7 +27,7 @@ func TestCreateRefusesAnExistingPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("staging over a symlink failed for the wrong reason: %v", err)
 	}
-	_, _ = f.WriteString("staged")
+	_, _ = f.WriteAt([]byte("staged"), 0)
 	_ = f.Close()
 	got, err := os.ReadFile(target)
 	if err != nil {
@@ -64,5 +67,51 @@ func TestPreserveModeKeepsTheDestinationBits(t *testing.T) {
 	// that is not a regular file is not something to copy bits from.
 	if err := PreserveMode(tmp, filepath.Join(dir, "absent")); err != nil {
 		t.Fatalf("a missing destination was an error: %v", err)
+	}
+}
+
+// TestRenamesAtOnce renames many files in one directory. When Settle returns, a sync
+// must have seen the new file, whoever asked for it.
+func TestRenamesAtOnce(t *testing.T) {
+	const files, rounds = 24, 200
+	dir := t.TempDir()
+	name := func(i int) string { return filepath.Join(dir, strconv.Itoa(i)) }
+	var safe [files]atomic.Int64 // the round that is sure to stay after a crash
+	Trace = func(op Op) error {
+		if op.Kind != OpSyncDir {
+			return nil
+		}
+		for i := range safe {
+			b, _ := os.ReadFile(name(i))
+			n, _ := strconv.ParseInt(string(b), 10, 64)
+			for old := safe[i].Load(); n > old && !safe[i].CompareAndSwap(old, n); old = safe[i].Load() {
+			}
+		}
+		return nil
+	}
+	defer func() { Trace = nil }()
+	var lost atomic.Int64
+	var wg sync.WaitGroup
+	for i := range files {
+		wg.Go(func() {
+			for n := int64(1); n <= rounds; n++ {
+				if err := os.WriteFile(name(i)+".tmp", strconv.AppendInt(nil, n, 10), 0o644); err != nil {
+					t.Error(err)
+				}
+				if err := Rename(name(i)+".tmp", name(i)); err != nil {
+					t.Error(err)
+				}
+				if err := Settle(name(i)); err != nil {
+					t.Error(err)
+				}
+				if safe[i].Load() < n {
+					lost.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := lost.Load(); n > 0 {
+		t.Errorf("%d of %d renames could be undone by a crash", n, files*rounds)
 	}
 }

@@ -172,18 +172,8 @@ func (r *reader) count(max uint64, what string) (int, error) {
 }
 
 func (r *reader) str() (string, error) {
-	n, err := r.count(maxStringLen, "string length")
-	if err != nil {
-		return "", err
-	}
-	p, err := r.take(n)
-	if err != nil {
-		return "", err
-	}
-	if !utf8.Valid(p) {
-		return "", corruptf("string is not valid UTF-8")
-	}
-	return string(p), nil
+	p, err := r.strBytes()
+	return string(p), err
 }
 
 // blob reads a length-prefixed byte slice. The returned slice aliases the
@@ -194,4 +184,20 @@ func (r *reader) blob() ([]byte, error) {
 		return nil, err
 	}
 	return r.take(n)
+}
+
+// strBytes reads a string without copying it.
+func (r *reader) strBytes() ([]byte, error) {
+	n, err := r.count(maxStringLen, "string length")
+	if err != nil {
+		return nil, err
+	}
+	p, err := r.take(n)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(p) {
+		return nil, corruptf("string is not valid UTF-8")
+	}
+	return p, nil
 }

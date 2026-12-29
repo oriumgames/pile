@@ -1,165 +1,180 @@
-// Command pile is the tooling CLI for the pile world format: conversion to
-// and from dragonfly's leveldb format (mcdb), inspection and verification.
+// Command pile converts, inspects, edits and compares pile worlds and structures.
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	_ "github.com/df-mc/dragonfly/server/block"       // register vanilla blocks
 	_ "github.com/df-mc/dragonfly/server/world/biome" // register vanilla biomes
 )
 
-func main() {
-	if len(os.Args) < 2 {
+// stdout and stderr are replaced by tests.
+var stdout, stderr io.Writer = os.Stdout, os.Stderr
+
+// errNo makes the program end with status 1 without a message: the answer to a
+// question is no, as when two worlds differ.
+var errNo = errors.New("no")
+
+type command struct {
+	name, args string
+	help       string
+	run        func(c *call) error
+}
+
+// commands are listed by `pile help` in this order. An empty name starts a
+// section.
+var commands = []command{
+	{help: "Convert"},
+	{"convert", "<from> <to>", "convert a leveldb world to pile or back", cmdConvert},
+	{"upgrade", "[--recover] [--dim n=name] <world|structure> [new file]", "convert a world or structure of pile version 2", cmdUpgrade},
+
+	{help: "Look"},
+	{"inspect", "<file>", "print settings, sizes and markers", cmdInspect},
+	{"verify", "<file>", "read everything and report damage", cmdVerify},
+	{"stats", "<file>", "count chunks, entities and more", cmdStats},
+	{"blocks", "[--custom] [--quiet] <file|leveldb world>", "list the blocks used, with their properties", cmdBlocks},
+	{"check", "[--allow ns,ns] <file>", "list blocks that this version does not know", cmdCheck},
+	{"hash", "[--quiet] <file>...", "print a number that is equal for equal content", cmdHash},
+	{"diff", "<old world> <new world>", "list changed chunks, settings and markers", cmdDiff},
+	{"render", "[-o map.png] [--dim d] [--bg #rrggbb] [--bounds x1,z1,x2,z2] [--no-markers] <world>", "draw a map as PNG", cmdRender},
+
+	{help: "Change"},
+	{"edit", "[--print] [--apply file.json] [--no-backup] <world>", "edit settings, markers and user data as text", cmdEdit},
+	{"move", "(--by x,y,z | --spawn-to x,y,z | --center) [--clip] [--keep-user-data] [--dry-run] [--no-backup] <world>", "move everything in a world", cmdMove},
+	{"replace", "(--from block | --unknown) [--to block] [--dry-run] [--no-backup] <world>", "replace blocks everywhere", cmdReplace},
+	{"prune", "(--bounds x1,z1,x2,z2 | --empty) [--dry-run] [--no-backup] <world>", "delete chunks outside an area, or empty ones", cmdPrune},
+	{"compact", "<world>", "write the file anew, as small as possible", cmdCompact},
+	{"repair", "<damaged file> <new file>", "save what can still be read", cmdRepair},
+
+	{help: "Structures"},
+	{"extract", "--min x,y,z --max x,y,z [--dim d] [--skip-air] <world> <structure>", "cut a structure out of a world", cmdExtract},
+	{"paste", "--at x,y,z [--dim d] [--skip-air] <structure> <world>", "put a structure into a world", cmdPaste},
+	{"origin", "(--set x,y,z | --zero | --center) <structure>", "set the point a structure is pasted by", cmdOrigin},
+
+	{help: "Snapshots"},
+	{"snapshot", "<world> <name>", "keep a copy of a world", cmdSnapshot},
+	{"snapshots", "<world>", "list the copies", cmdSnapshots},
+	{"rollback", "[--backup name] <world> <name>", "bring a copy back", cmdRollback},
+	{"unsnapshot", "<world> <name>", "delete a copy", cmdUnsnapshot},
+
+	{help: "Share"},
+	{"patch", "-o <patch> <old world> <new world>", "write the difference of two worlds to a file", cmdPatch},
+	{"apply", "[--force] [--no-backup] <world> <patch>", "bring a world up to date with a patch", cmdApply},
+	{"export", "[--dim d] <world> <directory>", "turn a world into a structure and a text file", cmdExport},
+	{"import", "<directory> <world>", "make a world from an export", cmdImport},
+
+	{help: "Other"},
+	{"version", "", "print versions, for bug reports", cmdVersion},
+}
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+// run runs a command line and returns the exit status.
+func run(args []string) int {
+	if len(args) == 0 {
 		usage()
-		os.Exit(2)
+		return 2
 	}
-	var err error
-	switch os.Args[1] {
-	case "convert":
-		err = cmdConvert(os.Args[2:])
-	case "inspect":
-		err = cmdInspect(os.Args[2:])
-	case "verify":
-		err = cmdVerify(os.Args[2:])
-	case "stats":
-		err = cmdStats(os.Args[2:])
-	case "extract":
-		err = cmdExtract(os.Args[2:])
-	case "paste":
-		err = cmdPaste(os.Args[2:])
-	case "export":
-		err = cmdExport(os.Args[2:])
-	case "import":
-		err = cmdImport(os.Args[2:])
-	case "compact":
-		err = cmdCompact(os.Args[2:])
-	case "mode":
-		err = cmdMode(os.Args[2:])
-	case "move":
-		err = cmdMove(os.Args[2:])
-	case "origin":
-		err = cmdOrigin(os.Args[2:])
-	case "diff":
-		err = cmdDiff(os.Args[2:])
-	case "patch":
-		err = cmdPatch(os.Args[2:])
-	case "apply":
-		err = cmdApply(os.Args[2:])
-	case "render":
-		err = cmdRender(os.Args[2:])
-	case "upgrade":
-		err = cmdUpgrade(os.Args[2:])
-	case "check":
-		err = cmdCheck(os.Args[2:])
-	case "prune":
-		err = cmdPrune(os.Args[2:])
-	case "replace":
-		err = cmdReplace(os.Args[2:])
-	case "hash":
-		err = cmdHash(os.Args[2:])
-	case "blocks":
-		err = cmdBlocks(os.Args[2:])
-	case "edit":
-		err = cmdEdit(os.Args[2:])
-	case "snapshot":
-		err = cmdSnapshot(os.Args[2:])
-	case "snapshots":
-		err = cmdSnapshots(os.Args[2:])
-	case "rollback":
-		err = cmdRollback(os.Args[2:])
-	case "unsnapshot":
-		err = cmdDeleteSnapshot(os.Args[2:])
-	case "version", "--version":
-		err = cmdVersion(os.Args[2:])
+	name := args[0]
+	switch name {
 	case "help", "-h", "--help":
 		usage()
-	default:
-		fmt.Fprintf(os.Stderr, "pile: unknown command %q\n\n", os.Args[1])
-		usage()
-		os.Exit(2)
+		return 0
+	case "--version":
+		name = "version"
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "pile:", err)
-		os.Exit(1)
+	for i := range commands {
+		if commands[i].name != name || name == "" {
+			continue
+		}
+		c := &call{cmd: &commands[i], args: args[1:], FlagSet: flag.NewFlagSet(name, flag.ContinueOnError)}
+		c.SetOutput(io.Discard)
+		switch err := commands[i].run(c); {
+		case err == nil:
+			return 0
+		case errors.Is(err, errNo):
+			return 1
+		case errors.Is(err, flag.ErrHelp):
+			c.usage()
+			return 0
+		default:
+			fmt.Fprintln(stderr, "pile:", strings.ReplaceAll(strings.TrimPrefix(err.Error(), "pile: "), ": pile: ", ": "))
+			if errors.As(err, new(usageError)) {
+				c.usage()
+				return 2
+			}
+			return 1
+		}
 	}
+	fmt.Fprintf(stderr, "pile: there is no command %q; `pile help` lists them\n", name)
+	return 2
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: pile <command> [arguments]
+	fmt.Fprintln(stderr, "usage: pile <command> [arguments]")
+	for _, c := range commands {
+		if c.name == "" {
+			fmt.Fprintf(stderr, "\n%s\n", c.help)
+			continue
+		}
+		fmt.Fprintf(stderr, "  %-11s %s\n", c.name, c.help)
+	}
+	fmt.Fprintln(stderr, "\n`pile <command> --help` shows the arguments of a command.")
+}
 
-flags come before the paths: "pile prune --dry-run world", not
-"pile prune world --dry-run", which leaves the flag unread
+// call is one run of a command.
+type call struct {
+	*flag.FlagSet
+	cmd  *command
+	args []string
+	max  int64
+	path []string // the arguments that are not flags
+}
 
-commands:
-  convert [--permissive] <src> <dst>
-                        convert between mcdb (leveldb) and pile world;
-                        --permissive registers block states this build does not
-                        know, so a world built on a behaviour pack converts
-                        directories; direction is detected from src
-  inspect <file.pile>   print header and metadata without decoding chunks
-  verify  <dir|file>    fully decode and validate pile files
-  stats   <dir|file>    print content statistics of pile files
-  extract --min x,y,z --max x,y,z [--dim d] [--skip-air] <world> <out.pile>
-                        cut a region of a pile world into a structure file
-  paste   --at x,y,z [--dim d] [--skip-air] <structure.pile> <world>
-                        build a structure file into a pile world
-  export  [--dim d] <world> <out-dir>
-                        unpack a world into structure.pile + editable data.json
-                        (settings, user data, origin)
-  import  <export-dir> <world-dir>
-                        rebuild a world from structure.pile + data.json
-  compact [--recover] <dir|file>  rewrite indexed files without garbage
-  mode    <dir|file> <solid|indexed>
-                        convert between solid and indexed file modes
-  move    (--by dx,dy,dz | --spawn-to x,y,z | --center) <world>
-                        translate a whole world (blocks, entities, spawn);
-                        refuses lossy moves unless --clip, and refuses a world
-                        carrying user data unless --keep-user-data;
-                        --dry-run previews, auto-backup to snapshots/pre-move
-  origin  (--set x,y,z | --zero | --center) <structure.pile>
-                        change a structure's paste anchor (pure metadata)
-  diff    <world-a> <world-b>
-                        chunk-level change report between two worlds
-  patch   -o file.pilepatch <old> <new>
-                        build a binary update from old to new
-  apply   <world> <file.pilepatch>
-                        apply a patch to a world
-  render  [-o map.png] [--dim d] [--bg #rrggbb] [--bounds x1,z1,x2,z2] <world>
-                        top-down PNG preview (transparent background unless --bg);
-                        --bounds picks one build out of a world holding several
-  upgrade <dir|file>    re-encode at the current Minecraft block version
-  check   <dir|file>    list block states that do not resolve against the
-                        current registry (exit 1 if any)
-  replace (--from name | --unresolved) [--to name] <world>
-                        rewrite block states throughout a world; --unresolved
-                        takes everything this build cannot resolve, --to
-                        defaults to minecraft:air
-  prune   (--bounds x1,z1,x2,z2 | --empty) <world>
-                        drop chunks outside a block box, or chunks holding no
-                        blocks at all (converted worlds are mostly these)
-  edit    <world>       edit the world's settings and user data as JSON in
-                        $EDITOR; --print dumps it, --apply reads it back from
-                        a file
-  blocks  <mcdb-world>  list the block identifiers a leveldb world uses and the
-                        property values each takes, without needing a registry:
-                        what a server must register before converting a world
-                        whose blocks come from a behaviour pack
-  hash    <dir|file>... print the content identity of each world or file;
-                        identical content gives an identical hash whatever the
-                        mode or compression. --quiet exits 1 if they differ
-  snapshot   <world> <name>    copy the world into snapshots/<name>
-  snapshots  <world>           list snapshots
-  rollback   <world> <name>    restore a snapshot (keeps the current state as
-                               pre-rollback unless --backup is empty)
-  unsnapshot <world> <name>    delete a snapshot
-  version               print pile, wire format and dragonfly versions
+// usageError reports a command line that makes no sense.
+type usageError struct{ string }
 
-every command that decodes chunk content also takes:
-  --max-decoded n       refuse a file whose decode would exceed n bytes of live
-                        state, e.g. 256MiB. Set it for files you did not write:
-                        a valid file of a few kilobytes can decode into
-                        gigabytes. The default is 5 GiB. Flags go before paths
-`)
+func (e usageError) Error() string { return e.string }
+
+func (c *call) usage() {
+	fmt.Fprintf(stderr, "usage: pile %s %s\n  %s\n", c.cmd.name, c.cmd.args, c.cmd.help)
+	first := true
+	c.VisitAll(func(f *flag.Flag) {
+		if first {
+			fmt.Fprintln(stderr)
+			first = false
+		}
+		dash := "--"
+		if len(f.Name) == 1 {
+			dash = "-"
+		}
+		fmt.Fprintf(stderr, "  %-18s %s\n", dash+f.Name, f.Usage)
+	})
+}
+
+// parse reads the flags, which may be anywhere on the line, and checks that there
+// are least to most other arguments.
+func (c *call) parse(least, most int) error {
+	c.Var(sizeValue{&c.max}, "max-decoded", "refuse files that take more memory than this, such as 256MiB")
+	for args := c.args; ; {
+		if err := c.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return err
+		} else if err != nil {
+			return usageError{err.Error()}
+		}
+		if c.NArg() == 0 {
+			break
+		}
+		c.path = append(c.path, c.Arg(0))
+		args = c.Args()[1:]
+	}
+	if n := len(c.path); n < least || n > most {
+		return usageError{fmt.Sprintf("wrong number of arguments for %s: %d", c.cmd.name, n)}
+	}
+	return nil
 }
