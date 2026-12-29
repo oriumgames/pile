@@ -203,7 +203,7 @@ func FuzzOpenIndexed(f *testing.F) {
 
 // FuzzNBTStability: any bytes that decode as NBT must re-encode
 // deterministically and re-decode to the same value (canonical stability of
-// the deterministic encoder against gophertunnel's decoder).
+// the encoder against the decoder).
 func FuzzNBTStability(f *testing.F) {
 	seed, _ := marshalNBT(map[string]any{
 		"a": int64(1), "b": "x", "c": []any{float32(1), float32(2)},
@@ -218,7 +218,7 @@ func FuzzNBTStability(f *testing.F) {
 		}
 		enc1, err := marshalNBT(m)
 		if err != nil {
-			// Values gophertunnel produces must always be encodable.
+			// Decoded values must always be encodable.
 			t.Fatalf("decoded NBT failed to re-encode: %v (%#v)", err, m)
 		}
 		m2, err := unmarshalNBT(enc1)

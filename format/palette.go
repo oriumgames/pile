@@ -497,10 +497,12 @@ func parseStatePalette(r *reader, blockVersion int32) ([]parsedState, error) {
 		prev = idx
 	}
 	// One entry per state (§3.1), checked here because the override table
-	// decides the versions.
+	// decides the versions. The key takes the stored version, and not
+	// preservedStateKey, or validity would depend on the version this program
+	// writes.
 	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
-		key := preservedStateKey(e.name, e.props, e.version)
+		key := stateIdentity(e.name, e.props) + "@" + strconv.Itoa(int(e.version))
 		if _, dup := seen[key]; dup {
 			return nil, corruptf("duplicate block palette entry %q", e.name)
 		}

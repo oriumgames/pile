@@ -2,7 +2,10 @@ package format
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -895,6 +898,33 @@ func TestDecodersAgreeOnValidity(t *testing.T) {
 		}
 		if sErr == nil {
 			t.Errorf("%s: the structure decoder accepted it", c.rule)
+		}
+	}
+}
+
+// TestRejectsOutOfRangePaletteReferences: the default biome and a section blob each
+// check their reference against the global palette on their own.
+func TestRejectsOutOfRangePaletteReferences(t *testing.T) {
+	reg := testRegistry(t)
+	base, err := os.ReadFile(filepath.Join(vectorDir, "world_minimal.pile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadWorld(base, reg); err != nil {
+		t.Fatalf("the unpatched file was rejected: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		off  int
+	}{
+		{"default biome reference", 10}, // low byte of flags bits 16-31
+		{"section blob reference", 56},  // blob 0, ref 0 (format.md §11)
+	} {
+		bad := bytes.Clone(base)
+		bad[c.off] = 1 // both palettes hold one entry
+		rehashSolid(bad)
+		if _, err := ReadWorld(bad, reg); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s past the palette: err = %v, want ErrCorrupt", c.name, err)
 		}
 	}
 }

@@ -291,3 +291,48 @@ func TestRejectsRedundantVersionOverride(t *testing.T) {
 		t.Fatal("an override equal to the palette's own version was accepted")
 	}
 }
+
+// TestDuplicateCheckIgnoresOwnVersion: one state at the palette's version and again at
+// the version this program writes is two entries. Validity must not depend on the
+// version of the program that reads the file.
+func TestDuplicateCheckIgnoresOwnVersion(t *testing.T) {
+	reg := testRegistry(t)
+	older := writeBlockVersion - 1
+	for _, name := range []string{"minecraft:stone", "audit:unknown"} {
+		w := &writer{}
+		w.uvarint(2)
+		for range 2 {
+			w.str(name)
+			w.uvarint(0)
+		}
+		w.uvarint(1) // one override, on entry 1
+		w.uvarint(1)
+		w.i32(writeBlockVersion)
+		rids, _, states, err := decodeBlockPalette(&reader{b: w.bytes()}, reg, older)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(rids) != 2 {
+			t.Fatalf("%s: %d entries, want 2", name, len(rids))
+		}
+		if name == "minecraft:stone" {
+			continue
+		}
+		// Unresolved states keep their versions, so a rewrite keeps both entries.
+		b := newBlockPaletteBuilder(reg)
+		for _, st := range states {
+			b.addState(st)
+		}
+		enc, _, err := b.finalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, again, err := decodeBlockPalette(&reader{b: enc}, reg, writeBlockVersion)
+		if err != nil {
+			t.Fatalf("the rewritten palette was rejected: %v", err)
+		}
+		if len(again) != 2 || again[0].Version == again[1].Version {
+			t.Fatalf("rewritten states = %v, want one at each version", again)
+		}
+	}
+}

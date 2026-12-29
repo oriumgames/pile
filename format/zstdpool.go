@@ -3,6 +3,7 @@ package format
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"runtime"
 	"sync"
 
@@ -101,6 +102,23 @@ func (p *decPool) newDecoder() (*zstd.Decoder, error) {
 		opts = append(opts, zstd.WithDecoderDicts(p.dict))
 	}
 	return zstd.NewReader(nil, opts...)
+}
+
+// zstdPrefix decompresses the first n bytes of a frame.
+func zstdPrefix(src []byte, n int) ([]byte, error) {
+	d, err := zstd.NewReader(bytes.NewReader(src),
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(maxZstdWindow),
+		zstd.WithDecoderMaxMemory(maxDecodedDirectory),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	out := make([]byte, n)
+	_, err = io.ReadFull(d, out)
+	return out, err
 }
 
 type encKey struct {

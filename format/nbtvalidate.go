@@ -1,9 +1,9 @@
 package format
 
-// Bounded structural validation for little-endian NBT. gophertunnel's decoder
-// allocates from declared lengths before reading elements, so a few hostile
-// bytes can request gigabytes that no recover() can catch, and it recurses per
-// nesting level, which can exhaust the stack. Every blob is walked here first:
+// Bounded structural validation for little-endian NBT. The decoder allocates from
+// declared lengths and recurses per nesting level without checks of its own, so a
+// few hostile bytes could otherwise request gigabytes or exhaust the stack, which
+// no recover() can catch. Every blob is walked here first:
 // lengths must fit the remaining bytes, and nesting and the number of
 // containers are capped.
 

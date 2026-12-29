@@ -1,16 +1,18 @@
 package format
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
-
-	"github.com/sandertv/gophertunnel/minecraft/nbt"
 )
 
-// Pile stores NBT blobs in little-endian (Bedrock disk) encoding. Decoding uses
-// gophertunnel. Encoding uses the encoder below, because gophertunnel emits map
-// keys in random order and pile guarantees deterministic output.
+// Pile stores NBT blobs in little-endian (Bedrock disk) encoding. It produces and
+// accepts the same Go types as gophertunnel, but not through gophertunnel's codec:
+// the encoder there emits map keys in random order, and the decoder there refuses
+// valid blobs with many byte, int or long lists.
 
 // NBT tag types (shared by all NBT encodings).
 const (
@@ -50,44 +52,20 @@ func marshalNBT(m map[string]any) ([]byte, error) {
 	if err := nbtCompound(w, m, 0, &n); err != nil {
 		return nil, err
 	}
-	if n.leaks >= maxDecoderDepth-maxNBTDepth-1 {
-		// This close to the limit, where the lists sit decides the outcome, so
-		// ask the decoder rather than model it.
-		if _, err := unmarshalNBT(w.bytes()); err != nil {
-			return nil, fmt.Errorf("pile: nbt holds %d byte, int or long lists, more than this release can read back: %w", n.leaks, err)
-		}
-	}
 	return w.bytes(), nil
 }
-
-// maxDecoderDepth is the nesting depth gophertunnel's decoder stops at. Its
-// counter is not decremented after a list of bytes, ints or longs, so it really
-// limits nesting plus the number of such lists read so far. The writer must
-// refuse first: one such block entity makes its whole dimension unreadable.
-const maxDecoderDepth = 512
 
 // nbtBudget counts the containers a value encodes into, so the writer refuses
 // what the reader refuses (§8). The accounting must match nbtvalidate.go: every
 // nested container is charged one, the root is not.
-type nbtBudget struct {
-	n int
-	// leaks counts the lists gophertunnel's decoder never closes; see
-	// maxDecoderDepth.
-	leaks int
-}
+type nbtBudget struct{ n int }
 
-// scalarList accounts for a list of scalars at depth. The reader walks each
+// scalarList checks the nesting of a list of scalars at depth. The reader walks each
 // element one level below the list, so a list on the last level may only be
 // empty.
-func (b *nbtBudget) scalarList(length, depth int, elem byte) error {
-	if length == 0 {
-		return nil
-	}
-	if depth+1 > maxNBTDepth {
+func scalarList(length, depth int) error {
+	if length > 0 && depth+1 > maxNBTDepth {
 		return fmt.Errorf("pile: nbt nested deeper than %d", maxNBTDepth)
-	}
-	if elem == tagByte || elem == tagInt || elem == tagLong {
-		b.leaks++
 	}
 	return nil
 }
@@ -101,22 +79,112 @@ func (b *nbtBudget) charge(n int) error {
 }
 
 // unmarshalNBT decodes a little-endian NBT compound. It validates the blob
-// first because gophertunnel's decoder allocates from declared lengths before
-// reading and recurses per nesting level. The recover is a second line of
-// defence.
-func unmarshalNBT(b []byte) (m map[string]any, err error) {
+// first, so the decoder can trust every length, tag and nesting level.
+func unmarshalNBT(b []byte) (map[string]any, error) {
 	if err := validateNBT(b); err != nil {
 		return nil, err
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			m, err = nil, corruptf("decode nbt: %v", r)
+	d := &nbtDecoder{b: b[3:]} // root tag and empty name
+	return d.compound(), nil
+}
+
+// nbtDecoder decodes a blob that validateNBT accepted. It checks nothing itself.
+type nbtDecoder struct{ b []byte }
+
+func (d *nbtDecoder) take(n int) []byte {
+	v := d.b[:n]
+	d.b = d.b[n:]
+	return v
+}
+
+func (d *nbtDecoder) u8() byte    { return d.take(1)[0] }
+func (d *nbtDecoder) u16() uint16 { return binary.LittleEndian.Uint16(d.take(2)) }
+func (d *nbtDecoder) u32() uint32 { return binary.LittleEndian.Uint32(d.take(4)) }
+func (d *nbtDecoder) u64() uint64 { return binary.LittleEndian.Uint64(d.take(8)) }
+func (d *nbtDecoder) str() string { return string(d.take(int(d.u16()))) }
+
+func (d *nbtDecoder) compound() map[string]any {
+	m := map[string]any{}
+	for {
+		t := d.u8()
+		if t == tagEnd {
+			return m
 		}
-	}()
-	if err := nbt.UnmarshalEncoding(b, &m, nbt.LittleEndian); err != nil {
-		return nil, corruptf("decode nbt: %v", err)
+		k := d.str()
+		m[k] = d.payload(t)
 	}
-	return m, nil
+}
+
+// payload decodes one value. Lists become slices and arrays become fixed-size Go
+// arrays, which is how the encoder tells the two apart.
+func (d *nbtDecoder) payload(t byte) any {
+	switch t {
+	case tagByte:
+		return d.u8()
+	case tagShort:
+		return int16(d.u16())
+	case tagInt:
+		return int32(d.u32())
+	case tagLong:
+		return int64(d.u64())
+	case tagFloat:
+		return math.Float32frombits(d.u32())
+	case tagDouble:
+		return math.Float64frombits(d.u64())
+	case tagString:
+		return d.str()
+	case tagByteArray:
+		return fixedArray(d.take(int(d.u32())))
+	case tagIntArray:
+		return fixedArray(d.ints())
+	case tagLongArray:
+		return fixedArray(d.longs())
+	case tagList:
+		return d.list()
+	case tagCompound:
+		return d.compound()
+	}
+	panic(fmt.Sprintf("pile: nbt tag %d passed validation", t))
+}
+
+func (d *nbtDecoder) list() any {
+	switch t := d.u8(); t {
+	case tagByte:
+		return bytes.Clone(d.take(int(d.u32())))
+	case tagInt:
+		return d.ints()
+	case tagLong:
+		return d.longs()
+	default:
+		s := make([]any, d.u32())
+		for i := range s {
+			s[i] = d.payload(t)
+		}
+		return s
+	}
+}
+
+func (d *nbtDecoder) ints() []int32 {
+	s := make([]int32, d.u32())
+	for i := range s {
+		s[i] = int32(d.u32())
+	}
+	return s
+}
+
+func (d *nbtDecoder) longs() []int64 {
+	s := make([]int64, d.u32())
+	for i := range s {
+		s[i] = int64(d.u64())
+	}
+	return s
+}
+
+// fixedArray copies a slice into a Go array of the same length.
+func fixedArray[T any](s []T) any {
+	v := reflect.New(reflect.ArrayOf(len(s), reflect.TypeFor[T]())).Elem()
+	reflect.Copy(v, reflect.ValueOf(s))
+	return v.Interface()
 }
 
 // maxNBTStringWrite is the longest NBT string or key, for writing and for
@@ -227,14 +295,14 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	case string:
 		return nbtString(w, x)
 	case []byte:
-		if err := n.scalarList(len(x), depth, tagByte); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagByte))
 		w.i32(int32(len(x)))
 		w.raw(x)
 	case []int32:
-		if err := n.scalarList(len(x), depth, tagInt); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagInt))
@@ -243,7 +311,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 			w.u32(uint32(e))
 		}
 	case []int64:
-		if err := n.scalarList(len(x), depth, tagLong); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagLong))
@@ -254,7 +322,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 	case map[string]any:
 		return nbtCompound(w, x, depth, n)
 	case []float32:
-		if err := n.scalarList(len(x), depth, tagFloat); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagFloat))
@@ -263,7 +331,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 			w.f32(e)
 		}
 	case []float64:
-		if err := n.scalarList(len(x), depth, tagDouble); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagDouble))
@@ -272,7 +340,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 			w.f64(e)
 		}
 	case []int16:
-		if err := n.scalarList(len(x), depth, tagShort); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagShort))
@@ -281,7 +349,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 			w.u16(uint16(e))
 		}
 	case []string:
-		if err := n.scalarList(len(x), depth, tagString); err != nil {
+		if err := scalarList(len(x), depth); err != nil {
 			return err
 		}
 		w.u8(emptyListType(len(x), tagString))
@@ -314,7 +382,7 @@ func nbtPayload(w *writer, v any, depth int, n *nbtBudget) error {
 			return err
 		}
 		if et != tagCompound && et != tagList {
-			if err := n.scalarList(len(x), depth, et); err != nil {
+			if err := scalarList(len(x), depth); err != nil {
 				return err
 			}
 		}

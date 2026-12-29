@@ -1,6 +1,7 @@
 package format
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -638,5 +639,50 @@ func TestDictionarySamplingIsBounded(t *testing.T) {
 	}
 	if dictMaxSampleBytes < dictMinBytes {
 		t.Fatalf("the sample byte ceiling %d is below the floor %d", dictMaxSampleBytes, dictMinBytes)
+	}
+}
+
+// TestRejectsUnorderedDirectoryEntries: directory entries follow the order of solid
+// records, checked by a parser of their own.
+func TestRejectsUnorderedDirectoryEntries(t *testing.T) {
+	parse := func(dxs ...int64) error {
+		d := &writer{}
+		d.uvarint(uint64(len(dxs)))
+		off := int64(headerSize)
+		for _, dx := range dxs {
+			d.svarint(dx)
+			d.svarint(0)
+			d.svarint(off)
+			d.uvarint(8)
+			d.u64(0)
+			off = 8
+		}
+		w := &IndexedWorld{end: 1 << 20, dir: map[[2]int32]dirEntry{}, decodedByteCeiling: decodedBytesCeiling}
+		return w.finishDirectory(&reader{b: d.bytes()})
+	}
+	if err := parse(0, 1); err != nil {
+		t.Fatalf("ascending entries were rejected: %v", err)
+	}
+	for name, dxs := range map[string][]int64{
+		"a repeated position": {0, 0}, "a descending key": {1, -1}, "a position past int32": {1 << 31},
+	} {
+		if err := parse(dxs...); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: err = %v, want ErrCorrupt", name, err)
+		}
+	}
+}
+
+// TestHeaderImageFromLargeDirectory: rebuilding a damaged header needs the first bytes
+// of the directory only, so the size of the directory must not matter.
+func TestHeaderImageFromLargeDirectory(t *testing.T) {
+	want := headerImage(KindWorld, ModeIndexed, FlagStoreLight, writeBlockVersion)
+	dir := make([]byte, maxDecodedFrame+1)
+	copy(dir, want[6:]) // kind, mode, flags, blockVersion, as in §5.5
+	got, ok := prologueHeaderImage(compressBody(dir, CompressionFast, false))
+	if !ok || !bytes.Equal(got, want) {
+		t.Fatalf("header image = %x, %v, want %x", got, ok, want)
+	}
+	if _, ok := prologueHeaderImage(compressBody(dir[:prologueSize-1], CompressionFast, false)); ok {
+		t.Fatal("a directory shorter than its fields gave a header image")
 	}
 }

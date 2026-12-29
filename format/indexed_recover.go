@@ -78,6 +78,10 @@ func headerImage(kind, mode uint8, flags uint32, blockVersion int32) []byte {
 	return h.bytes()
 }
 
+// prologueSize is the length of the fields a directory frame repeats from the
+// header (§5.5).
+const prologueSize = 10
+
 // prologueHeaderImage rebuilds a header image from a stored directory frame's
 // prologue. It tries the frame raw and decompressed, because the header bit that
 // says which may be the damaged part.
@@ -108,7 +112,9 @@ func prologueHeaderImage(stored []byte) ([]byte, bool) {
 	if img, ok := parse(stored); ok {
 		return img, true
 	}
-	body, err := sharedFrameDecoder().decodeAll(stored, nil)
+	// The prologue alone is needed, and the checkpoint hash decides whether it is
+	// right, so a directory of any size costs one window here.
+	body, err := zstdPrefix(stored, prologueSize)
 	if err != nil {
 		return nil, false
 	}
